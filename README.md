@@ -49,10 +49,13 @@ testnet unless noted. The precise file-level change list, with known hazards, is
   (`anchor_height` + `anchor_hash`); the parser (`bitcoin/block.c`) recomputes block hashes that
   match the live chain byte-for-byte.
 - **Anchor-aware safety layer.** Confirmations are counted in quorum-certified blocks (the
-  "certified frontier", `plugins/bcli.c`), `minimum_depth` is 1 (once past its observation window
-  of a few seconds, a certified block is final against competing Sequentia blocks on a node that
-  watches Bitcoin, provided a majority of the committee signs honestly; a Bitcoin reorganization
-  of its anchor still displaces it), timelocks are sized in wall-clock at Sequentia's 60-second
+  "certified frontier", `plugins/bcli.c`), `minimum_depth` is 1 (a certified block is final against
+  competing Sequentia blocks on a node that watches Bitcoin once it has stood on the active chain for its observation
+  window with no unresolved competing certificate; its quorum is a strict majority of the
+  committee, which honest members cannot give two blocks at one height, and
+  [section 12.4 of the committee design](https://github.com/ConcatenaLabs/Sequentia/blob/master/doc/sequentia/proposals/autonomous-committee.md)
+  states what members who deliberately sign twice would need; a Bitcoin reorganization of its
+  anchor still displaces it), timelocks are sized in wall-clock at Sequentia's 60-second
   block spacing (the consensus minimum), and a channel's
   short-channel-id is announced only after its funding block's Bitcoin anchor is buried
   (`lightningd/chaintopology.c`, `lightningd/channel_gossip.c`). `rescan` defaults to `-1` on

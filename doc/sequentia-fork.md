@@ -78,11 +78,14 @@ live chain by `tests/sequentia/validate_live_blocks.py` and end-to-end through t
 
 ## 3. Anchor-aware safety layer
 
-Sequentia's consensus gives two facts Lightning can build on: a quorum-certified block, once past
-its observation window, is final against competing Sequentia blocks on a node that watches Bitcoin
-(`-validateanchor`), provided a majority of the committee signs honestly, and only a Bitcoin
+Sequentia's consensus gives two facts Lightning can build on: a quorum-certified block is final
+against competing Sequentia blocks on a node that watches Bitcoin (`-validateanchor`) once it has
+stood on the active chain for its observation window with no unresolved competing certificate,
+and only a Bitcoin
 reorganization of its anchor displaces it (Bitcoin anchoring is supreme, and such a node follows a
-Bitcoin reorg in real time); and the chain tip is normally certified immediately. SeqLN encodes
+Bitcoin reorg in real time); and the chain tip is normally certified immediately. The quorum is a
+strict majority of the committee, which honest members cannot give two blocks at one height;
+[section 12.4 of the committee design](https://github.com/ConcatenaLabs/Sequentia/blob/master/doc/sequentia/proposals/autonomous-committee.md) states what members who deliberately sign twice would need. SeqLN encodes
 that honestly, all gated on `has_anchor_header`:
 
 - **Certified-frontier confirmations** (`plugins/bcli.c`, `getchaininfo` and
