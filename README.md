@@ -3,14 +3,16 @@
 SeqLN is a fork of [Core Lightning](https://github.com/ElementsProject/lightning) (CLN, base
 version v26.06.2) that adds the Sequentia network to `lightningd`. One binary runs Lightning on
 Bitcoin (mainnet, testnet4, regtest, signet), on Liquid, and on Sequentia: the network is chosen
-with `--network`. On Sequentia it adds what the chain makes possible: channels denominated in any
-issued asset, asset-aware routing and payments, and an anchor-aware safety layer that turns
-Sequentia's Bitcoin-anchored finality into fast, honest confirmation counting.
+with `--network`. On Sequentia it adds channels denominated in any issued asset, asset-aware
+routing and payments, and an anchor-aware layer that counts a channel's confirmations in blocks
+certified by Sequentia's staking committee and announces the channel once its funding block's
+Bitcoin anchor is buried.
 
 Sequentia is a Bitcoin sidechain for asset tokenization and disintermediated exchanges, built as a
-fork of Blockstream Elements. Every Sequentia block references a Bitcoin block header, and if
-Bitcoin reorganizes away an anchor, Sequentia reorganizes with it, in real time. That real-time
-reorg-following is what makes Lightning on a sidechain safe, and SeqLN is built around it.
+fork of [Elements](https://github.com/ElementsProject/elements). Every Sequentia block references a
+Bitcoin block header, and if Bitcoin reorganizes away an anchor, a Sequentia node that watches
+Bitcoin (`-validateanchor`, the default) reorganizes Sequentia with it. SeqLN follows those
+reorganizations when it counts a channel's confirmations.
 
 **This is testnet software.** The Sequentia network runs as a public testnet (parent chain:
 Bitcoin testnet4). There is no Sequentia mainnet; the `sequentia` mainnet entry in
@@ -20,7 +22,7 @@ Bitcoin testnet4). There is no Sequentia mainnet; the `sequentia` mainnet entry 
 
 | Repo | One-liner |
 |---|---|
-| [Sequentia](https://github.com/ConcatenaLabs/Sequentia) | Sequentia Core, the node (`sequentiad`/`sequentia-cli`, a fork of Elements 23.3.3): consensus, anchoring, proof of stake, open fee market, plus the canonical protocol documentation in `doc/sequentia/`. |
+| [Sequentia](https://github.com/ConcatenaLabs/Sequentia) | Sequentia Core, the node (`sequentiad`/`sequentia-cli`, a fork of Elements): consensus, anchoring, proof of stake, open fee market, plus the canonical protocol documentation in `doc/sequentia/`. |
 | [seqln](https://github.com/ConcatenaLabs/seqln) | SeqLN: a Core Lightning fork that runs on Sequentia and Bitcoin from the same binary, with asset channels, any-asset payments, pure-Lightning swaps. |
 | [seqdex](https://github.com/ConcatenaLabs/seqdex) | SeqDEX: non-custodial order-book DEX: the SeqOB covenant on-chain order book, same-chain swaps, and cross-chain BTC↔asset and pure-Lightning swaps made safe by Bitcoin anchoring. |
 | [fulmen](https://github.com/ConcatenaLabs/fulmen) | Fulmen: desktop (Electron) wallet for SeqLN with a bundled Lightning node. |
@@ -47,9 +49,14 @@ testnet unless noted. The precise file-level change list, with known hazards, is
   (`anchor_height` + `anchor_hash`); the parser (`bitcoin/block.c`) recomputes block hashes that
   match the live chain byte-for-byte.
 - **Anchor-aware safety layer.** Confirmations are counted in quorum-certified blocks (the
-  "certified frontier", `plugins/bcli.c`), `minimum_depth` is 1 (a certified block is displaced
-  only by a Bitcoin-anchor reorg), timelocks are sized in wall-clock at Sequentia's 60-second
-  block spacing (the consensus minimum since the testnet's 93,800 fork), and a channel's
+  "certified frontier", `plugins/bcli.c`), `minimum_depth` is 1 (a certified block is final against
+  competing Sequentia blocks on a node that watches Bitcoin once it has stood on the active chain for its observation
+  window with no unresolved competing certificate; its quorum is a strict majority of the
+  committee, which honest members cannot give two blocks at one height, and
+  [section 12.4 of the committee design](https://github.com/ConcatenaLabs/Sequentia/blob/master/doc/sequentia/proposals/autonomous-committee.md)
+  states what members who deliberately sign twice would need; a Bitcoin reorganization of its
+  anchor still displaces it), timelocks are sized in wall-clock at Sequentia's 60-second
+  block spacing (the consensus minimum), and a channel's
   short-channel-id is announced only after its funding block's Bitcoin anchor is buried
   (`lightningd/chaintopology.c`, `lightningd/channel_gossip.c`). `rescan` defaults to `-1` on
   Sequentia networks (`lightningd/options.c`): the node re-walks the chain from height 1 on every
