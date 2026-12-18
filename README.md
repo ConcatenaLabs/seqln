@@ -137,10 +137,27 @@ make -j$(nproc)
 
 Binaries land in-tree: `lightningd/lightningd`, `cli/lightning-cli`, the subdaemons next to
 `lightningd/`, the signer-split daemons `lightningd/lightning_hsmd_proxy` and
-`lightningd/lightning_signerd`, and the watchtower broadcaster `speculad/speculad`.
+`lightningd/lightning_signerd` (selected at runtime with `--subdaemon=hsmd:...`), and the
+watchtower broadcaster `speculad/speculad`.
+
+There are no Sequentia-specific `./configure` flags or build-time `#ifdef` guards: every
+Sequentia code path is selected at runtime via `--network`. A single node's `lightningd` and its
+subdaemons must come from the exact same build; a version mismatch causes `lightningd` to log
+`"version ... : restarting"` and re-exec in a loop.
+
+## Contributing
 
 Contributions go as PRs against `sequentia-stable`, the only maintained branch (and the deployed
 one). `sequentia` is an older, diverged line kept for history; do not build from it.
+
+- Keep `upstream` (`ElementsProject/lightning`) configured as a git remote so fork changes stay
+  clearly distinguishable from upstream code. Prefer new files and runtime-gated call sites over
+  scattering edits through upstream files.
+- Before opening a PR, run `make check-source` and `make check-units`; CI runs both.
+- Never commit keys, seeds, `hsm_secret`, credentials, or build artifacts (avoid `git add -A` in a
+  built tree).
+- See [doc/sequentia-fork.md](doc/sequentia-fork.md) for fork-specific development rules, including
+  submodule updates, wire extraction patches, mock regeneration, and schema-coupled tests.
 
 ## Running against the Sequentia public testnet
 
@@ -160,8 +177,8 @@ lightningd --network=sequentia-testnet \
 
 (`--bitcoin-rpcconnect/--bitcoin-rpcport/--bitcoin-rpcuser/--bitcoin-rpcpassword` work as usual if
 you prefer explicit RPC credentials over a datadir/cookie. The node's RPC port on chain `test` is
-18776; 18332 is the port the node uses to reach its Bitcoin parent, and the `rpc_port` value in
-`bitcoin/chainparams.c` still says 18332.)
+18776, which `bitcoin/chainparams.c` sets as `rpc_port`; 18332 is the port the node uses to reach
+its Bitcoin parent.)
 
 The public testnet runs hosted SeqLN nodes behind an LSP at
 `https://sequentiatestnet.com/lsp`, which is the rail Ambra and the browser extension use: the
@@ -197,8 +214,9 @@ The same binary, database format, plugins, and RPC surface apply; see the upstre
 
 ## Testing
 
-- **Upstream suites**: `make check-units` for unit tests, `make pytest` (or
-  `uv run python -m pytest -v tests/`) for integration tests on Bitcoin regtest. See
+- **Upstream suites**: `make check-source` for static/wire/style checks, `make check-units` for
+  unit tests, and `make pytest` (or `uv run python -m pytest -v tests/`) for integration tests on
+  Bitcoin regtest. See
   [doc/contribute-to-core-lightning/testing.md](doc/contribute-to-core-lightning/testing.md).
   The same integration tests run on a local Sequentia chain with `TEST_NETWORK=sequentia-regtest`
   and the tools listed below; CI runs them on both networks. A test that cannot apply to
@@ -223,8 +241,15 @@ The same binary, database format, plugins, and RPC surface apply; see the upstre
   ELEMCLI=/path/to/sequentia-cli python3 tests/sequentia/verify_anchor_burial.py      # SCID announce gate
   ELEMCLI=/path/to/sequentia-cli python3 tests/sequentia/verify_block_parse.py        # single-block regression
   ```
-- **Signer**: `cargo test` in `contrib/seqln-signer/`, plus the byte-exact conformance harness
-  against libhsmd; see [contrib/seqln-signer/README.md](contrib/seqln-signer/README.md).
+- **Signer**: `cargo test` in `contrib/seqln-signer/`, `cargo check` in `contrib/seqln-signer/wasm/`
+  for the browser build, plus the byte-exact conformance harness against libhsmd; see
+  [contrib/seqln-signer/README.md](contrib/seqln-signer/README.md).
+- **CI** (`.github/workflows/ci.yaml`): runs on every pull request, every push to
+  `sequentia-stable`, and manual dispatch (`gh workflow run ci.yaml --ref <branch>`). Integration
+  jobs run `tests/` (including `tests/sequentia/`) on both Bitcoin regtest and Sequentia regtest
+  (with `sequentiad` version and checksum pinned in `.github/scripts/install-bitcoind.sh` and the
+  device signer built in the job). The valgrind, sanitizer, postgres, dual-fund, and Liquid jobs
+  run on Bitcoin regtest or Liquid only.
 
 ## Upstream documentation
 
