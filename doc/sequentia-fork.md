@@ -1249,7 +1249,10 @@ https://github.com/ConcatenaLabs/libwally-core, branch
 Build with `git submodule update --init --recursive` (or clone with `--recurse-submodules`); no
 manual patching is needed. A build tree from before the submodule moved keeps its old library,
 since `make` rebuilds libwally only when its headers change: run `make external-clean` once
-before `make`.
+before `make`. To advance `external/libwally-core` yourself, check out the new commit and run
+`git add external/libwally-core` before building: `make` runs `tools/refresh-submodules.sh`, which
+deletes any submodule that is not at the commit recorded in the index and checks the indexed commit
+out again, discarding unstaged moves or edits inside the submodule.
 
 ## 10. Tests
 
@@ -1427,11 +1430,29 @@ These four point at any reachable Sequentia node via `ELEMCLI` (path to `sequent
 default) and `SEQ_RPC_{HOST,PORT,USER,PASS}` environment variables; no host or credential is
 baked into the repo.
 
-Signer tests: `cargo test` in `contrib/seqln-signer/` plus the byte-exact conformance harness and
-WASM test scripts (see that README).
+Signer tests: `cargo test` in `contrib/seqln-signer/` and `cargo check` in
+`contrib/seqln-signer/wasm/` for the browser build (CI runs both in `check-compiled-source`), plus
+the byte-exact conformance harness and WASM test scripts (see that README).
 
 There is no `bitcoin/test/run-*.c` unit test for the anchored header; the Python scripts are the
 regression.
+
+### Development checks and coupled files
+
+- **Static and unit checks**: run `make check-source` and `make check-units` before merging to
+  `sequentia-stable`; CI runs both.
+- **Wire format patches**: adding a wire field requires updating both its CSV (`wire/peer_wire.csv`
+  or `wire/onion_wire.csv`) and its extraction patch (`wire/extracted_peer_90_sequentia.patch` or
+  `wire/extracted_onion_90_sequentia.patch`). `make check-wire-format` (part of `check-source`,
+  using the BOLT repository at `BOLTDIR`) rebuilds the CSVs from the BOLTs and the
+  `wire/extracted_*.patch` files in name order and fails on any difference. Keep wire encodings
+  backward-compatible so existing and updated daemons interoperate.
+- **Unit-test mocks**: changing a wire message or a mock requires regenerating its stubs with
+  `make update-mocks/<test>.c`.
+- **Coupled tests**: changing the device store version also requires updating
+  `tests/sequentia/test_keyless_start.py`; adding a database migration requires updating the
+  rollback list in `tests/sequentia/test_asset_withdraw.py`; changing `listpeerchannels` or other
+  SQL-backed RPC schemas requires updating `tests/test_plugin.py` (`test_sql`).
 
 ## Known hazards and limitations
 
@@ -1458,3 +1479,24 @@ Each verified present in the code as of 2026-07-08:
    least one P2WPKH coin in an accepted asset, large enough for the fee of every output of one
    breach; while it holds none, a breach goes unanswered (the tower logs it and retries each
    round), and the cheater's delayed outputs become spendable after the channel's delay.
+7. **Policy-asset asserts abort `lightningd` on asset channels.** Reading an output amount with a
+   policy-asset-asserting helper (such as `amount_asset_to_sat()`) on an asset-denominated channel
+   triggers `SIGABRT` in `lightningd` on both sides as soon as a commitment is negotiated. Read
+   output amounts asset-agnostically.
+8. **Subdaemon version mismatches put `lightningd` in a restart loop.** A node's `lightningd` and
+   all of its subdaemons must come from the exact same build. Each subdaemon reports its version
+   string, and on a mismatch `lightningd` logs `"version ... : restarting"` (`lightningd/subd.c`)
+   and re-execs itself.
+9. **A subdaemon crashing at init leaves an unowned channel.** `listpeerchannels` still reports
+   `CHANNELD_NORMAL` and a connected peer, but the `owner` field is missing and payment attempts
+   fail with `"unowned"` or `"First peer not ready"`. Check `owner` first when a channel stops
+   working after a restart.
+10. **`fundchannel_complete` does not verify funding amounts on Sequentia.** Elements/Sequentia
+    PSBTs do not give `fundchannel_complete` a value to check the funding output against, so it
+    accepts a 2-of-2 output worth less than the channel whose commitments cannot spend it. Callers
+    supplying an externally built funding transaction must verify the output's amount and asset
+    first (`tests/sequentia/test_external_funding.py`).
+11. **`contrib/crossasset-seq` must stay loaded while a forward is open.** `forward_htlc()`
+    refuses cross-asset forwards as a deliberate backstop; unloading `contrib/crossasset-seq` while
+    it holds an open forward causes `lightningd` to fail the incoming HTLC back while the outgoing
+    HTLC remains in flight.
