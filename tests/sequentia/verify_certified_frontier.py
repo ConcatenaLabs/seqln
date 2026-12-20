@@ -2,7 +2,7 @@
 """Regression check for the SeqLN certified-frontier clamp (spec section 6.1).
 
 Mirrors sequentia_certified_frontier() in plugins/bcli.c: given the node tip and
-its hash, return the highest quorum-certified height at or below the tip. bcli
+its hash, return the highest final height at or below the tip. bcli
 reports that frontier as blockcount so CLN's confirmation/minimum_depth math is
 denominated in certified depth, not raw Sequentia tip-distance.
 
@@ -32,22 +32,37 @@ def cli(*args):
                           text=True, timeout=30).stdout.strip()
 
 
-def real_certified(h, hsh):
-    return json.loads(cli("getblockheader", hsh))["poscertified"]
+def real_header(h, hsh):
+    return json.loads(cli("getblockheader", hsh))
 
 
-def frontier(tip, tip_hash, is_cert):
-    """Exact mirror of sequentia_certified_frontier()."""
-    if is_cert(tip, tip_hash):
-        return tip
-    back = 1
-    while back <= LOOKBACK and back <= tip:
+def final(header):
+    if header.get("posfinal") is None:
+        return header.get("poscertified") is True
+    return (header["posfinal"] is True
+            and header.get("anchorstatus") == "standing"
+            and header.get("unresolvedconflict") is False
+            and header.get("chain_operational") is True)
+
+
+def frontier(tip, tip_hash, read_header):
+    """Mirror the bounded search and its legacy-only fallback."""
+    legacy_only = True
+    for back in range(min(tip, LOOKBACK) + 1):
         h = tip - back
-        hsh = cli("getblockhash", str(h))
-        if is_cert(h, hsh):
+        hsh = tip_hash if back == 0 else cli("getblockhash", str(h))
+        try:
+            header = read_header(h, hsh) if hsh else None
+        except json.JSONDecodeError:
+            header = None
+        if not isinstance(header, dict):
+            legacy_only = False
+            continue
+        if final(header):
             return h
-        back += 1
-    return tip  # fail-open (committee stalled)
+        if header.get("posfinal") is not None:
+            legacy_only = False
+    return tip if legacy_only else 0
 
 
 def main():
@@ -57,7 +72,7 @@ def main():
     ok = True
 
     # 1. Healthy chain: certified frontier must equal the tip.
-    f1 = frontier(tip, tip_hash, real_certified)
+    f1 = frontier(tip, tip_hash, real_header)
     r1 = "ok" if f1 == tip else "FAIL"
     ok &= f1 == tip
     print(f"  [1] healthy-chain frontier == tip           {r1}  (frontier={f1}, tip={tip})")
@@ -65,14 +80,14 @@ def main():
     # 2. Force the tip uncertified -> must walk down one and return tip-1
     #    (tip-1 is certified on a healthy chain). Exercises getblockhash +
     #    getblockheader against live data.
-    once = lambda h, hsh: False if h == tip else real_certified(h, hsh)
+    once = lambda h, hsh: {"posfinal": False} if h == tip else real_header(h, hsh)
     f2 = frontier(tip, tip_hash, once)
     r2 = "ok" if f2 == tip - 1 else "FAIL"
     ok &= f2 == tip - 1
     print(f"  [2] tip uncertified -> frontier == tip-1     {r2}  (frontier={f2})")
 
     # 3. Synthetic: top 3 blocks uncertified -> frontier == tip-3.
-    synth = lambda h, hsh: h <= tip - 3
+    synth = lambda h, hsh: {"poscertified": h <= tip - 3}
     f3 = frontier(tip, tip_hash, synth)
     r3 = "ok" if f3 == tip - 3 else "FAIL"
     ok &= f3 == tip - 3

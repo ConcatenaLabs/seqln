@@ -48,6 +48,10 @@ struct bitcoind {
 
 	/* Override initialblockdownload (using canned blocks sets this) */
 	bool dev_ignore_ibd;
+
+	/* All-legacy stall fallback, valid only for this tip. */
+	char *legacy_stall_hash;
+	u32 legacy_stall_height;
 };
 
 static struct bitcoind *bitcoind;
@@ -451,38 +455,58 @@ static struct command_result *getrawblockbyheight(struct command *cmd,
 	}
 }
 
-/* SEQUENTIA (SeqLN spec section 6.1): "confirmed" for Lightning must mean
- * quorum-certified, not raw Sequentia tip-distance.  A Sequentia block carries
- * a `poscertified` flag in getblockheader; a certified block cannot be
- * displaced except by a Bitcoin-anchor reorg (tail truncation).  We therefore
- * report the *certified frontier* - the highest certified height <= the node
- * tip - as bcli's block/header count, so every minimum_depth and confirmation
- * check in CLN is denominated in certified depth.  When the frontier retreats
- * (only possible on a Bitcoin reorg orphaning an anchor), CLN's normal reorg
- * handling absorbs it.  Guarded by chainparams->has_anchor_header, so the
- * Bitcoin path is untouched.  The anchor-burial gate (section 6.2, two-stage
- * SCID) is a separate check at announcement time, not here. */
+/* SEQUENTIA (spec section 6.1): limit CLN confirmation depth to the
+ * highest block passing its PoS rule. Anchor burial at announcement time
+ * (section 6.2) remains a separate check. */
 #define SEQUENTIA_CERT_LOOKBACK 144
 
-/* Reads getblockheader.poscertified for a block hash.  Returns false if the
- * header could not be read/parsed; otherwise sets *certified. */
+enum sequentia_header_kind {
+	SEQ_UNREADABLE,
+	SEQ_LEGACY,
+	SEQ_EXPLICIT,
+};
+
+/* Distinguish a legacy header from an RPC failure. Only a successful
+ * header read can establish which finality rule applies. */
 static bool sequentia_block_certified(struct command *cmd,
 				      const char *blockhash,
-				      bool *certified)
+				      enum sequentia_header_kind *kind)
 {
 	struct bcli_result *res;
-	const jsmntok_t *tokens;
+	const jsmntok_t *tokens, *final, *status, *depth;
+	s64 anchor_depth;
+	bool certified, conflict, operational;
 	const char *err;
 
+	*kind = SEQ_UNREADABLE;
 	res = run_bitcoin_cli(cmd, cmd->plugin, "getblockheader", blockhash, NULL);
 	if (res->exitstatus != 0)
 		return false;
 	tokens = json_parse_simple(res->output, res->output, res->output_len);
-	if (!tokens)
+	if (!tokens || tokens->type != JSMN_OBJECT)
 		return false;
-	err = json_scan(tmpctx, res->output, tokens, "{poscertified:%}",
-			JSON_SCAN(json_to_bool, certified));
-	return err == NULL;
+	final = json_get_member(res->output, tokens, "posfinal");
+	if (!final || json_tok_is_null(res->output, final)) {
+		*kind = SEQ_LEGACY;
+		err = json_scan(tmpctx, res->output, tokens, "{poscertified:%}",
+				JSON_SCAN(json_to_bool, &certified));
+		return !err && certified;
+	}
+
+	*kind = SEQ_EXPLICIT;
+	status = json_get_member(res->output, tokens, "anchorstatus");
+	if (!status || !json_tok_streq(res->output, status, "standing"))
+		return false;
+	depth = json_get_member(res->output, tokens, "anchordepth");
+	if (!depth || !json_tok_is_num(res->output, depth)
+	    || !json_to_s64(res->output, depth, &anchor_depth) || anchor_depth < 1)
+		return false;
+	err = json_scan(tmpctx, res->output, tokens,
+			"{posfinal:%,unresolvedconflict:%,chain_operational:%}",
+			JSON_SCAN(json_to_bool, &certified),
+			JSON_SCAN(json_to_bool, &conflict),
+			JSON_SCAN(json_to_bool, &operational));
+	return !err && certified && !conflict && operational;
 }
 
 /* Trim trailing whitespace/newline that elements-cli appends to a bare
@@ -494,18 +518,20 @@ static char *sequentia_trim(const tal_t *ctx, const char *s, size_t len)
 	return tal_strndup(ctx, s, len);
 }
 
-/* Highest quorum-certified height at or below `tip` (whose hash is tip_hash).
- * Fast path: the committee certifies at the tip in normal operation, so a
- * single getblockheader suffices.  Falls back to walking down, bounded by
- * SEQUENTIA_CERT_LOOKBACK; a gap that large means the committee has stalled,
- * in which case we fail open (report the raw tip) but warn loudly. */
+/* Walk down from the tip. A gap beyond the bounded search leaves no
+ * verified height to report on an explicitly finalized chain. */
 static u32 sequentia_certified_frontier(struct command *cmd, u32 tip,
 					const char *tip_hash)
 {
-	bool certified = false;
+	enum sequentia_header_kind kind;
+	bool legacy_only;
 
-	if (sequentia_block_certified(cmd, tip_hash, &certified) && certified)
+	/* A fresh frontier walk supersedes any previous stall. */
+	bitcoind->legacy_stall_hash = tal_free(bitcoind->legacy_stall_hash);
+
+	if (sequentia_block_certified(cmd, tip_hash, &kind))
 		return tip;
+	legacy_only = kind == SEQ_LEGACY;
 
 	for (u32 back = 1; back <= SEQUENTIA_CERT_LOOKBACK && back <= tip; back++) {
 		u32 h = tip - back;
@@ -514,52 +540,51 @@ static u32 sequentia_certified_frontier(struct command *cmd, u32 tip,
 
 		res = run_bitcoin_cli(cmd, cmd->plugin, "getblockhash",
 				      tal_fmt(tmpctx, "%u", h), NULL);
-		if (res->exitstatus != 0)
+		if (res->exitstatus != 0) {
+			legacy_only = false;
 			continue;
+		}
 		hash = sequentia_trim(tmpctx, res->output, res->output_len);
-		if (sequentia_block_certified(cmd, hash, &certified) && certified)
+		if (sequentia_block_certified(cmd, hash, &kind))
 			return h;
+		if (kind != SEQ_LEGACY)
+			legacy_only = false;
+	}
+
+	if (!legacy_only) {
+		plugin_log(cmd->plugin, LOG_UNUSUAL,
+			   "Sequentia: no final block within %u of tip %u; "
+			   "holding frontier at zero",
+			   SEQUENTIA_CERT_LOOKBACK, tip);
+		return 0;
 	}
 
 	plugin_log(cmd->plugin, LOG_UNUSUAL,
 		   "Sequentia: no quorum-certified block within %u of tip %u; "
 		   "reporting raw tip (committee stalled?)",
 		   SEQUENTIA_CERT_LOOKBACK, tip);
+	bitcoind->legacy_stall_hash = tal_strdup(bitcoind, tip_hash);
+	bitcoind->legacy_stall_height = tip;
 	return tip;
 }
 
-/* The highest certified frontier this plugin has seen.  It can be stale-high
- * after an anchor reorg, which is why it is only trusted far below itself. */
-static u32 sequentia_frontier_hint;
-
-/* Is the block at `height` (hash `blockhash`) at or below the certified
- * frontier?  getchaininfo clamps the tip CLN starts from, but CLN then
- * follows the chain by asking for tip+1 here, so the same clamp must hold
- * here or a block certified below quorum (accepted only under the escaping
- * stall) would become CLN's tip.
- *
- * A block below quorum can only sit at the top of the chain: anything with a
- * certified block above it is inside the frontier.  So a block more than
- * SEQUENTIA_CERT_LOOKBACK below the last frontier seen needs no check (a
- * rescan from genesis costs one frontier walk in all), a block below it is in
- * view if it is certified itself, and anything else costs the frontier walk:
- * normally two calls, getblockchaininfo and the tip's header. */
+/* Explicit finality already reflects descendant proofs. Recheck the
+ * requested block even during a rescan: a cached height cannot establish
+ * current operational health or exclude an unresolved conflict. Only a
+ * legacy block can still need a search for a certificate above it. */
 static bool sequentia_block_in_view(struct command *cmd, u32 height,
 				    const char *blockhash)
 {
 	struct bcli_result *res;
 	const jsmntok_t *tokens;
 	const char *bestblockhash;
-	bool certified;
-	u32 blocks;
+	enum sequentia_header_kind kind;
+	u32 blocks, frontier;
 
-	if (height + SEQUENTIA_CERT_LOOKBACK <= sequentia_frontier_hint)
+	if (sequentia_block_certified(cmd, blockhash, &kind))
 		return true;
-
-	if (height <= sequentia_frontier_hint
-	    && sequentia_block_certified(cmd, blockhash, &certified)
-	    && certified)
-		return true;
+	if (kind != SEQ_LEGACY)
+		return false;
 
 	res = run_bitcoin_cli(cmd, cmd->plugin, "getblockchaininfo", NULL);
 	if (res->exitstatus != 0)
@@ -573,13 +598,20 @@ static bool sequentia_block_in_view(struct command *cmd, u32 height,
 		      JSON_SCAN_TAL(tmpctx, json_strdup, &bestblockhash)) != NULL)
 		return false;
 
-	sequentia_frontier_hint = sequentia_certified_frontier(cmd, blocks,
-							       bestblockhash);
-	if (height > sequentia_frontier_hint) {
+	/* Only a directly checked legacy block can use the stall hint.
+	 * A different tip, even at the same height, needs its own walk. */
+	if (bitcoind->legacy_stall_hash
+	    && blocks == bitcoind->legacy_stall_height
+	    && height <= blocks
+	    && streq(bestblockhash, bitcoind->legacy_stall_hash))
+		return true;
+
+	frontier = sequentia_certified_frontier(cmd, blocks, bestblockhash);
+	if (height > frontier) {
 		plugin_log(cmd->plugin, LOG_DBG,
 			   "Sequentia: block %u is above the certified "
 			   "frontier %u; holding it back", height,
-			   sequentia_frontier_hint);
+			   frontier);
 		return false;
 	}
 	return true;
@@ -634,7 +666,8 @@ static struct command_result *getchaininfo(struct command *cmd,
 
 	/* SEQUENTIA (spec 6.1): clamp the reported chain tip to the certified
 	 * frontier so CLN's confirmation/minimum_depth math counts only
-	 * quorum-certified blocks.  See sequentia_certified_frontier(). */
+	 * final blocks. Keep the raw header count so lightningd can wait
+	 * for finality to catch up to its wallet on restart. */
 	if (chainparams->has_anchor_header && blocks > 0) {
 		u32 frontier = sequentia_certified_frontier(cmd, blocks,
 							    bestblockhash);
@@ -644,10 +677,6 @@ static struct command_result *getchaininfo(struct command *cmd,
 				   "frontier %u", blocks, frontier);
 			blocks = frontier;
 		}
-		/* The certified chain is CLN's whole world: don't advertise
-		 * header progress past it either. */
-		if (headers > blocks)
-			headers = blocks;
 	}
 
 	response = jsonrpc_stream_success(cmd);
@@ -1112,6 +1141,8 @@ static struct bitcoind *new_bitcoind(const tal_t *ctx)
 	bitcoind->rpcclienttimeout = 60;
 	bitcoind->dev_no_fake_fees = false;
 	bitcoind->dev_ignore_ibd = false;
+	bitcoind->legacy_stall_hash = NULL;
+	bitcoind->legacy_stall_height = 0;
 
 	return bitcoind;
 }

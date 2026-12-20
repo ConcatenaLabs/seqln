@@ -78,27 +78,24 @@ live chain by `tests/sequentia/validate_live_blocks.py` and end-to-end through t
 
 ## 3. Anchor-aware safety layer
 
-Sequentia's consensus gives two facts Lightning can build on: a quorum-certified block is final
-against competing Sequentia blocks on a node that watches Bitcoin (`-validateanchor`) once it has
-stood on the active chain for its observation window with no unresolved competing certificate,
-and only a Bitcoin
-reorganization of its anchor displaces it (Bitcoin anchoring is supreme, and such a node follows a
-Bitcoin reorg in real time); and the chain tip is normally certified immediately. The quorum is a
-strict majority of the committee, which honest members cannot give two blocks at one height;
-[section 12.4 of the committee design](https://github.com/ConcatenaLabs/Sequentia/blob/master/doc/sequentia/proposals/autonomous-committee.md) states what members who deliberately sign twice would need. SeqLN encodes
-that honestly, all gated on `has_anchor_header`:
+The confirmation policy applies to chains with `has_anchor_header`:
 
 - **Certified-frontier confirmations** (`plugins/bcli.c`, `getchaininfo` and
-  `getrawblockbyheight`): `bcli` reports the highest `poscertified` height at or below the node
-  tip as `blockcount`/`headercount`, and answers a request for a block above that height as "not
-  yet known", so the chain CLN follows ends at the certified frontier and every
-  `minimum_depth`/confirmation check is denominated in certified depth, not raw tip-distance. A
-  block certified below quorum (accepted only under the escaping stall) joins CLN's chain once a
-  certified block lands on top of it. The walk down is bounded by `SEQUENTIA_CERT_LOOKBACK` (144); a gap that large
-  means the committee has stalled, and the clamp fails open with a loud warning. A frontier
-  retreat (Bitcoin-anchor reorg / tail truncation) is absorbed by CLN's normal reorg handling.
-- **`minimum_depth` = 1 and wall-clock timelocks** (`lightningd/options.c`): a certified funding
-  block is final in the sense above, so `funding_confirms = 1`. Timelocks are sized in wall-clock
+  `getrawblockbyheight`): the frontier bounds `blockcount`. The raw `headercount` lets
+  CLN wait on restart when the wallet is ahead of the frontier but within the headers.
+  For a header with explicit finality, `posfinal` and `chain_operational` must be true,
+  `unresolvedconflict` must be false, the block's `anchorstatus` must be `standing`,
+  and its `anchordepth` must be an integer of at least 1.
+  A block read checks that verdict directly, including during rescans. Earlier heights use
+  `poscertified` and can inherit a descendant's certificate. The walk covers the tip and
+  up to 144 predecessors. If none qualifies, only a scan of entirely legacy headers can
+  report the raw tip with a warning. An explicit or unreadable header in such a scan
+  holds the frontier at zero. During an all-legacy stall, reads of legacy blocks reuse
+  the fallback height while the tip hash matches. If the frontier retreats, CLN stops
+  advancing until finality recovers. Only a later block with a different parent
+  triggers reorganisation handling.
+- **`minimum_depth` = 1 and wall-clock timelocks** (`lightningd/options.c`): funding
+  requires one confirmation in this chain view. Timelocks are sized in wall-clock
   at Sequentia's 60-second block spacing (the consensus minimum since the testnet's 93,800 fork),
   each at least its Bitcoin-mainnet wall-clock equivalent: `locktime_blocks` (to_self_delay) 1440
   (~1 day), `cltv_expiry_delta` 270 (~4.3h), `cltv_final` 180 (~2.9h), `max_htlc_cltv` 20160
@@ -1468,9 +1465,8 @@ Each verified present in the code as of 2026-07-08:
    `contrib/holdinvoice-seq` and `contrib/crossasset-seq` do.
 3. **Mainnet chainparams are placeholders.** All-zero genesis, NULL fee asset; the `sequentia`
    network entry must not be used.
-4. **Committee-stall fail-open.** If the certified frontier is more than 144 blocks behind the tip
-   (a stalled committee), the bcli clamp fails open with a warning rather than halting; operators
-   should monitor for that log message.
+4. **Committee-stall fail-open.** If every header in the search is legacy and none
+   is certified, bcli reports the raw tip with a warning. Operators should monitor for it.
 5. **Penalty across an induced anchor reorg is untested.** Open, payment and mutual close of an
    issued-asset channel, and a breach of one answered by `speculad`, run in `tests/sequentia/`,
    and force-close resolution has been exercised on the testnet, but no test covers a penalty
