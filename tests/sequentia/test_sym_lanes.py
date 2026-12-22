@@ -158,6 +158,36 @@ def test_lanes_payments_and_swap(node_factory, bitcoind):
     wait_for(lambda: lanes(l2, l1)[silv] == 5_500_000_000)
 
 
+def test_lanes_dust_exposure_cap(node_factory, bitcoind):
+    """A node's cap on the dust it carries in flight holds in every lane of
+    a channel of several assets, not in the channel's own alone.  l2 takes
+    no more than 1,000 atoms of dust in flight.  In SILV, the channel's
+    second lane, a payment of 300 atoms (dust: it has no output in a
+    commitment) passes under the cap; one of 1,500 atoms, dust too, is over
+    it, and l2 fails it back instead of carrying it.  Payments with an
+    output of their own pass in both assets."""
+    l1, l2, gold, silv, ftxid = lanes_pair(
+        node_factory, bitcoind,
+        opts=[{}, {'max-dust-htlc-exposure-msat': 1_000_000}])
+
+    def pay_silv(msat):
+        inv = l2.rpc.call('invoice', {'amount_msat': msat, 'label': 'd%d' % msat,
+                                      'description': 'dust', 'asset': silv})
+        return l1.rpc.call('pay', {'bolt11': inv['bolt11'], 'retry_for': 10})
+
+    pay_silv(300_000)
+    wait_for(lambda: lanes(l2, l1)[silv] == 300_000)
+    with pytest.raises(RpcError):
+        pay_silv(1_500_000)
+    assert lanes(l2, l1) == {gold: 0, silv: 300_000}
+    assert l2.rpc.listinvoices('d1500000')['invoices'][0]['status'] == 'unpaid'
+
+    for asset in (gold, silv):
+        pay(l1, l2, 2_000_000_000, asset)
+    wait_for(lambda: lanes(l2, l1) == {gold: 2_000_000_000,
+                                       silv: 2_000_300_000})
+
+
 def atoms(v):
     from decimal import Decimal
     return int(Decimal(v) * PAR)

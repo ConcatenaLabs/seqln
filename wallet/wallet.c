@@ -3878,10 +3878,19 @@ void wallet_credit_note_save(struct wallet *w, u64 chan_dbid, bool issued,
 	if (exists) {
 		if (!n->preimage)
 			return;
+		/* The note saved becomes @n whole: its preimage opens @n's
+		 * payment hash, which @n's signature covers, and a claim
+		 * needs all three to agree.  One that has its preimage stays
+		 * as it is. */
 		stmt = db_prepare_v2(w->db, SQL("UPDATE credit_notes SET"
-						" preimage = ?"
+						" payment_hash = ?"
+						", signature = ?"
+						", preimage = ?"
 						" WHERE channel_id = ?"
-						" AND credit = ?;"));
+						" AND credit = ?"
+						" AND preimage IS NULL;"));
+		db_bind_sha256(stmt, &n->payment_hash);
+		db_bind_blob(stmt, n->sig.u8, sizeof(n->sig.u8));
 		db_bind_preimage(stmt, n->preimage);
 		db_bind_u64(stmt, chan_dbid);
 		db_bind_u64(stmt, n->credit);

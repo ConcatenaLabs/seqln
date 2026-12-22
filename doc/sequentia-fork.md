@@ -471,6 +471,23 @@ the provider cannot take that credit back:
 - a mutual close pays the holder its balance and the latest note, out of the provider's side.
   A close that leaves the note out is not signed by the holder, its node or its device.
 
+**What a note is worth.** The provider's signature says what it owes, not that it can pay.
+CLAIM takes a note's credit out of the provider's output and leaves the rest there, so no
+transaction pays a note for as much as that output holds, or more. A note is therefore held to
+the provider's output wherever it counts, and one that cannot be paid never takes the place of
+one that can:
+
+- the holder's node refuses a note, when it arrives and when its preimage does, whose credit is
+  more than the provider's balance can pay: the provider's side less the reserve, its HTLCs in
+  flight, the commitment's fee and the dust limit, the figure the provider itself issues
+  against;
+- channeld keeps a note as the floor, and tells the signer of it, only if the provider's output
+  of each side's commitment, as it stands and with the changes under way, pays more than the
+  note; otherwise lightningd hands it the next note below;
+- a mutual close pays the highest note the provider's side can pay;
+- onchaind holds every note the node can enforce and claims with the highest that the output
+  on chain can pay, leaving the rest above the dust limit when one does.
+
 What the provider can still do: before a note reaches the holder, the holder has the provider's
 word only, because the payment was made to the provider. The provider decides whether and when
 to issue a note, and the holder sees a payment it expected go uncredited. The provider can close
@@ -514,16 +531,19 @@ output under the CLAIM script would let one note pay a second time.
 **Notes on the wire.** The provider sends each note to the holder in the custom peer message
 48033 (odd, so a peer that does not know it ignores it): `[channel_id][u64 credit]
 [sha256 payment_hash][64 signature][u8 has_preimage][32 preimage]`, again whenever the channel
-reconnects. The holder's node checks the note against the channel's credit key and the preimage
-against its hash, keeps it (`credit_notes` table), and hands its latest to channeld, which tells
-the signer (`hsmd_credit_note`, with the preimage) before it signs anything more on the
-channel, and to onchaind.
+reconnects. The holder's node checks the note against the channel's credit key, the preimage
+against its hash and the credit against what the provider's balance can pay, keeps it
+(`credit_notes` table, one note for each credit, whole: a note saved with no preimage becomes
+the one that brings a preimage), and hands its latest to channeld, which tells the signer
+(`hsmd_credit_note`, with the preimage) before it signs anything more on the channel, and
+every note it can enforce to onchaind.
 
 **Commands.** `issuecredit id amount_msat payment_hash [preimage] [channel_id]` (provider):
 add `amount_msat` to the credit of the channel with peer `id`, sign the cumulative note and
 send it; refused when the provider's spendable balance less its dust limit cannot pay the new
 total. `addcreditnote id credit payment_hash signature [preimage] [channel_id]` (holder):
-keep a note received another way, refused unless the channel's credit key signed it.
+keep a note received another way, refused unless the channel's credit key signed it and the
+provider's balance can pay it.
 `listcreditnotes [id]`: every note of every credit channel, each with `peer_id`,
 `channel_id`, `role` (`provider` or `holder`), `credit`, `payment_hash`, `signature` and,
 once known, `preimage`. The plugin `contrib/credit-seq` issues notes from paid invoices:
@@ -531,21 +551,22 @@ once known, `preimage`. The plugin `contrib/credit-seq` issues notes from paid i
 and its `invoice_payment` hook calls `issuecredit` before accepting the payment, refusing the
 payment when no note can be issued.
 
-**On the chain.** When a commitment of the channel confirms, the holder's onchaind claims its
-latest note from the provider's output by CLAIM, with a fee coin from its wallet in any asset
+**On the chain.** When a commitment of the channel confirms, the holder's onchaind claims the
+highest of its notes that the provider's output can pay, by CLAIM, with a fee coin from its wallet in any asset
 the node accepts, and watches what remains for a later note; the provider's onchaind sweeps
 what remains after its delay. A claim on the holder's commitment with a fee coin in another
 asset is 464 vB.
 
 **Mutual close.** closingd's close pays the holder the latest note out of the provider's side
 (lightningd logs "Closing pays the holder ... of credit"). Each side computes the close from
-the latest note it holds; if they disagree, neither signature checks and the channel goes to
+the latest note it holds that the provider's side can pay; if they disagree, neither signature checks and the channel goes to
 chain, where the holder claims its note.
 
 **Signers.** libhsmd signs notes with the credit key (`hsmd_sign_credit_note`), the
 provider's PROVIDER leaf spends (`hsmd_sign_tcov_payment_to_us`), and acknowledges
 `hsmd_credit_note`. The device signer (`contrib/seqln-signer`) holds credit: it checks each
-note it is told of (the channel's id, the credit key's signature, the preimage), keeps the
+note it is told of (the channel's id, the credit key's signature, the preimage, and that the
+credit is less than the provider's output can hold on the commitments it has recorded), keeps the
 latest with its preimage in its channel store, validates the channel's commitments against
 the credit trees, refuses a commitment whose provider output cannot pay that note and a close
 that does not pay it, and signs a credit claim's fee coins. Its WASM build and SDK give a wallet
@@ -867,7 +888,10 @@ which picks the first hop's lane; `pay` passes the invoice's asset, and counts a
 holding the asset in any lane. A forward takes the incoming HTLC's asset into the next channel's
 lane of that asset, and refuses a channel without one. An invoice in an asset is payable over a
 channel holding it in any lane. A lane other than lane 0 carries no reserve and pays no fee; the
-channel's own lane keeps both.
+channel's own lane keeps both. Every lane is held to the channel's other limits: its HTLCs
+count against `max_accepted_htlcs` with every other lane's, and the value in flight
+(`max_htlc_value_in_flight_msat`) and the dust in flight (`--max-dust-htlc-exposure-msat`) are
+capped in each lane, in that lane's atoms, as in lane 0.
 
 **Swaps.** `symswap id give_asset give_msat take_asset take_msat [expiry_blocks]` asks the peer
 for a swap: we give `give_msat` of one lane's asset and take `take_msat` of another's. The request

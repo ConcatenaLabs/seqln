@@ -471,6 +471,11 @@ msgdata,channeld_credit_note,payment_hash,sha256,
 msgdata,channeld_credit_note,sig,bip340sig,
 msgdata,channeld_credit_note,preimage,?preimage,
 
+# SEQUENTIA: channeld kept nothing of that note: the provider's output of a
+# commitment could not pay it.  lightningd hands it the next note below.
+msgtype,channeld_credit_note_unpayable,1041
+msgdata,channeld_credit_note_unpayable,credit,u64,
+
 # SEQUENTIA: swaps between the lanes of a channel of several assets
 # (common/sym_lanes.h).  We ask for one: @swap is the swap as the peer will
 # send it (its owner the peer), which channeld then takes in a commitment

@@ -634,8 +634,13 @@ impl Signer {
     /// device keeps the latest, and the latest whose preimage it holds
     /// (`ChannelState::learn_credit`), and from then on refuses a commitment
     /// whose provider output could not pay the latest, and a close that
-    /// does not pay it. In enforce mode a note that fails a
-    /// check is refused; otherwise it is acknowledged and not kept.
+    /// does not pay it. So the note must also be one the provider's output
+    /// can pay on the commitments the device has recorded
+    /// (`policy::check_credit_payable`): the signature says what the
+    /// provider owes, not that it can pay, and a note for more would take
+    /// the place of the notes that can be claimed. In enforce mode a note
+    /// that fails a check is refused; otherwise it is acknowledged and not
+    /// kept.
     fn credit_note(&mut self, req: &Request) -> Outcome {
         let checked = (|| -> Result<policy::CreditNote, String> {
             let mut r = wire::Reader::new(&req.hsmd_msg);
@@ -676,6 +681,7 @@ impl Signer {
                     return Err("the preimage does not open the note's payment hash".to_string());
                 }
             }
+            policy::check_credit_payable(st, credit)?;
             Ok(policy::CreditNote { credit, payment_hash, sig, preimage })
         })();
         match checked {
@@ -11151,6 +11157,82 @@ mod tcov_tests {
         let mut again = credit_channel();
         again.merge_from(st);
         assert_eq!(again.credit.unwrap().credit, 45_000);
+    }
+
+    /// The provider's signature on a note says what it owes, not that its
+    /// output can pay it. A note for more than that output holds can never
+    /// be claimed, and the device acts on its highest note: kept, it stood
+    /// in for the note that can be claimed, in the copy a wallet keeps for
+    /// the claim, in every commitment (none could pay it) and in every
+    /// close. It is refused, whatever it claims, and the notes held stay.
+    #[test]
+    fn a_note_for_more_than_the_providers_output_is_refused() {
+        let mut s = credit_tracked(Policy::Enforce);
+        let split = |ours: u64| Some((7, policy::Split { ours, fee: 1_000, anchors: 0 }));
+        // Of the 1,000,000 funded, each commitment pays this side 300,000
+        // and 1,000 in fee: the provider's output holds 699,000 at most.
+        {
+            let st = s.store.get_mut(&PEER, DBID).unwrap();
+            st.local_split = split(300_000);
+            st.remote_split = split(300_000);
+        }
+        let x = |b: u8| [b; 32];
+        let note = |s: &Signer, credit: u64, b: u8| {
+            let h = taproot::sha256(&x(b));
+            note_req(cid(), credit, &h, &sign_note(s, credit, &h), Some(x(b)))
+        };
+        let enforceable = |s: &Signer| s.store.get(&PEER, DBID).unwrap().credit_enforceable.map(|n| n.credit);
+        assert!(matches!(s.handle(&note(&s, 45_000, 1)), Outcome::Reply(_)));
+        assert_eq!((held(&s).map(|n| n.credit), enforceable(&s)), (Some(45_000), Some(45_000)));
+
+        // Signed by the provider, preimage and all: for the whole output
+        // (a claim must leave something there), for more than it, for more
+        // than the channel, for the most a note can say.
+        for over in [699_000, 699_001, 1_000_000, 5_000_000, u64::MAX] {
+            let r = refused(&s.handle(&note(&s, over, 2)));
+            assert!(r.contains("CREDIT_NOTE refused"), "{r}");
+            assert!(r.contains(&format!("cannot pay a note of {over}")) && r.contains("699000"), "{r}");
+            assert_eq!((held(&s).map(|n| n.credit), enforceable(&s)), (Some(45_000), Some(45_000)));
+        }
+        let notes = s.credit_notes();
+        assert_eq!(notes.iter().map(|n| n.4.credit).collect::<Vec<_>>(), vec![45_000]);
+        // The commitments it held to the note it keeps still pass.
+        assert!(policy::check_credit_floor(s.store.get(&PEER, DBID).unwrap(), 699_000).is_ok());
+        assert_eq!(policy::credit_owed(s.store.get(&PEER, DBID).unwrap()), 45_000);
+
+        // One atom less is a note the output can pay.
+        assert!(matches!(s.handle(&note(&s, 698_999, 3)), Outcome::Reply(_)));
+        assert_eq!((held(&s).map(|n| n.credit), enforceable(&s)), (Some(698_999), Some(698_999)));
+
+        // Either commitment can reach the chain: the note is held to the
+        // one that pays the provider less.
+        for (local, remote) in [(300_000, 900_000), (900_000, 300_000)] {
+            let mut t = credit_tracked(Policy::Enforce);
+            {
+                let st = t.store.get_mut(&PEER, DBID).unwrap();
+                st.local_split = split(local);
+                st.remote_split = split(remote);
+            }
+            let r = refused(&t.handle(&note(&t, 150_000, 4)));
+            assert!(r.contains("cannot pay a note of 150000") && r.contains("99000"), "{r}");
+            assert!(held(&t).is_none());
+            assert!(matches!(t.handle(&note(&t, 98_999, 5)), Outcome::Reply(_)));
+            assert_eq!(held(&t).map(|n| n.credit), Some(98_999));
+        }
+
+        // Outside enforce mode it is acknowledged, and still not kept.
+        let mut p = credit_tracked(Policy::Permissive);
+        {
+            let st = p.store.get_mut(&PEER, DBID).unwrap();
+            st.local_split = split(300_000);
+            st.remote_split = split(300_000);
+        }
+        assert!(matches!(p.handle(&note(&p, u64::MAX, 6)), Outcome::Reply(_)));
+        assert!(held(&p).is_none());
+        // With no commitment recorded there is nothing to hold a note to.
+        let mut n = credit_tracked(Policy::Enforce);
+        assert!(matches!(n.handle(&note(&n, 800_000, 7)), Outcome::Reply(_)));
+        assert_eq!(held(&n).map(|c| c.credit), Some(800_000));
     }
 
     fn credit_commitment(outs: Vec<(Vec<u8>, u64)>) -> kernel::ElementsTx {

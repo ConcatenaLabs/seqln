@@ -7293,7 +7293,8 @@ static void handle_dev_quiesce(struct peer *peer, const u8 *msg)
 }
 
 /* SEQUENTIA: a credit channel's latest note (lightningd/credit.h): the
- * signer learns it before it signs anything more on this channel. */
+ * signer learns it before it signs anything more on this channel, if the
+ * provider's output can pay it. */
 static void handle_credit_note(struct peer *peer, const u8 *msg)
 {
 	u64 credit;
@@ -7306,6 +7307,19 @@ static void handle_credit_note(struct peer *peer, const u8 *msg)
 	if (!fromwire_channeld_credit_note(tmpctx, msg, &credit, &payment_hash,
 					   &sig, &preimage))
 		master_badmsg(WIRE_CHANNELD_CREDIT_NOTE, msg);
+	/* A note's CLAIM pays it out of the provider's output of a commitment.
+	 * One for more than that output holds can never be claimed, whoever
+	 * signed it: kept as the floor it would stop the channel, and told to
+	 * the signer it would take the place of the note that can be claimed.
+	 * lightningd hands us the next one below. */
+	if (!channel_credit_payable(peer->channel, credit)) {
+		status_unusual("Credit note %"PRIu64" is more than the"
+			       " provider's output can pay: not kept", credit);
+		wire_sync_write(MASTER_FD,
+				take(towire_channeld_credit_note_unpayable(NULL,
+									   credit)));
+		return;
+	}
 	/* The note's tag binds the funding outpoint (common/credit_scripts.h). */
 	derive_channel_id(&tagid, &peer->channel->funding);
 	reply = hsm_req(tmpctx, take(towire_hsmd_credit_note(NULL,
@@ -7453,6 +7467,7 @@ static void req_in(struct peer *peer, const u8 *msg)
 	case WIRE_CHANNELD_LOCAL_ANCHOR_INFO:
 	case WIRE_CHANNELD_REESTABLISHED:
 	case WIRE_CHANNELD_DEV_PEER_SHACHAIN:
+	case WIRE_CHANNELD_CREDIT_NOTE_UNPAYABLE:
 	case WIRE_CHANNELD_SYM_SWAP_REQUEST_REPLY:
 	case WIRE_CHANNELD_SYM_SWAP_ACCEPT_REPLY:
 		break;

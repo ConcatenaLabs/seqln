@@ -85,7 +85,7 @@ static bool option_anchors_zero_fee_htlc_tx;
 static bool option_seq_taproot_covenant;
 
 /* SEQUENTIA: a credit channel (common/credit_scripts.h): who provides, the
- * credit leaves' constants, and the latest note we hold, as its holder. */
+ * credit leaves' constants, and every note we can enforce, as its holder. */
 static bool option_seq_credit;
 static enum side credit_provider;
 static struct credit_params *credit_params;
@@ -95,7 +95,7 @@ struct credit_note_held {
 	struct bip340sig sig;
 	struct preimage preimage;
 };
-static struct credit_note_held *credit_note;
+static struct credit_note_held *credit_notes;
 
 /* SEQUENTIA: a symmetric channel (common/sym_scripts.h): its constants,
  * the states lightningd holds, the best of them we hold whole, who opened
@@ -175,8 +175,10 @@ struct tracked_output {
 	const struct tap_tree2 *tcov_tree;
 
 	/* SEQUENTIA: a credit output's B, the constant its CLAIM leaf counts
-	 * what was paid from (common/credit_scripts.h). */
+	 * what was paid from (common/credit_scripts.h), and the credit of the
+	 * note our claim of it under way uses. */
 	struct amount_sat credit_b;
+	u64 credit_claimed;
 
 	/* SEQUENTIA: a symmetric channel's state output: its state number
 	 * (-1 for KO), the R its update published, and its script. */
@@ -745,6 +747,7 @@ new_tracked_output(struct tracked_output ***outs,
 					       remote_htlc_sig);
 	out->tcov_tree = NULL;
 	out->credit_b = AMOUNT_SAT(0);
+	out->credit_claimed = 0;
 	out->sym_num = 0;
 	memset(&out->sym_rest, 0, sizeof(out->sym_rest));
 	out->sym_spk = NULL;
@@ -3987,9 +3990,54 @@ static bool tcov_revoke_leaf_paid_us(const struct tracked_output *out,
  * it owes to the holder's static payment script, the rest staying under the
  * same script.  As provider we sweep that output (or what a claim left of it)
  * to our wallet after our delay: by DELAY from our own commitment, by
- * PROVIDER from the holder's.  As holder we claim it with our latest note,
- * which lightningd hands us (onchaind_credit_note), and claim again whenever
- * a higher one arrives while some of it remains. */
+ * PROVIDER from the holder's.  As holder we claim it with the highest of our
+ * notes that it can pay (lightningd hands us each, onchaind_credit_note), and
+ * claim again whenever one that pays more arrives while some of it remains.
+ *
+ * CLAIM pays a note of c out of an output whose script counts from B: it
+ * leaves B - c under the same script, so no transaction satisfies it for
+ * c > B, and none that leaves nothing is valid.  The provider's signature on
+ * a note says nothing of B, so the highest note is not always one this
+ * output can pay: claiming with it alone would claim nothing, and leave the
+ * whole output to the provider after its delay. */
+
+/* Can an output whose CLAIM counts from @b, now holding @value, pay @n
+ * something and keep at least @keep? */
+static bool credit_note_pays(const struct credit_note_held *n,
+			     struct amount_sat b, struct amount_sat value,
+			     struct amount_sat keep)
+{
+	struct amount_sat paid, left;
+
+	if (!amount_sat_sub(&paid, b, value))
+		return false;
+	return n->credit > paid.satoshis /* Raw: credit atoms */
+		&& amount_sat_sub(&left, b, amount_sat(n->credit))
+		&& !amount_sat_is_zero(left)
+		&& amount_sat_greater_eq(left, keep);
+}
+
+/* The note to claim @out with: the highest that leaves what remains above
+ * the dust limit, or failing that the highest that leaves anything. */
+static const struct credit_note_held *credit_note_for(const struct tracked_output *out)
+{
+	const struct amount_sat keep[] = { dust_limit, AMOUNT_SAT(0) };
+
+	for (size_t k = 0; k < ARRAY_SIZE(keep); k++) {
+		const struct credit_note_held *best = NULL;
+
+		for (size_t i = 0; i < tal_count(credit_notes); i++) {
+			if (!credit_note_pays(&credit_notes[i], out->credit_b,
+					      out->sat, keep[k]))
+				continue;
+			if (!best || credit_notes[i].credit > best->credit)
+				best = &credit_notes[i];
+		}
+		if (best)
+			return best;
+	}
+	return NULL;
+}
 
 /* Is @o the provider's credit output of the commitment @holder holds? */
 static bool credit_match(const struct wally_tx_output *o,
@@ -4022,26 +4070,32 @@ static void credit_propose_own(struct tracked_output *out)
 		     TCOV_DEADLINE_SWEEP, OUR_DELAYED_RETURN_TO_WALLET);
 }
 
-/* Theirs: claimed with our note, if it owes more than was paid from it. */
+/* Theirs: claimed with the note of ours that takes most from it, if one
+ * owes more than was paid from it. */
 static void credit_propose_claim(struct tracked_output *out)
 {
-	struct amount_sat paid;
 	const struct tap_tree2 *tree = out->tcov_tree;
 	int leaf = tree->nleaves == 3 ? CREDIT_LEAF_CLAIM
 		: CREDIT_REMOTE_LEAF_CLAIM;
+	const struct credit_note_held *credit_note = credit_note_for(out);
 	const u8 *msg;
 
-	if (!credit_note)
-		return;
-	if (!amount_sat_sub(&paid, out->credit_b, out->sat))
-		paid = AMOUNT_SAT(0);
-	if (credit_note->credit <= paid.satoshis) { /* Raw: credit atoms */
-		status_debug("Credit note %"PRIu64" owes nothing more from %s"
-			     " (%s already paid)", credit_note->credit,
-			     fmt_bitcoin_outpoint(tmpctx, &out->outpoint),
-			     fmt_amount_sat(tmpctx, paid));
+	if (!credit_note) {
+		if (tal_count(credit_notes))
+			status_debug("No credit note of ours owes more from %s"
+				     " (%s of %s left)",
+				     fmt_bitcoin_outpoint(tmpctx, &out->outpoint),
+				     fmt_amount_sat(tmpctx, out->sat),
+				     fmt_amount_sat(tmpctx, out->credit_b));
 		return;
 	}
+	/* The claim under way already takes that much. */
+	if (out->proposal && out->credit_claimed == credit_note->credit)
+		return;
+	status_debug("Claiming credit note %"PRIu64" from %s",
+		     credit_note->credit,
+		     fmt_bitcoin_outpoint(tmpctx, &out->outpoint));
+	out->credit_claimed = credit_note->credit;
 	out->proposal = tal_free(out->proposal);
 	msg = towire_onchaind_spend_credit_claim(NULL, &out->outpoint,
 						 out->sat,
@@ -4153,10 +4207,13 @@ static void handle_onchaind_credit_note(struct tracked_output **outs,
 		master_badmsg(WIRE_ONCHAIND_CREDIT_NOTE, msg);
 	if (!option_seq_credit || credit_provider == LOCAL)
 		return;
-	if (credit_note && credit_note->credit >= n.credit)
-		return;
-	tal_free(credit_note);
-	credit_note = notleak(tal_dup(NULL, struct credit_note_held, &n));
+	for (size_t i = 0; i < tal_count(credit_notes); i++) {
+		if (credit_notes[i].credit == n.credit)
+			return;
+	}
+	if (!credit_notes)
+		credit_notes = notleak(tal_arr(NULL, struct credit_note_held, 0));
+	tal_arr_expand(&credit_notes, n);
 	status_debug("Credit note %"PRIu64" to claim", n.credit);
 
 	for (size_t i = 0; i < tal_count(outs); i++) {

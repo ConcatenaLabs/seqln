@@ -7,10 +7,12 @@ CHANNELD_TEST_PROGRAMS := $(CHANNELD_TEST_OBJS:.o=)
 ALL_C_SOURCES += $(CHANNELD_TEST_SRC)
 ALL_TEST_PROGRAMS += $(CHANNELD_TEST_PROGRAMS)
 
-# run-full_channel.o needs a special version of some common files!
-$(filter-out channeld/test/run-full_channel,$(CHANNELD_TEST_PROGRAMS)): libcommon.a
+# run-full_channel.o and run-channel_limits.o need a special version of some
+# common files!
+CHANNELD_TEST_FULL_CHANNEL := channeld/test/run-full_channel channeld/test/run-channel_limits
+$(filter-out $(CHANNELD_TEST_FULL_CHANNEL),$(CHANNELD_TEST_PROGRAMS)): libcommon.a
 
-channeld/test/run-full_channel:			\
+$(CHANNELD_TEST_FULL_CHANNEL):			\
 	$(BITCOIN_OBJS)				\
 	wire/towire.o				\
 	wire/fromwire.o				\

@@ -2202,6 +2202,36 @@ pub fn check_credit_floor(st: &ChannelState, theirs: u64) -> Result<(), String> 
     }
 }
 
+/// The most the provider's balance output can hold on a commitment whose
+/// split the device recorded: the funding less this side's own output, the
+/// fee and the anchors. HTLC outputs, which the record does not count, only
+/// lower it.
+fn provider_output_ceiling(st: &ChannelState, split: &Split) -> u64 {
+    st.funding_sats.saturating_sub(split.ours).saturating_sub(split.fee).saturating_sub(split.anchors)
+}
+
+/// A note is worth what the provider's balance output can pay: its CLAIM
+/// takes the credit out of that output and leaves the rest there, so no
+/// transaction pays a note for as much as the output holds, or more,
+/// whoever signed it. The device acts on its highest note
+/// ([`check_credit_floor`], [`credit_owed`], the copy a wallet keeps for the
+/// claim), so one that cannot be paid would stand in for every note that
+/// can. `credit` must therefore be less than the provider's output can hold
+/// on each commitment the device has recorded, ours and the peer's: either
+/// can reach the chain. With none recorded there is nothing to hold it to.
+pub fn check_credit_payable(st: &ChannelState, credit: u64) -> Result<(), String> {
+    for (whose, split) in [("ours", st.local_split), ("the peer's", st.remote_split)] {
+        let Some((n, split)) = split else { continue };
+        let most = provider_output_ceiling(st, &split);
+        if credit >= most {
+            return Err(format!(
+                "the provider's balance output holds at most {most} atoms on commitment {n} of                  {whose}, which cannot pay a note of {credit}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Hold the peer to the reserve this side requires of it (BOLT 2: a side's
 /// balance may start below it, but once there it does not go below it
 /// again). The reserve is what keeps a peer that broadcasts a revoked

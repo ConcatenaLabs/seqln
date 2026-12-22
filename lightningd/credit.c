@@ -116,13 +116,44 @@ struct credit_note *channel_credit_latest(const tal_t *ctx,
 					 credit_provider(channel) != LOCAL);
 }
 
-u64 channel_credit_owed(struct channel *channel)
+/* The highest note this node acts on (channel_credit_latest) that credits
+ * no more than @most; NULL if none. */
+static struct credit_note *credit_latest_within(const tal_t *ctx,
+						struct channel *channel,
+						u64 most)
 {
-	struct credit_note *n;
+	bool need_preimage = credit_provider(channel) != LOCAL;
+	struct credit_note **notes
+		= wallet_credit_notes(tmpctx, channel->peer->ld->wallet,
+				      channel->dbid);
+
+	for (size_t i = tal_count(notes); i > 0; i--) {
+		if (notes[i-1]->credit > most
+		    || (need_preimage && !notes[i-1]->preimage))
+			continue;
+		return tal_steal(ctx, notes[i-1]);
+	}
+	return NULL;
+}
+
+u64 channel_credit_owed(struct channel *channel,
+			struct amount_sat provider_side)
+{
+	struct credit_note *latest, *n;
 
 	if (!channel_has_credit(channel))
 		return 0;
-	n = channel_credit_latest(tmpctx, channel);
+	/* A note for more than the provider's side holds could not be claimed
+	 * on chain either: it takes nothing from the notes below it. */
+	n = credit_latest_within(tmpctx, channel,
+				 provider_side.satoshis); /* Raw: credit atoms */
+	latest = channel_credit_latest(tmpctx, channel);
+	if (latest && (!n || n->credit != latest->credit))
+		log_unusual(channel->log, "Credit note %"PRIu64" is more than"
+			    " the provider's %s: closing on %"PRIu64,
+			    latest->credit,
+			    fmt_amount_sat(tmpctx, provider_side),
+			    n ? n->credit : 0);
 	return n ? n->credit : 0;
 }
 
@@ -158,26 +189,69 @@ static void credit_send(struct channel *channel, const struct credit_note *n)
 		  n->credit, fmt_sha256(tmpctx, &n->payment_hash));
 }
 
-/* Hand the latest note to channeld or onchaind, whichever runs. */
+static void credit_tell_channeld(struct channel *channel,
+				 const struct credit_note *n)
+{
+	subd_send_msg(channel->owner,
+		      take(towire_channeld_credit_note(NULL, n->credit,
+						       &n->payment_hash,
+						       &n->sig, n->preimage)));
+}
+
+/* Hand our notes to channeld or onchaind, whichever runs.  channeld takes
+ * the latest, and asks for the one below if the provider's output cannot pay
+ * it (credit_channeld_unpayable).  onchaind takes every note we can enforce,
+ * the highest first: it claims with the highest that the output it finds on
+ * chain can pay. */
 static void credit_tell_owner(struct channel *channel)
 {
+	struct lightningd *ld = channel->peer->ld;
 	struct credit_note *n = channel_credit_latest(tmpctx, channel);
+	struct credit_note **notes;
 
 	if (!n || !channel->owner)
 		return;
-	if (streq(channel->owner->name, "channeld"))
-		subd_send_msg(channel->owner,
-			      take(towire_channeld_credit_note(NULL, n->credit,
-							       &n->payment_hash,
-							       &n->sig,
-							       n->preimage)));
-	else if (streq(channel->owner->name, "onchaind")
-		 && credit_provider(channel) != LOCAL && n->preimage)
+	if (streq(channel->owner->name, "channeld")) {
+		credit_tell_channeld(channel, n);
+		return;
+	}
+	if (!streq(channel->owner->name, "onchaind")
+	    || credit_provider(channel) == LOCAL)
+		return;
+	notes = wallet_credit_notes(tmpctx, ld->wallet, channel->dbid);
+	for (size_t i = tal_count(notes); i > 0; i--) {
+		n = notes[i-1];
+		if (!n->preimage)
+			continue;
 		subd_send_msg(channel->owner,
 			      take(towire_onchaind_credit_note(NULL, n->credit,
 							       &n->payment_hash,
 							       &n->sig,
 							       n->preimage)));
+	}
+}
+
+void credit_channeld_unpayable(struct channel *channel, const u8 *msg)
+{
+	u64 credit;
+	struct credit_note *n;
+
+	if (!fromwire_channeld_credit_note_unpayable(msg, &credit)) {
+		channel_internal_error(channel,
+				       "bad channeld_credit_note_unpayable %s",
+				       tal_hex(tmpctx, msg));
+		return;
+	}
+	/* What it could not pay takes nothing from the notes below it: the
+	 * next one is the one the channel keeps payable. */
+	n = credit ? credit_latest_within(tmpctx, channel, credit - 1) : NULL;
+	log_unusual(channel->log, "Credit note %"PRIu64" is more than the"
+		    " provider's output can pay: %s", credit,
+		    n ? tal_fmt(tmpctx, "falling back to the note of %"PRIu64,
+				n->credit)
+		    : "no note below it");
+	if (n && channel->owner && streq(channel->owner->name, "channeld"))
+		credit_tell_channeld(channel, n);
 }
 
 void credit_channel_started(struct channel *channel)
@@ -200,14 +274,48 @@ void credit_onchaind_started(struct channel *channel)
 		credit_tell_owner(channel);
 }
 
+/* The most the provider can owe in all: its balance as the commitments pay
+ * it, less the reserve, its HTLCs in flight, the commitment's fee and the
+ * dust limit (CLAIM leaves the rest as an output).  The provider counts its
+ * own side when it issues a note, the holder the provider's when it is given
+ * one: the same figure, so a note the provider could issue is one the holder
+ * keeps. */
+static u64 credit_capacity(const struct channel *channel)
+{
+	struct amount_msat avail = credit_provider(channel) == LOCAL
+		? channel_amount_spendable(channel)
+		: channel_amount_receivable(channel);
+	u64 atoms = avail.millisatoshis / 1000; /* Raw: atoms of the asset */
+	u64 dust = channel->channel_info.their_config.dust_limit.satoshis /* Raw: atoms */
+		> channel->our_config.dust_limit.satoshis /* Raw: atoms */
+		? channel->channel_info.their_config.dust_limit.satoshis /* Raw: atoms */
+		: channel->our_config.dust_limit.satoshis; /* Raw: atoms */
+
+	return atoms > dust ? atoms - dust : 0;
+}
+
+/* What the provider can still owe on top of @issued. */
+static bool credit_room(const struct channel *channel, u64 issued,
+			u64 *room)
+{
+	u64 most = credit_capacity(channel);
+
+	if (most <= issued)
+		return false;
+	*room = most - issued;
+	return true;
+}
+
 /* Holder: a note from the provider (by peer message, or given by anyone
- * with addcreditnote).  Kept if it is valid; returns why not otherwise. */
+ * with addcreditnote).  Kept if it is valid and the provider's balance can
+ * pay it; returns why not otherwise. */
 static const char *credit_receive(struct channel *channel,
 				  const struct credit_note *n)
 {
 	struct lightningd *ld = channel->peer->ld;
-	struct credit_note *latest;
+	struct credit_note **notes;
 	const char *why;
+	u64 most;
 
 	if (!channel_has_credit(channel))
 		return "not a credit channel";
@@ -216,13 +324,40 @@ static const char *credit_receive(struct channel *channel,
 	if (!credit_note_valid(channel, n, &why))
 		return why;
 
-	latest = channel_credit_latest(tmpctx, channel);
+	/* One note is kept for each credit.  Given again (the provider sends
+	 * its latest whenever the channel reconnects) it adds at most its
+	 * preimage; one that has its preimage is never replaced. */
+	notes = wallet_credit_notes(tmpctx, ld->wallet, channel->dbid);
+	for (size_t i = 0; i < tal_count(notes); i++) {
+		if (notes[i]->credit != n->credit)
+			continue;
+		if (!notes[i]->preimage && n->preimage)
+			break;
+		if (sha256_eq(&notes[i]->payment_hash, &n->payment_hash))
+			return NULL;
+		return "another note for that credit is already held";
+	}
+
+	/* The provider's signature says what it owes, not that it can pay.
+	 * A note's CLAIM takes it from the provider's output of a commitment
+	 * and no transaction can take more than that output holds; yet the
+	 * highest note is the one this node acts on.  So a note for more than
+	 * the provider's balance can pay is refused, when it comes and when
+	 * its preimage does: kept, it would take the place of every note
+	 * that can be claimed. */
+	most = credit_capacity(channel);
+	if (n->credit > most)
+		return tal_fmt(tmpctx, "the provider's balance in the channel"
+			       " can pay %"PRIu64" atoms of credit, not"
+			       " %"PRIu64, most, n->credit);
+
 	wallet_credit_note_save(ld->wallet, channel->dbid, false, n);
 	log_info(channel->log, "Credit note: %"PRIu64" in all, for payment %s%s",
 		 n->credit, fmt_sha256(tmpctx, &n->payment_hash),
 		 n->preimage ? "" : " (its preimage not yet known)");
-	/* A new highest enforceable note goes to whichever daemon runs. */
-	if (n->preimage && (!latest || latest->credit < n->credit))
+	/* Any newly saved enforceable note goes to whichever daemon runs, even
+	 * if a legacy higher unpayable note is already stored. */
+	if (n->preimage)
 		credit_tell_owner(channel);
 	return NULL;
 }
@@ -277,25 +412,6 @@ bool credit_handle_peer_msg(struct lightningd *ld,
 	if (why)
 		log_unusual(channel->log, "Refused a credit note from the peer:"
 			    " %s", why);
-	return true;
-}
-
-/* What the provider can still owe on top of @issued: its balance as the
- * holder's commitment pays it, less its HTLCs in flight, the commitment's
- * fee and the dust limit (CLAIM leaves the rest as an output). */
-static bool credit_room(const struct channel *channel, u64 issued,
-			u64 *room)
-{
-	struct amount_msat spendable = channel_amount_spendable(channel);
-	u64 atoms = spendable.millisatoshis / 1000; /* Raw: atoms of the asset */
-	u64 dust = channel->channel_info.their_config.dust_limit.satoshis /* Raw: atoms */
-		> channel->our_config.dust_limit.satoshis /* Raw: atoms */
-		? channel->channel_info.their_config.dust_limit.satoshis /* Raw: atoms */
-		: channel->our_config.dust_limit.satoshis; /* Raw: atoms */
-
-	if (atoms <= issued + dust)
-		return false;
-	*room = atoms - issued - dust;
 	return true;
 }
 
@@ -385,6 +501,9 @@ static struct command_result *json_issuecredit(struct command *cmd,
 			return command_fail(cmd, JSONRPC2_INVALID_PARAMS,
 					    "preimage is not payment_hash's");
 	}
+	/* A check signs and saves nothing. */
+	if (command_check_only(cmd))
+		return command_check_done(cmd);
 
 	/* Issuing again for a payment it already credited returns the note it
 	 * issued then (a hook replayed after a restart asks twice). */
@@ -488,6 +607,9 @@ static struct command_result *json_addcreditnote(struct command *cmd,
 	res = credit_channel_of(cmd, id, cid, false, &channel);
 	if (res)
 		return res;
+	/* A check keeps nothing. */
+	if (command_check_only(cmd))
+		return command_check_done(cmd);
 	n.credit = *credit;
 	n.payment_hash = *payment_hash;
 	n.sig = *sig;

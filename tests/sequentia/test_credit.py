@@ -13,6 +13,7 @@ Run with TEST_NETWORK=sequentia-regtest (README.md, "Testing").
 """
 from decimal import Decimal
 from fixtures import *  # noqa: F401,F403
+from hashlib import sha256
 from pyln.client import RpcError
 from pyln.testing.utils import TIMEOUT
 from utils import TEST_NETWORK, only_one, wait_for
@@ -141,9 +142,9 @@ def credit_twice(l1, l2, l3, gold):
     return held
 
 
-def pay_direct(src, dst, c, msat, asset, wait=True):
+def pay_direct(src, dst, c, msat, asset, wait=True, label='big'):
     """`src` pays an invoice of `dst` in one HTLC over channel `c`."""
-    inv = dst.rpc.call('invoice', {'amount_msat': msat, 'label': 'big',
+    inv = dst.rpc.call('invoice', {'amount_msat': msat, 'label': label,
                                    'description': 'big', 'asset': asset})
     dec = src.rpc.decode(inv['bolt11'])
     route = [{'id': dst.info['id'], 'channel': c['short_channel_id'],
@@ -275,6 +276,207 @@ def test_credit_floor_refuses_provider_htlc(node_factory, bitcoind):
     commitment = only_one(bitcoind.rpc.getrawmempool())
     bitcoind.generate_block(1, wait_for_mempool=commitment)
     check_claim(bitcoind, l3, commitment, 45_000_000, held[1]['preimage'], gold)
+
+
+def note_msg(l3, c, note):
+    """The peer message that carries `note` (lightningd/credit.h)."""
+    return (struct.pack('>H', 48033) + bytes.fromhex(c['channel_id'])
+            + struct.pack('>Q', note['credit'])
+            + bytes.fromhex(note['payment_hash'])
+            + bytes.fromhex(note['signature'])
+            + b'\x01' + bytes.fromhex(note['preimage'])).hex()
+
+
+def note_beyond_the_output(node_factory, bitcoind):
+    """A provider that signs a note for more than its output will pay.  l2
+    signs l3 a note for 150,000,000 atoms, with its preimage, while its 2 GOLD
+    in the channel can pay it and l3 is away, and keeps it back.  It credits
+    l3 honestly twice (45,000,000 atoms in all), then pays l3 1 GOLD over the
+    channel: its output is now about 1 GOLD, and the note it kept back is its
+    own signature for more than that output can ever pay."""
+    l1, l2, l3, gold, silv, c12, c23 = credit_setup(
+        node_factory, bitcoind,
+        holder_opts={'allow_warning': True}, provider_opts={'allow_warning': True})
+    tc.fund_node(bitcoind, l3, silv, 2 * PAR)
+    l3.stop()
+    x = os.urandom(32)
+    big = only_one(l2.rpc.call('issuecredit', {
+        'id': l3.info['id'], 'amount_msat': 150_000_000_000,
+        'payment_hash': sha256(x).hexdigest(), 'preimage': x.hex()})['notes'])
+    assert big['credit'] == 150_000_000 and big['preimage'] == x.hex()
+    forget_notes(l2)
+    l3.start()
+    for a, b in ((l2, l3), (l3, l2), (l1, l2)):
+        wait_for(lambda: chan(a, b)['peer_connected'])
+
+    held = credit_twice(l1, l2, l3, gold)
+    pay_direct(l2, l3, c23, 100_000_000_000, gold)
+    wait_for(lambda: chan(l3, l2)['htlcs'] == [] and chan(l2, l3)['htlcs'] == [])
+    wait_for(lambda: chan(l3, l2)['to_us_msat'] == 100_000_000_000)
+    return l1, l2, l3, gold, c23, held, big
+
+
+def keep_note(l3, l2, note):
+    """l3's node holds `note` as a node from before notes were held to the
+    provider's balance kept it: straight into its store."""
+    l3.stop()
+    db = sqlite3.connect(os.path.join(l3.daemon.lightning_dir, TEST_NETWORK,
+                                      'lightningd.sqlite3'))
+    (dbid,) = db.execute("SELECT DISTINCT channel_id FROM credit_notes").fetchone()
+    db.execute("INSERT INTO credit_notes (channel_id, issued, credit, payment_hash,"
+               " signature, preimage) VALUES (?, 0, ?, ?, ?, ?)",
+               (dbid, note['credit'], bytes.fromhex(note['payment_hash']),
+                bytes.fromhex(note['signature']), bytes.fromhex(note['preimage'])))
+    db.commit()
+    db.close()
+    l3.start()
+    wait_for(lambda: chan(l3, l2)['peer_connected'])
+    assert [n['credit'] for n in l3.rpc.call('listcreditnotes')['notes']] \
+        == [20_000_000, 45_000_000, note['credit']]
+
+
+def test_credit_note_beyond_output_refused(node_factory, bitcoind):
+    """A note is worth what the provider's output can pay: its CLAIM takes
+    the credit out of that output, so no transaction pays a note for more,
+    and the holder acts on its highest note.  A provider that signs one for
+    more than its output holds would retire every note it owes on: the
+    holder would claim with a note that claims nothing, and the provider
+    would sweep the whole output after its delay.
+
+    l3 refuses that note, sent by l2 as a note is and given by hand, and
+    keeps the 45,000,000 atoms it holds.  The channel still pays both ways.
+    l2 drops its commitment, and l3 claims its 45,000,000 atoms."""
+    l1, l2, l3, gold, c23, held, big = note_beyond_the_output(node_factory, bitcoind)
+
+    l2.rpc.sendcustommsg(l3.info['id'], note_msg(l3, c23, big))
+    l3.daemon.wait_for_log(r"Refused a credit note from the peer: the provider's"
+                           r" balance in the channel can pay \d+ atoms of credit,"
+                           r" not 150000000")
+    with pytest.raises(RpcError, match=r'Credit note refused: .* not 150000000'):
+        l3.rpc.call('addcreditnote', {'id': l2.info['id'], **{
+            k: big[k] for k in ('credit', 'payment_hash', 'signature', 'preimage')}})
+    assert l3.rpc.call('listcreditnotes')['notes'] == held
+    assert not l3.daemon.is_in_log('Credit note: 150000000 in all')
+
+    # The channel is not held up: l3 pays l2, l2 pays l3.
+    pay_direct(l3, l2, c23, 10_000_000_000, gold)
+    pay_direct(l2, l3, c23, 5_000_000_000, gold, label='again')
+    wait_for(lambda: chan(l3, l2)['htlcs'] == [])
+    # l2 still cannot pay l3 out of what it owes it.
+    with pytest.raises(RpcError, match='WIRE_TEMPORARY_CHANNEL_FAILURE'):
+        pay_direct(l2, l3, c23, 80_000_000_000, gold, label='more')
+
+    l2.rpc.dev_fail(l3.info['id'])
+    wait_for(lambda: len(bitcoind.rpc.getrawmempool()) == 1)
+    commitment = only_one(bitcoind.rpc.getrawmempool())
+    bitcoind.generate_block(1, wait_for_mempool=commitment)
+    check_claim(bitcoind, l3, commitment, 45_000_000, held[1]['preimage'], gold)
+
+
+def test_credit_note_beyond_output_kept_claims_the_payable(node_factory, bitcoind):
+    """l3's node already holds the note for more than l2's output can pay,
+    as one from before such a note was refused does.  It is still its
+    highest, and still worth nothing: every place the highest note is acted
+    on takes the highest that can be paid instead.  channeld does not keep it
+    as the floor (which no update could meet) and keeps the 45,000,000 atoms
+    below it payable; the channel pays both ways; l2 drops its commitment and
+    l3's onchaind, which holds every note, claims the 45,000,000 atoms."""
+    l1, l2, l3, gold, c23, held, big = note_beyond_the_output(node_factory, bitcoind)
+    keep_note(l3, l2, big)
+
+    l3.daemon.wait_for_log("Credit note 150000000 is more than the provider's output"
+                           " can pay: not kept")
+    l3.daemon.wait_for_log("Credit note 150000000 is more than the provider's output"
+                           " can pay: falling back to the note of 45000000")
+    l3.daemon.wait_for_log('Signer told of credit note 45000000')
+    assert not l3.daemon.is_in_log('Signer told of credit note 150000000')
+
+    wait_for(lambda: chan(l2, l3)['state'] == 'CHANNELD_NORMAL'
+             and chan(l2, l3)['peer_connected'])
+    pay_direct(l3, l2, c23, 10_000_000_000, gold)
+    pay_direct(l2, l3, c23, 5_000_000_000, gold, label='again')
+    wait_for(lambda: chan(l3, l2)['htlcs'] == [])
+    # The floor is the 45,000,000 atoms: l2 cannot take its balance under it.
+    forget_notes(l2)
+    wait_for(lambda: chan(l2, l3)['peer_connected'] and chan(l3, l2)['peer_connected'])
+    pay_direct(l2, l3, c23, 80_000_000_000, gold, wait=False, label='more')
+    l3.daemon.wait_for_log('Bad peer_add_htlc: CHANNEL_ERR_CHANNEL_CAPACITY_EXCEEDED')
+
+    l2.rpc.dev_fail(l3.info['id'])
+    wait_for(lambda: len(bitcoind.rpc.getrawmempool()) == 1)
+    commitment = only_one(bitcoind.rpc.getrawmempool())
+    bitcoind.generate_block(1, wait_for_mempool=commitment)
+    l3.daemon.wait_for_log('Claiming credit note 45000000 from')
+    claim = check_claim(bitcoind, l3, commitment, 45_000_000, held[1]['preimage'], gold)
+    assert not l3.daemon.is_in_log('Claiming credit note 150000000')
+    # What l2 sweeps after its delay is its own: the rest of the output.
+    sweep, j = tc.wait_spender_after(bitcoind, claim['txid'], 0, 14)
+    tc.mine_if_pending(bitcoind, sweep['txid'])
+
+
+def test_credit_note_beyond_output_kept_close_pays_the_payable(node_factory, bitcoind):
+    """With the unpayable note in l3's store, a mutual close pays l3 the
+    highest note l2's side can pay, the 45,000,000 atoms both nodes hold,
+    where it used to fail the channel for a credit above l2's balance."""
+    l1, l2, l3, gold, c23, held, big = note_beyond_the_output(node_factory, bitcoind)
+    keep_note(l3, l2, big)
+    wait_for(lambda: chan(l2, l3)['state'] == 'CHANNELD_NORMAL'
+             and chan(l2, l3)['peer_connected'])
+
+    res = l2.rpc.close(l3.info['id'])
+    assert res['type'] == 'mutual'
+    close = only_one(res['txids'])
+    bitcoind.generate_block(1, wait_for_mempool=close)
+    l3.daemon.wait_for_log("Credit note 150000000 is more than the provider's"
+                           " .*: closing on 45000000")
+    l3.daemon.wait_for_log('Closing pays the holder 45000000sat of credit')
+    wait_for(lambda: any(o['txid'] == close and o['status'] == 'confirmed'
+                         for o in l3.rpc.listfunds()['outputs']))
+    mine = only_one([o for o in l3.rpc.listfunds()['outputs'] if o['txid'] == close])
+    # Its 1 GOLD of balance and the 45,000,000 atoms of credit.
+    assert mine['amount_msat'] == 145_000_000_000
+    assert mine['asset'] == gold
+
+
+def test_credit_note_preimage_keeps_note_whole(node_factory, bitcoind):
+    """One note is kept for each credit, and a claim needs its signature,
+    its payment hash and that hash's preimage to agree.  l2 signs l3 a note
+    of 20,000,000 atoms for one payment, with no preimage, then one of the
+    same credit for another payment, with its preimage.  l3 keeps the second
+    whole: the first note's hash and signature under the second's preimage
+    would be a note no claim can use.  l3 then claims with it."""
+    l1, l2, l3, gold, silv, c12, c23 = credit_setup(
+        node_factory, bitcoind,
+        holder_opts={'allow_warning': True}, provider_opts={'allow_warning': True})
+    tc.fund_node(bitcoind, l3, silv, 2 * PAR)
+    x1, x2 = os.urandom(32), os.urandom(32)
+    first = only_one(l2.rpc.call('issuecredit', {
+        'id': l3.info['id'], 'amount_msat': 20_000_000_000,
+        'payment_hash': sha256(x1).hexdigest()})['notes'])
+    wait_for(lambda: len(l3.rpc.call('listcreditnotes')['notes']) == 1)
+    assert 'preimage' not in only_one(l3.rpc.call('listcreditnotes')['notes'])
+    forget_notes(l2)
+    wait_for(lambda: chan(l2, l3)['peer_connected'] and chan(l3, l2)['peer_connected'])
+    second = only_one(l2.rpc.call('issuecredit', {
+        'id': l3.info['id'], 'amount_msat': 20_000_000_000,
+        'payment_hash': sha256(x2).hexdigest(), 'preimage': x2.hex()})['notes'])
+    assert second['credit'] == first['credit'] == 20_000_000
+    assert second['signature'] != first['signature']
+    wait_for(lambda: 'preimage' in only_one(l3.rpc.call('listcreditnotes')['notes']))
+    kept = only_one(l3.rpc.call('listcreditnotes')['notes'])
+    assert {k: kept[k] for k in ('credit', 'payment_hash', 'signature', 'preimage')} \
+        == {k: second[k] for k in ('credit', 'payment_hash', 'signature', 'preimage')}
+    # A note that has its preimage is not replaced.
+    with pytest.raises(RpcError, match='another note for that credit is already held'):
+        l3.rpc.call('addcreditnote', {'id': l2.info['id'], 'credit': first['credit'],
+                                      'payment_hash': first['payment_hash'],
+                                      'signature': first['signature']})
+
+    l3.rpc.dev_fail(l2.info['id'])
+    wait_for(lambda: len(bitcoind.rpc.getrawmempool()) == 1)
+    commitment = only_one(bitcoind.rpc.getrawmempool())
+    bitcoind.generate_block(1, wait_for_mempool=commitment)
+    check_claim(bitcoind, l3, commitment, 20_000_000, x2.hex(), gold)
 
 
 def test_credit_keyless_holder_away_then_claims(node_factory, bitcoind, directory):
