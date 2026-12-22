@@ -21,7 +21,7 @@ use bitcoin::hashes::{sha256, Hash};
 use bitcoin::secp256k1::SecretKey;
 use seqln_signer::frame;
 use seqln_signer::kernel::{self, Kernel, BIP32_VER_TEST_PRIVATE, BIP32_VER_TEST_PUBLIC};
-use seqln_signer::policy::{self, ChannelState, Side};
+use seqln_signer::policy::{self, AnchorType, ChannelState, Side};
 use seqln_signer::wire::{self, msg, Writer};
 
 const MNEMONIC: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
@@ -132,7 +132,7 @@ fn channel(k: &Kernel) -> ChannelState {
         remote_delayed: point(k, 4),
         remote_funding: point(k, 5),
         option_static_remotekey: true,
-        option_anchors: false,
+        anchor_type: AnchorType::None,
         option_tcov: false,
         is_outbound: Some(true),
         local_shutdown_script: Vec::new(),

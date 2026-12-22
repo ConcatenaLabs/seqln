@@ -922,8 +922,9 @@ impl Signer {
     }
 
     /// Restore a persisted channel store. Entries already tracked live (a real
-    /// setup_channel this session) are NOT overwritten. Returns how many
-    /// entries were added; a bad MAC or malformed blob is refused whole.
+    /// setup_channel this session) are NOT overwritten, but take the entry's
+    /// closed and predates-validation marks. Returns how many entries were
+    /// added; a bad MAC or malformed blob is refused whole.
     pub fn import_channels(&mut self, bytes: &[u8]) -> Result<u32, String> {
         if bytes.len() < 32 {
             return Err("channel-store blob too short".to_string());
@@ -941,15 +942,18 @@ impl Signer {
         }
         let (entries, ledger, closes) = policy::decode_channel_store(payload)?;
         let mut added = 0u32;
+        let mut marked = false;
         for ((node_id, dbid), st) in entries {
-            if self.store.insert_if_absent(node_id, dbid, st) {
-                added += 1;
+            match self.store.insert_if_absent(node_id, dbid, st) {
+                policy::Imported::Added => added += 1,
+                policy::Imported::Marked => marked = true,
+                policy::Imported::Unchanged => {}
             }
         }
         let before = self.store.ledger.clone();
         self.store.ledger.merge_from(&ledger);
         let closes_changed = self.store.merge_closes(&closes);
-        if added > 0 || self.store.ledger != before || closes_changed {
+        if added > 0 || marked || self.store.ledger != before || closes_changed {
             self.store_dirty = true;
         }
         Ok(added)
@@ -4614,7 +4618,7 @@ fn parse_setup_channel(m: &[u8]) -> Option<ChannelState> {
     let remote_shutdown_script = r.take_bytes(rsl)?;
     let ctlen = r.u16()? as usize;
     let features = r.take_bytes(ctlen)?;
-    let (option_static_remotekey, option_anchors, option_tcov) = policy::parse_channel_type(&features);
+    let (option_static_remotekey, anchor_type, option_tcov) = policy::parse_channel_type(&features);
     let option_credit = option_tcov && policy::channel_type_has_credit(&features);
     let limits = parse_setup_channel_limits(&mut r)?;
     Some(ChannelState {
@@ -4629,7 +4633,7 @@ fn parse_setup_channel(m: &[u8]) -> Option<ChannelState> {
         remote_delayed,
         remote_funding,
         option_static_remotekey,
-        option_anchors,
+        anchor_type,
         option_tcov,
         is_outbound: Some(is_outbound),
         local_shutdown_script,
@@ -6935,19 +6939,23 @@ mod close_and_revocation_tests {
 
     /// A commitment of ours (`local`) at number n, or the peer's, carrying
     /// `htlcs`: to_local of the commitment's holder, to_remote, each HTLC,
-    /// the fee.
+    /// the fee, and on a channel with anchors the two of them, 330 each.
     fn commitment_with(s: &Signer, local: bool, n: u64, to_local: u64, to_remote: u64,
                        fee: u64, htlcs: &[Htlc]) -> Vec<u8> {
         let st0 = st(s).clone();
         let (side, pt) = if local { (Side::Local, our_point(s, n)) } else { (Side::Remote, point(s, 9)) };
         let local_spk = policy::expected_htlc_tx_to_local(s.kernel(), &PEER, DBID, &st0, side, &pt).unwrap();
-        let remote_spk = if local {
-            s.kernel().p2wpkh_scriptpubkey(&point(s, 2))
-        } else {
-            s.kernel().p2wpkh_scriptpubkey(&s.kernel().channel_basepoints(&PEER, DBID)[1])
-        };
+        let payment = if local { point(s, 2) } else { s.kernel().channel_basepoints(&PEER, DBID)[1] };
+        let mut remote_spk = s.kernel().p2wpkh_scriptpubkey(&payment);
         let (lt, sq) = obscured(s, n);
         let mut outs = Vec::new();
+        if st0.has_anchors() {
+            remote_spk = policy::p2wsh_spk(&policy::to_remote_anchored_wscript(&payment, 1));
+            let ours = s.kernel().pubkey_of(&s.kernel().channel_secrets(&PEER, DBID).funding);
+            for key in [ours, st0.remote_funding] {
+                outs.push((policy::p2wsh_spk(&policy::anchor_wscript(&key)), 330));
+            }
+        }
         if to_local > 0 {
             outs.push((local_spk, to_local));
         }
@@ -8145,6 +8153,177 @@ mod close_and_revocation_tests {
         assert!(refusal(&o).contains("VALIDATE_COMMITMENT_TX refused: it lists an HTLC of 5000000 msat") &&
                 refusal(&o).contains("leaves out an HTLC under 2000 atoms (1000 of dust limit"), "{}", outcome(&o));
         assert!(matches!(validate_with(&mut s, 1, 300_000, 694_000, 1_000, &[dust]), Outcome::Reply(_)));
+    }
+
+    /// `channel_type`s with static_remotekey (bit 12) and an anchor type:
+    /// the deprecated one (bit 20) and the zero-fee one (bit 22).
+    const ANCHOR_OUTPUTS: [u8; 3] = [0x10, 0x10, 0x00];
+    const ZERO_FEE_ANCHORS: [u8; 3] = [0x40, 0x10, 0x00];
+
+    /// The peer opened a channel of type `channel_type`, both dust limits
+    /// 5,460, and commitments 0 are done: 300,000 atoms are ours.
+    fn anchor_signer(channel_type: &[u8]) -> Signer {
+        let mut s = signer(Policy::Enforce);
+        s.set_now(1_000);
+        let mut setup = Setup::of(false);
+        setup.channel_type = channel_type.to_vec();
+        let mut m = setup.msg(&s);
+        let mut w = Writer::new(0);
+        for (typ, v) in [(1u64, 5_460u64), (3, 5_460), (5, 10_000), (7, 10_000)] {
+            w.tlv_record(typ, &v.to_be_bytes());
+        }
+        m.extend_from_slice(&w.into_vec()[2..]);
+        assert!(matches!(s.handle(&req(m)), Outcome::Reply(_)));
+        assert!(matches!(validate_with(&mut s, 0, 300_000, 698_340, 1_000, &[]), Outcome::Reply(_)));
+        assert!(matches!(sign_remote_with(&mut s, 0, 698_340, 300_000, 1_000, &[]), Outcome::Reply(_)));
+        s
+    }
+
+    /// HTLC transactions pay no fee on a zero-fee anchor channel, so an HTLC
+    /// at the owner's dust limit has an output there: listed without one, it
+    /// is refused on either commitment, and a millisatoshi less is dust. On
+    /// a channel of the deprecated anchor type the HTLC transaction pays a
+    /// fee, and the commitment's own bounds it.
+    #[test]
+    fn zero_fee_anchor_channel_trims_only_below_the_dust_limit() {
+        let mut s = anchor_signer(&ZERO_FEE_ANCHORS);
+        assert_eq!(st(&s).anchor_type, policy::AnchorType::ZeroFeeHtlc);
+        let line = "which is not dust: this commitment leaves out an HTLC under 5460 atoms (5460 of \
+            dust limit, and its HTLC transactions pay no fee)";
+        // The peer offers it: 5,460 atoms from its balance to the fee.
+        for msat in [5_460_000, 5_460_001, 6_459_999] {
+            let at = htlc(1, msat, 0xB3);
+            let atoms = msat / 1000;
+            let (theirs, fee) = (698_340 - atoms, 1_000 + atoms);
+            let o = sign_remote_trimmed(&mut s, 1, theirs, 300_000, fee, &[], &[at]);
+            println!("zero-fee anchors, {msat} msat left out of the peer's commitment: {}", outcome(&o));
+            assert!(refusal(&o).contains(line), "{}", outcome(&o));
+            let o = validate_trimmed(&mut s, 1, 300_000, theirs, fee, &[], &[at]);
+            assert!(refusal(&o).contains(line), "{}", outcome(&o));
+        }
+        let under = htlc(1, 5_459_999, 0xB3);
+        let o = sign_remote_trimmed(&mut s, 1, 692_881, 300_000, 6_459, &[], &[under]);
+        assert!(matches!(o, Outcome::Reply(_)), "{}", outcome(&o));
+        let o = validate_trimmed(&mut s, 1, 300_000, 692_881, 6_459, &[], &[under]);
+        assert!(matches!(o, Outcome::Reply(_)), "{}", outcome(&o));
+        // With its output, the one at the limit is an HTLC like any other.
+        let at = htlc(1, 5_460_000, 0xB3);
+        let o = sign_remote_with(&mut s, 2, 692_880, 300_000, 1_000, &[at]);
+        assert!(matches!(o, Outcome::Reply(_)), "{}", outcome(&o));
+        // The value of what is left out is still in the fee.
+        let o = sign_remote_trimmed(&mut s, 3, 698_340, 300_000, 1_000, &[], &[under]);
+        assert!(refusal(&o).contains("5459 atoms in all, but its fee is 1000"), "{}", outcome(&o));
+
+        let mut s = anchor_signer(&ANCHOR_OUTPUTS);
+        assert_eq!(st(&s).anchor_type, policy::AnchorType::AnchorOutputs);
+        let at = htlc(1, 6_460_000, 0xB3);
+        let o = sign_remote_trimmed(&mut s, 1, 691_880, 300_000, 7_460, &[], &[at]);
+        assert!(refusal(&o).contains("leaves out an HTLC under 6460 atoms"), "{}", outcome(&o));
+        let under = htlc(1, 6_459_999, 0xB3);
+        let o = sign_remote_trimmed(&mut s, 1, 691_881, 300_000, 7_459, &[], &[under]);
+        assert!(matches!(o, Outcome::Reply(_)), "{}", outcome(&o));
+    }
+
+    /// The two anchor types are different channel types: `setup_channel`
+    /// does not move a tracked channel from one to the other, nor to or from
+    /// none, before a restart or after it.
+    #[test]
+    fn setup_channel_does_not_change_the_anchor_type() {
+        let none = [0x10, 0x00];
+        let types: [(&[u8], policy::AnchorType); 3] = [
+            (&none, policy::AnchorType::None),
+            (&ANCHOR_OUTPUTS, policy::AnchorType::AnchorOutputs),
+            (&ZERO_FEE_ANCHORS, policy::AnchorType::ZeroFeeHtlc),
+        ];
+        for (held, anchor_type) in types {
+            let mut s = signer(Policy::Enforce);
+            let mut setup = Setup::of(true);
+            setup.channel_type = held.to_vec();
+            assert!(matches!(setup.send(&mut s), Outcome::Reply(_)));
+            // A record that holds something: not one a setup may replace.
+            s.store.get_mut(&PEER, DBID).unwrap().validated_through = Some(0);
+            let mut t = signer(Policy::Enforce);
+            assert_eq!(t.import_channels(&s.export_channels()), Ok(1));
+            for d in [&mut s, &mut t] {
+                for (named, _) in types {
+                    let mut p = Setup::of(true);
+                    p.channel_type = named.to_vec();
+                    let o = p.send(d);
+                    if named == held {
+                        assert!(matches!(o, Outcome::Reply(_)), "{}", outcome(&o));
+                    } else {
+                        assert!(refusal(&o).starts_with("SETUP_CHANNEL refused: it names another channel \
+                            type (anchors) than channel"), "{}", outcome(&o));
+                    }
+                    assert_eq!(st(d).anchor_type, anchor_type);
+                }
+            }
+        }
+        // The odd bits name the same types, and with both types named HTLC
+        // transactions pay no fee.
+        let parsed = |f: &[u8]| policy::parse_channel_type(f).1;
+        assert_eq!(parsed(&[0x20, 0x10, 0x00]), policy::AnchorType::AnchorOutputs);
+        assert_eq!(parsed(&[0x80, 0x10, 0x00]), policy::AnchorType::ZeroFeeHtlc);
+        assert_eq!(parsed(&[0x50, 0x10, 0x00]), policy::AnchorType::ZeroFeeHtlc);
+    }
+
+    /// A store older than version 17 says only whether a channel has
+    /// anchors: they are read as the zero-fee type.
+    #[test]
+    fn older_store_anchors_are_read_as_zero_fee() {
+        let mut s = signer(Policy::Enforce);
+        let mut setup = Setup::of(true);
+        setup.channel_type = ZERO_FEE_ANCHORS.to_vec();
+        assert!(matches!(setup.send(&mut s), Outcome::Reply(_)));
+        let v17 = policy::encode_channel_store(&s.store);
+        let at = 9 + policy::CHSTORE_ENTRY_LEN - 1;
+        let v1 = |anchors: u8| {
+            let mut b = v17[..at + 1].to_vec();
+            b[4] = 1;
+            b[at] = anchors;
+            policy::decode_channel_store(&b).map(|(e, _, _)| e[0].1.anchor_type)
+        };
+        assert_eq!(v1(0), Ok(policy::AnchorType::None));
+        assert_eq!(v1(1), Ok(policy::AnchorType::ZeroFeeHtlc));
+        assert!(v1(2).is_err());
+        let mut bad = v17.clone();
+        bad[at] = 3;
+        assert!(policy::decode_channel_store(&bad).is_err());
+    }
+
+    /// Importing a snapshot that marks a tracked channel closed (or as
+    /// predating validation) changes its record, though it adds none: the
+    /// host is told to save the store, or a restart from the one it saved
+    /// before would take the channel for live.
+    #[test]
+    fn imported_mark_on_a_tracked_channel_is_persisted() {
+        let marks: [fn(&mut ChannelState); 2] = [|st| st.closed = true, |st| st.predates_validation = true];
+        for mark in marks {
+            let mut s = paying_signer(false, 10_000, 300_000, 699_000);
+            // The host saved the live record.
+            assert!(s.take_channels_dirty());
+            let live = s.export_channels();
+            let mut snapshot = signer(Policy::Enforce);
+            assert_eq!(snapshot.import_channels(&live), Ok(1));
+            mark(snapshot.store.get_mut(&PEER, DBID).unwrap());
+            let marked = snapshot.export_channels();
+            // The same record again changes nothing.
+            assert_eq!(s.import_channels(&live), Ok(0));
+            assert!(!s.take_channels_dirty());
+            // The marked one does, once.
+            assert_eq!(s.import_channels(&marked), Ok(0));
+            assert!(s.take_channels_dirty());
+            assert_eq!(s.import_channels(&marked), Ok(0));
+            assert!(!s.take_channels_dirty());
+            // What the host saves now carries the mark across a restart, and
+            // the live snapshot does not clear it.
+            let mut t = signer(Policy::Enforce);
+            assert_eq!(t.import_channels(&s.export_channels()), Ok(1));
+            assert_eq!(t.import_channels(&live), Ok(0));
+            let want = snapshot.store.get(&PEER, DBID).unwrap();
+            assert_eq!((st(&t).closed, st(&t).predates_validation), (want.closed, want.predates_validation));
+            assert!(st(&t).closed || st(&t).predates_validation);
+        }
     }
 
     // ---- FORGET_CHANNEL keeps the record; SETUP_CHANNEL does not replace it ----
@@ -9410,7 +9589,7 @@ mod close_output_spend_tests {
     fn opening(asset: AssetKey, txid: [u8; 32], txout: u16, funding: u64, share: u64) -> ChannelState {
         let mut st = channel_in(asset);
         st.is_outbound = Some(true);
-        st.option_anchors = false;
+        st.anchor_type = policy::AnchorType::None;
         st.funding_txid = txid;
         st.funding_txout = txout;
         st.funding_sats = funding;
@@ -9639,7 +9818,7 @@ mod close_output_spend_tests {
             remote_delayed: [0x02; 33],
             remote_funding: [0x02; 33],
             option_static_remotekey: true,
-            option_anchors: true,
+            anchor_type: policy::AnchorType::ZeroFeeHtlc,
             option_tcov: false,
             is_outbound: Some(false),
             local_shutdown_script: Vec::new(),
@@ -9727,7 +9906,7 @@ mod tcov_tests {
             remote_delayed: bp[3],
             remote_funding: bp[4],
             option_static_remotekey: true,
-            option_anchors: false,
+            anchor_type: policy::AnchorType::None,
             option_tcov: true,
             is_outbound: Some(true),
             local_shutdown_script: Vec::new(),
@@ -10528,7 +10707,7 @@ mod tcov_tests {
         let mut f = vec![0u8; 22];
         f[22 - 1 - 172 / 8] |= 1 << (172 % 8);
         f[22 - 1 - 12 / 8] |= 1 << (12 % 8);
-        assert_eq!(policy::parse_channel_type(&f), (true, false, true));
+        assert_eq!(policy::parse_channel_type(&f), (true, policy::AnchorType::None, true));
         let s = tracked(Policy::Enforce);
         let blob = s.export_channels();
         let mut t = signer(Policy::Enforce);

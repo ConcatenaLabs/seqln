@@ -84,10 +84,13 @@ What enforce mode checks:
   can carry: at most 483 HTLCs offered by each side (BOLT 2's ceiling; `setup_channel` does not
   carry the number the two nodes negotiated), none of zero value, and one listed with no output
   must be dust there: together such HTLCs are at most the commitment's fee, where their value is,
-  and each is under the dust limit of the commitment's owner plus what is left of that fee (the
-  commitment's own base fee, which is never below an HTLC transaction's at the same feerate, so
-  the host's word for a feerate is not needed). A channel whose limits the node did not send is
-  held to the first of those two only. When this side opened the channel, and
+  and each is under the dust limit of the commitment's owner plus the most an HTLC transaction's
+  fee can be. That is nothing on a channel with zero-fee HTLC transactions
+  (`option_anchors_zero_fee_htlc_tx`), where every HTLC at or above the dust limit has an output;
+  on any other, the deprecated `option_anchor_outputs` included, it is what is left of the
+  commitment's fee (its own base fee, which is never below an HTLC transaction's at the same
+  feerate, so the host's word for a feerate is not needed). A channel whose limits the node did
+  not send is held to the first of those two only. When this side opened the channel, and
   so pays the commitment's fee, that fee is at most the payment limit of the channel's asset: a
   host that also ran the peer could otherwise raise the feerate (`update_fee`, which the opener
   sends) until our balance was the fee, and on Sequentia a fee goes to the block proposer.
@@ -377,7 +380,7 @@ The channel store (each channel's parameters, dust limits and reserves, revocati
 recorded balance, whether the peer has reached its reserve, the unrevoked commitments it validated,
 the number and txid of the peer's commitment it signed last, its payment tracking, whether it
 predates validation, whether the device signed a close of it and whether it is closed and
-forgotten, and the latest credit note it holds, the
+forgotten, which anchor type it has, and the latest credit note it holds, the
 approvals and charges against the payment limits, and the txids of the mutual closes the device
 signed) carries no secret and is authenticated by a MAC keyed from the seed. The native signer keeps it in
 `seqln-signer-channels` in its working directory (or the path in `SEQLN_SIGNER_STORE`): it

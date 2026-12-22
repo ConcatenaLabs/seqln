@@ -9,7 +9,7 @@
 
 use seqln_signer::dispatch::Signer;
 use seqln_signer::hsm_secret;
-use seqln_signer::policy::{ChannelState, Policy, Split};
+use seqln_signer::policy::{AnchorType, ChannelState, Policy, Split};
 
 const MNEMONIC: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
 const OTHER_MNEMONIC: &str = "legal winner thank year wave sausage worth useful legal winner thank yellow";
@@ -40,7 +40,11 @@ fn chan(seed: u8) -> ChannelState {
         remote_delayed: [seed.wrapping_add(4); 33],
         remote_funding: [seed.wrapping_add(5); 33],
         option_static_remotekey: true,
-        option_anchors: seed % 2 == 0,
+        anchor_type: match seed {
+            10 => AnchorType::AnchorOutputs,
+            20 => AnchorType::ZeroFeeHtlc,
+            _ => AnchorType::None,
+        },
         option_tcov: seed == 10,
         is_outbound: Some(seed % 3 == 0),
         local_shutdown_script: vec![0x00, 0x14, seed, seed],

@@ -24,7 +24,7 @@ use seqln_signer::frame;
 use seqln_signer::hsm_secret;
 use seqln_signer::noise::{self, Initiator, Transport};
 use seqln_signer::payments::{AssetKey, DefaultLimit};
-use seqln_signer::policy::{ChannelState, Policy};
+use seqln_signer::policy::{AnchorType, ChannelState, Policy};
 use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen]
@@ -405,6 +405,8 @@ impl Signer {
     /// equivalent to `setup_channel`, which also comes via the node. Refuses
     /// to overwrite a tracked channel (returns false). `funding_txid` is the
     /// DISPLAY-order 32 bytes (as RPC JSON shows it); reversed internally.
+    /// `option_anchors` is `option_anchors_zero_fee_htlc_tx`: a channel of
+    /// the deprecated anchor type is not armed this way.
     #[wasm_bindgen(js_name = armChannel)]
     #[allow(clippy::too_many_arguments)]
     pub fn arm_channel(
@@ -440,7 +442,7 @@ impl Signer {
             remote_delayed: arr33(remote_delayed, "remote_delayed")?,
             remote_funding: arr33(remote_funding, "remote_funding")?,
             option_static_remotekey,
-            option_anchors,
+            anchor_type: if option_anchors { AnchorType::ZeroFeeHtlc } else { AnchorType::None },
             option_tcov,
             // Not among the parameters a host reads off the node: learned
             // from the next setup_channel (ChannelState::merge_from).
