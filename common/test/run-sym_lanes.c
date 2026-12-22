@@ -183,6 +183,86 @@ int main(int argc, char *argv[])
 		assert(!fromwire_sym_state(tmpctx, &cursor, &max));
 	}
 
+	/* The peer's newest state is held with our signature alone.  Its
+	 * update over one lane publishes both, and they make it whole: the
+	 * message they sign names no lane, so they move every other lane
+	 * to it.  Each must be its own side's, of this very state. */
+	{
+		struct privkey po, pa;
+		struct sym_tree t, t2, ko;
+		struct sha256 m;
+		struct bip340sig so, sa, got_o, got_a;
+		const struct bip340sig *go, *ga;
+		struct sym_state *held, *whole, *other;
+		struct sym_output *moved;
+		struct sym_channel sc2;
+		struct bitcoin_outpoint funding2;
+		u8 **wit;
+
+		memset(po.secret.data, 0x11, sizeof(po.secret.data));
+		memset(pa.secret.data, 0x22, sizeof(pa.secret.data));
+		held = sym_state_new(tmpctx, REMOTE, 3, 7, outs);
+		sym_state_tree_of(tmpctx, &sc, held, &t);
+		sym_upd_msg(&sc, &t, &m);
+		tap_sign(&m, &po, &so);
+		tap_sign(&m, &pa, &sa);
+		/* We opened it: ours is the opener's. */
+		held->sig[LOCAL] = so;
+		held->has_sig[LOCAL] = true;
+		assert(!sym_state_signed(held, LOCAL, &go, &ga));
+
+		/* The peer's update of lane 1 from KO into it. */
+		sym_kickoff_tree(tmpctx, &sc, &ko);
+		wit = sym_update_witness(tmpctx, &so, &sa, &t, ko.upd,
+					 sym_tree_control_block(tmpctx, &ko,
+								SYM_LEAF_UPD));
+		assert(sym_parse_update_sigs((const u8 **)wit, &got_o, &got_a));
+		whole = sym_state_complete(tmpctx, &sc, held, LOCAL, &got_o,
+					   &got_a);
+		assert(whole && sym_state_signed(whole, LOCAL, &go, &ga));
+		assert(memeq(go->u8, 64, so.u8, 64));
+		assert(memeq(ga->u8, 64, sa.u8, 64));
+		assert(whole->owner == REMOTE && whole->commit_num == 3
+		       && whole->num == 7);
+		/* The same settlement, every lane's asset kept. */
+		assert(tal_count(whole->outs) == tal_count(held->outs));
+		for (size_t i = 0; i < tal_count(held->outs); i++)
+			assert(!held->outs[i].asset == !whole->outs[i].asset);
+		sym_state_tree_of(tmpctx, &sc, whole, &t2);
+		assert(sha256_eq(&t.merkle_root, &t2.merkle_root));
+		/* What was held is left as it was. */
+		assert(!held->has_sig[REMOTE]);
+
+		/* The peer opened it: the same two, each under its side. */
+		whole = sym_state_complete(tmpctx, &sc, held, REMOTE, &so, &sa);
+		assert(whole && memeq(whole->sig[REMOTE].u8, 64, so.u8, 64)
+		       && memeq(whole->sig[LOCAL].u8, 64, sa.u8, 64));
+
+		/* Swapped, or one side's twice: not each its own side's. */
+		assert(!sym_state_complete(tmpctx, &sc, held, LOCAL, &sa, &so));
+		assert(!sym_state_complete(tmpctx, &sc, held, LOCAL, &so, &so));
+		assert(!sym_state_complete(tmpctx, &sc, held, LOCAL, &sa, &sa));
+
+		/* Another number, the same settlement. */
+		other = sym_state_new(tmpctx, REMOTE, 3, 9, outs);
+		assert(!sym_state_complete(tmpctx, &sc, other, LOCAL, &so, &sa));
+		/* The same number, lane 1's balance moved by an atom. */
+		moved = tal_dup_talarr(tmpctx, struct sym_output, outs);
+		moved[3].amount.satoshis += 1; /* Raw: test */
+		moved[4].amount.satoshis -= 1; /* Raw: test */
+		other = sym_state_new(tmpctx, REMOTE, 3, 7, moved);
+		assert(!sym_state_complete(tmpctx, &sc, other, LOCAL, &so, &sa));
+		/* Another channel's (another funding, so another tag). */
+		funding2 = funding;
+		funding2.n++;
+		sym_channel_init(&sc2, &genesis, &funding2, &k[0], &k[1], a0,
+				 VL_DELAY);
+		assert(!sym_state_complete(tmpctx, &sc2, held, LOCAL, &so, &sa));
+		/* KO is no state anybody signs. */
+		other = sym_state_new(tmpctx, REMOTE, 0, -1, outs);
+		assert(!sym_state_complete(tmpctx, &sc, other, LOCAL, &so, &sa));
+	}
+
 	common_shutdown();
 	return 0;
 }

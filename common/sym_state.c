@@ -62,6 +62,32 @@ bool sym_state_signed(const struct sym_state *st, enum side opener,
 	return true;
 }
 
+struct sym_state *sym_state_complete(const tal_t *ctx,
+				     const struct sym_channel *sc,
+				     const struct sym_state *st,
+				     enum side opener,
+				     const struct bip340sig *sig_opener,
+				     const struct bip340sig *sig_accepter)
+{
+	struct sym_state *done;
+	struct sym_tree tree;
+	struct sha256 msg;
+
+	if (st->num < 0)
+		return NULL;
+	sym_state_tree_of(tmpctx, sc, st, &tree);
+	sym_upd_msg(sc, &tree, &msg);
+	if (!tap_check_sig(&msg, &sc->upd_key[SYM_OPENER], sig_opener)
+	    || !tap_check_sig(&msg, &sc->upd_key[SYM_ACCEPTER], sig_accepter))
+		return NULL;
+	done = sym_state_new(ctx, st->owner, st->commit_num, st->num,
+			     sym_state_outputs(tmpctx, st));
+	done->sig[opener] = *sig_opener;
+	done->sig[!opener] = *sig_accepter;
+	done->has_sig[LOCAL] = done->has_sig[REMOTE] = true;
+	return done;
+}
+
 struct amount_sat sym_state_total(const struct sym_state *st)
 {
 	struct amount_sat t = AMOUNT_SAT(0);

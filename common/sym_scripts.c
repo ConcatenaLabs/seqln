@@ -791,6 +791,20 @@ bool sym_parse_update_witness(const u8 **wit, s64 *n, struct sha256 *rest)
 	return true;
 }
 
+bool sym_parse_update_sigs(const u8 **wit, struct bip340sig *sig_opener,
+			   struct bip340sig *sig_accepter)
+{
+	s64 n;
+	struct sha256 rest;
+
+	if (!sym_parse_update_witness(wit, &n, &rest))
+		return false;
+	/* UPD reads the accepter's first (sym_update_witness). */
+	memcpy(sig_accepter->u8, wit[0], sizeof(sig_accepter->u8));
+	memcpy(sig_opener->u8, wit[1], sizeof(sig_opener->u8));
+	return true;
+}
+
 struct bitcoin_tx *sym_kickoff_tx(const tal_t *ctx,
 				  const struct chainparams *chainparams,
 				  const struct bitcoin_outpoint *funding,

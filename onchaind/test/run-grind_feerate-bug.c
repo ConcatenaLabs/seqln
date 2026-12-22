@@ -268,6 +268,10 @@ void sym_kickoff_tree(const tal_t *ctx UNNEEDED, const struct sym_channel *sc UN
 /* Generated stub for sym_marker_id */
 void sym_marker_id(const struct bitcoin_outpoint *issuer UNNEEDED, u8 marker[32])
 { fprintf(stderr, "sym_marker_id called!\n"); abort(); }
+/* Generated stub for sym_parse_update_sigs */
+bool sym_parse_update_sigs(const u8 **wit UNNEEDED, struct bip340sig *sig_opener UNNEEDED,
+			   struct bip340sig *sig_accepter UNNEEDED)
+{ fprintf(stderr, "sym_parse_update_sigs called!\n"); abort(); }
 /* Generated stub for sym_parse_update_witness */
 bool sym_parse_update_witness(const u8 **wit UNNEEDED, s64 *n UNNEEDED, struct sha256 *rest UNNEEDED)
 { fprintf(stderr, "sym_parse_update_witness called!\n"); abort(); }
@@ -279,6 +283,14 @@ void sym_rebuild_state(const tal_t *ctx UNNEEDED, const struct sym_channel *sc U
 /* Generated stub for sym_settle_witness */
 u8 **sym_settle_witness(const tal_t *ctx UNNEEDED, const struct sym_tree *tree UNNEEDED)
 { fprintf(stderr, "sym_settle_witness called!\n"); abort(); }
+/* Generated stub for sym_state_complete */
+struct sym_state *sym_state_complete(const tal_t *ctx UNNEEDED,
+				     const struct sym_channel *sc UNNEEDED,
+				     const struct sym_state *st UNNEEDED,
+				     enum side opener UNNEEDED,
+				     const struct bip340sig *sig_opener UNNEEDED,
+				     const struct bip340sig *sig_accepter UNNEEDED)
+{ fprintf(stderr, "sym_state_complete called!\n"); abort(); }
 /* Generated stub for sym_state_new */
 struct sym_state *sym_state_new(const tal_t *ctx UNNEEDED, enum side owner UNNEEDED,
 				u64 commit_num UNNEEDED, s64 num UNNEEDED,

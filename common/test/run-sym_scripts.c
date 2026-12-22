@@ -340,6 +340,45 @@ int main(int argc, char *argv[])
 		assert(!sym_parse_update_witness((const u8 **)w, &n, &r));
 	}
 
+	/* ... and both its signatures, in UPD's order: the accepter's is
+	 * the first item. */
+	{
+		struct bip340sig so, sa, got_o, got_a;
+		u8 **w;
+
+		memset(so.u8, 0x0b, sizeof(so.u8));
+		memset(sa.u8, 0xac, sizeof(sa.u8));
+		w = sym_update_witness(tmpctx, &so, &sa, &st, st.upd,
+				       sym_tree_control_block(tmpctx, &st,
+							      SYM_LEAF_UPD));
+		assert(memeq(w[0], tal_bytelen(w[0]), sa.u8, sizeof(sa.u8)));
+		assert(sym_parse_update_sigs((const u8 **)w, &got_o, &got_a));
+		assert(memeq(got_o.u8, 64, so.u8, 64));
+		assert(memeq(got_a.u8, 64, sa.u8, 64));
+
+		/* An annex changes nothing. */
+		{
+			u8 *annex = tal_arrz(w, u8, 3);
+
+			annex[0] = TAP_ANNEX_TAG;
+			tal_arr_expand(&w, annex);
+			memset(&got_o, 0, sizeof(got_o));
+			memset(&got_a, 0, sizeof(got_a));
+			assert(sym_parse_update_sigs((const u8 **)w, &got_o,
+						     &got_a));
+			assert(memeq(got_o.u8, 64, so.u8, 64));
+			assert(memeq(got_a.u8, 64, sa.u8, 64));
+			tal_resize(&w, 6);
+		}
+
+		/* Not an update's witness: a signature of another length, or
+		 * a settle's. */
+		w[1] = tal_arr(w, u8, 65);
+		assert(!sym_parse_update_sigs((const u8 **)w, &got_o, &got_a));
+		w = sym_settle_witness(tmpctx, &st);
+		assert(!sym_parse_update_sigs((const u8 **)w, &got_o, &got_a));
+	}
+
 	/* The mixed tree: a Simplicity leaf beside SETTLE. */
 	sym_state_tree(tmpctx, &sc, 7, outs, unhex(tmpctx, V_SIM_CMR), &mx);
 	check("mixed spk", sym_tree_spk(tmpctx, &mx), V_MIXED7_SPK);

@@ -65,6 +65,7 @@
 #include <bitcoin/feerate.h>
 #include <bitcoin/script.h>
 #include <bitcoin/tx.h>
+#include <ccan/array_size/array_size.h>
 #include <ccan/compiler/compiler.h>
 #include <ccan/err/err.h>
 #include <ccan/mem/mem.h>
@@ -1660,7 +1661,13 @@ static void defend_honest_close(struct watched_channel *c, long tip_height,
  * at each new block until its input is spent.  A reorg below what was
  * scanned restarts the walk from the funding output, so the tower always acts
  * on the chain as it now stands.  HTLC outputs of the settlement are left to
- * the node: claiming them needs its key. */
+ * the node: claiming them needs its key.
+ *
+ * The peer's newest state is stored with the node's signature alone.  An
+ * update into it on chain publishes both, and they move any lane there, as
+ * the message they sign names none: every lane is followed before any is
+ * defended, so a state the peer published over one lane of a channel of
+ * several assets is the one every other lane moves to (common/sym_lanes.h). */
 
 /* Where the walk of one channel's spends stands (cross-round). */
 struct sym_cursor {
@@ -1678,6 +1685,9 @@ struct sym_cursor {
 	struct bitcoin_outpoint cur;
 	s64 num;
 	struct sha256 rest;
+	/* The update signatures the update that made it published. */
+	bool has_sigs;
+	struct bip340sig sig_opener, sig_accepter;
 	struct amount_sat cur_sats;
 	u8 *cur_spk;
 	u32 cur_height;
@@ -1812,6 +1822,7 @@ static void sym_cursor_reset(struct sym_cursor *k)
 	k->scanned = 0;
 	k->cur = k->funding;
 	k->num = SYM_FUNDING_NUM;
+	k->has_sigs = false;
 	k->cur_spk = tal_free(k->cur_spk);
 	k->cur_height = 0;
 	k->done = false;
@@ -1913,6 +1924,8 @@ static void sym_follow(const struct spd_sym *s, struct sym_cursor *k,
 	u8 *spk;
 	s64 n;
 	struct sha256 rest;
+	struct bip340sig sig_op, sig_acc;
+	bool sigs = false;
 
 	if (k->num == SYM_FUNDING_NUM) {
 		struct sym_tree ko;
@@ -1973,7 +1986,9 @@ static void sym_follow(const struct spd_sym *s, struct sym_cursor *k,
 	} else {
 		u8 *leaf, *cb;
 
-		if (!sym_parse_update_witness((const u8 **)wit, &n, &rest)) {
+		if (!sym_parse_update_witness((const u8 **)wit, &n, &rest)
+		    || !sym_parse_update_sigs((const u8 **)wit, &sig_op,
+					      &sig_acc)) {
 			sym_say(k, "state %"PRId64" spent by %s, neither an"
 				" update nor a settle", k->num,
 				fmt_bitcoin_txid(tmpctx, txid));
@@ -1989,11 +2004,17 @@ static void sym_follow(const struct spd_sym *s, struct sym_cursor *k,
 			return;
 		}
 		k->rest = rest;
+		sigs = true;
 	}
 	a = wally_tx_output_get_amount(o);
 	k->cur.txid = *txid;
 	k->cur.n = i;
 	k->num = n;
+	k->has_sigs = sigs;
+	if (sigs) {
+		k->sig_opener = sig_op;
+		k->sig_accepter = sig_acc;
+	}
 	k->cur_sats = amount_sat(a.value);
 	tal_free(k->cur_spk);
 	k->cur_spk = tal_dup_talarr(k, u8, spk);
@@ -2196,11 +2217,79 @@ static u32 sym_feerate(long elapsed, u32 window, u32 rung)
 	return (u32)fr;
 }
 
-static void defend_sym_lane(const struct spd_sym *s, u16 lane, long tip,
-			    bool may_broadcast)
+/* Follow lane @lane's spends up to @tip: its cursor, if KO or a state
+ * output stands on it unspent; else NULL. */
+static struct sym_cursor *sym_walk(const struct spd_sym *s, u16 lane, long tip)
 {
 	struct sym_cursor *k = sym_cursor_get(s, lane);
 	enum spd_txout_state fs;
+
+	if (tip < 0)
+		return NULL;
+	if (!bitcoin_blkid_eq(&s->genesis, &chainparams->genesis_blockhash)) {
+		sym_say(k, "its record is for another chain: ignored");
+		return NULL;
+	}
+	fs = rpc_txout_state(tmpctx,
+			     fmt_bitcoin_txid(tmpctx, &k->funding.txid),
+			     k->funding.n);
+	if (fs == SPD_TXOUT_UNKNOWN)
+		return NULL;
+	if (fs == SPD_TXOUT_UNSPENT) {
+		if (k->scanned)
+			sym_cursor_reset(k);
+		return NULL;
+	}
+	if (!sym_scan(s, k, tip) || k->done || k->num == SYM_FUNDING_NUM)
+		return NULL;
+	/* Spent in a block this round's scan has not reached: the next
+	 * round follows it. */
+	if (rpc_txout_state(tmpctx, fmt_bitcoin_txid(tmpctx, &k->cur.txid),
+			    k->cur.n) != SPD_TXOUT_UNSPENT)
+		return NULL;
+	return k;
+}
+
+/* The state every lane moves to: the newest stored state held whole, or
+ * made whole by the signatures an update over any lane published. */
+static const struct sym_state *sym_best_whole(const struct spd_sym *s)
+{
+	enum side opener = s->we_opened ? LOCAL : REMOTE;
+	const struct sym_state *cands[] = { s->best, s->pending };
+	const struct sym_state *best = NULL;
+	const struct bip340sig *so, *sa;
+
+	for (size_t c = 0; c < ARRAY_SIZE(cands); c++) {
+		const struct sym_state *st = cands[c];
+
+		if (!st)
+			continue;
+		if (!sym_state_signed(st, opener, &so, &sa)) {
+			const struct sym_state *done = NULL;
+
+			for (u16 l = 0; l <= tal_count(s->lanes) && !done; l++) {
+				const struct sym_cursor *k = sym_cursor_get(s, l);
+
+				if (k->has_sigs && k->num == st->num)
+					done = sym_state_complete(tmpctx, &s->sc,
+								  st, opener,
+								  &k->sig_opener,
+								  &k->sig_accepter);
+			}
+			if (!done)
+				continue;
+			st = done;
+		}
+		if (!best || st->num > best->num)
+			best = st;
+	}
+	return best;
+}
+
+static void defend_sym_lane(const struct spd_sym *s, struct sym_cursor *k,
+			    const struct sym_state *best, long tip,
+			    bool may_broadcast)
+{
 	const struct sym_state *st;
 	const struct bip340sig *sig_op, *sig_acc;
 	struct sym_tree tree;
@@ -2212,32 +2301,8 @@ static void defend_sym_lane(const struct spd_sym *s, u16 lane, long tip,
 	const char **extra;
 	char *hex, *res;
 
-	if (tip < 0)
-		return;
-	if (!bitcoin_blkid_eq(&s->genesis, &chainparams->genesis_blockhash)) {
-		sym_say(k, "its record is for another chain: ignored");
-		return;
-	}
-	fs = rpc_txout_state(tmpctx,
-			     fmt_bitcoin_txid(tmpctx, &k->funding.txid),
-			     k->funding.n);
-	if (fs == SPD_TXOUT_UNKNOWN)
-		return;
-	if (fs == SPD_TXOUT_UNSPENT) {
-		if (k->scanned)
-			sym_cursor_reset(k);
-		return;
-	}
-	if (!sym_scan(s, k, tip) || k->done || k->num == SYM_FUNDING_NUM)
-		return;
-	/* Spent in a block this round's scan has not reached: the next
-	 * round follows it. */
-	if (rpc_txout_state(tmpctx, fmt_bitcoin_txid(tmpctx, &k->cur.txid),
-			    k->cur.n) != SPD_TXOUT_UNSPENT)
-		return;
-
-	update = s->best && s->best->num > k->num
-		&& sym_state_signed(s->best, s->we_opened ? LOCAL : REMOTE,
+	update = best && best->num > k->num
+		&& sym_state_signed(best, s->we_opened ? LOCAL : REMOTE,
 				    &sig_op, &sig_acc);
 	if (update) {
 		u8 *prev_leaf, *prev_cb, *spk;
@@ -2251,7 +2316,7 @@ static void defend_sym_lane(const struct spd_sym *s, u16 lane, long tip,
 		} else
 			sym_rebuild_state(tmpctx, &s->sc, k->num, &k->rest,
 					  &spk, &prev_leaf, &prev_cb);
-		sym_state_tree_of(tmpctx, &s->sc, s->best, &tree);
+		sym_state_tree_of(tmpctx, &s->sc, best, &tree);
 		witness = sym_update_witness(tmpctx, sig_op, sig_acc, &tree,
 					     prev_leaf, prev_cb);
 		outs = tal_arrz(tmpctx, struct sym_state_out, 1);
@@ -2261,8 +2326,10 @@ static void defend_sym_lane(const struct spd_sym *s, u16 lane, long tip,
 		/* The settle clock: UPD wants the lock time floor. */
 		if (s->sc.has_clock)
 			locktime = SYM_CLOCK_LOCKTIME_FLOOR;
-		sym_say(k, "%s %"PRId64" stands: replacing it by state %"PRId64,
-			k->num == -1 ? "KO" : "state", k->num, s->best->num);
+		sym_say(k, "%s %"PRId64" stands: replacing it by state %"PRId64
+			"%s", k->num == -1 ? "KO" : "state", k->num, best->num,
+			best != s->best ? ", whose signatures an update on"
+			" chain published" : "");
 	} else {
 		u8 *spk;
 
@@ -2360,18 +2427,28 @@ static void defend_sym_lane(const struct spd_sym *s, u16 lane, long tip,
 		" %"PRId64" -> txid %s (rung %u, ~%u reference atoms/kw, fee %"
 		PRIu64" atoms of asset %s)\n", s->dbid,
 		update ? tal_fmt(tmpctx, "the update to state %"PRId64,
-				 s->best->num) : "the settlement",
+				 best->num) : "the settlement",
 		k->num == -1 ? "KO" : "state", k->num, js->broadcast_txid,
 		js->rung, feerate,
 		js->fee_paid.satoshis, /* Raw: an atom count */
 		js->fee_asset_hex);
 }
 
-/* Every lane of the channel: a channel of one asset has lane 0 alone. */
+/* Every lane of the channel: a channel of one asset has lane 0 alone.  All
+ * are followed before any is defended: an update over one may make whole
+ * the state every lane moves to. */
 static void defend_sym(const struct spd_sym *s, long tip, bool may_broadcast)
 {
+	struct sym_cursor **ks = tal_arr(tmpctx, struct sym_cursor *,
+					 tal_count(s->lanes) + 1);
+	const struct sym_state *best;
+
 	for (u16 l = 0; l <= tal_count(s->lanes); l++)
-		defend_sym_lane(s, l, tip, may_broadcast);
+		ks[l] = sym_walk(s, l, tip);
+	best = sym_best_whole(s);
+	for (u16 l = 0; l <= tal_count(s->lanes); l++)
+		if (ks[l])
+			defend_sym_lane(s, ks[l], best, tip, may_broadcast);
 }
 
 /* ---- Sole-broadcaster lease (heartbeat, not a static lockfile) ------------ *

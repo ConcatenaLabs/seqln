@@ -51,6 +51,19 @@ bool sym_state_signed(const struct sym_state *st, enum side opener,
 		      const struct bip340sig **sig_opener,
 		      const struct bip340sig **sig_accepter);
 
+/* A copy of @st holding @sig_opener and @sig_accepter, which an update into
+ * it published on chain (sym_parse_update_sigs), or NULL unless each is its
+ * side's signature, under @sc's update key, of @st's message.  The peer
+ * holds its newest state whole before this node does: once it publishes
+ * that state over one lane of a channel of several assets, these move every
+ * other lane there too (common/sym_lanes.h). */
+struct sym_state *sym_state_complete(const tal_t *ctx,
+				     const struct sym_channel *sc,
+				     const struct sym_state *st,
+				     enum side opener,
+				     const struct bip340sig *sig_opener,
+				     const struct bip340sig *sig_accepter);
+
 /* The total its settlement pays. */
 struct amount_sat sym_state_total(const struct sym_state *st);
 
