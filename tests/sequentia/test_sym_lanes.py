@@ -315,6 +315,149 @@ def test_lanes_keyless_watcher(node_factory, bitcoind, directory):
                          for o in l2.rpc.listfunds()['outputs']))
 
 
+def mempool_spender(bitcoind, txid, n):
+    """The transaction the mempool holds spending txid:n, and the input
+    that spends it; None if there is none."""
+    for t in bitcoind.rpc.getrawmempool():
+        d = bitcoind.rpc.getrawtransaction(t, 1)
+        for i, vin in enumerate(d['vin']):
+            if vin.get('txid') == txid and vin.get('vout') == n:
+                return d, i
+    return None
+
+
+def strand_lane(node_factory, bitcoind, executor, opts=None):
+    """l1 offers l2 an HTLC in GOLD over a channel of GOLD and SILV.  l2
+    takes it into its new state and never sends revoke_and_ack (it drops
+    the connection each time it would): l2 holds that state with both
+    update signatures, l1 with its own alone.  With l1 offline, l2 closes
+    and puts that state over each lane's KO, and only GOLD's update is
+    mined: SILV's is held out of every block, and l2 goes offline too.
+    GOLD's lane stands at the new state and SILV's at KO; the newest state
+    l1 holds whole is older, and GOLD's lane cannot go back to it.  Returns
+    the nodes, the assets, the funding, SILV's KO, the held update's txid,
+    GOLD's update and the new state's number."""
+    l1, l2, gold, silv, ftxid = lanes_pair(
+        node_factory, bitcoind,
+        opts=[opts or {}, {'disconnect': ['-WIRE_REVOKE_AND_ACK'] * 10}])
+    c = chan(l1, l2)
+    gold_n, silv_n = lane_outnums(bitcoind, ftxid, c, silv)
+    # l2 pays for both kickoffs, then both updates, at once.
+    for _ in range(3):
+        fund_node(bitcoind, l2, silv, PAR)
+
+    executor.submit(pay, l1, l2, 5_000_000_000, gold)
+    l2.daemon.wait_for_log('dev_disconnect: -WIRE_REVOKE_AND_ACK')
+    l1.stop()
+
+    l2.rpc.dev_fail(l1.info['id'])
+    wait_for(lambda: mempool_spender(bitcoind, ftxid, gold_n)
+             and mempool_spender(bitcoind, ftxid, silv_n))
+    ko = {}
+    for asset, n in ((gold, gold_n), (silv, silv_n)):
+        d, i = mempool_spender(bitcoind, ftxid, n)
+        ko[asset] = (d['txid'], i)
+    bitcoind.generate_block(1)
+    for asset in ko:
+        assert bitcoind.rpc.gettxout(*ko[asset], False) is not None
+
+    wait_for(lambda: all(mempool_spender(bitcoind, *ko[a]) for a in ko))
+    upd = {a: mempool_spender(bitcoind, *ko[a]) for a in ko}
+    state = update_n(*upd[gold])
+    assert update_n(*upd[silv]) == state
+    l2.stop()
+
+    held = upd[silv][0]['txid']
+    bitcoind.rpc.prioritisetransaction(held, None, -10**8)
+    bitcoind.generate_block(1)
+    assert bitcoind.rpc.gettxout(upd[gold][0]['txid'], upd[gold][1], False)
+    assert bitcoind.rpc.gettxout(*ko[silv], False)
+    assert held in bitcoind.rpc.getrawmempool()
+    print("state", state, "stands over GOLD's lane alone; SILV's lane at KO",
+          "{}:{}".format(*ko[silv]))
+    return l1, l2, gold, silv, ftxid, ko[silv], held, upd[gold], state
+
+
+def test_lanes_peer_state_on_one_lane(node_factory, bitcoind, executor):
+    """The peer publishes its newest state, which this node holds with its
+    own signature alone, over one lane only (strand_lane).  The settle
+    needs every lane at one state.  The two update signatures that update
+    published move any lane, since the message they sign names none: l1
+    takes them from the chain, moves SILV's lane to that state itself, and
+    settles both lanes, its HTLC's output among the settlement."""
+    l1, l2, gold, silv, ftxid, silv_ko, held, gold_upd, state = \
+        strand_lane(node_factory, bitcoind, executor)
+
+    l1.start()
+    l1.daemon.wait_for_log(r'State {} is whole now: update {} published both'
+                           ' its signatures'.format(state, gold_upd[0]['txid']))
+    # SILV's lane, from KO to the settle: l1 moves it to that state (it may
+    # first have moved it to its own, older one), never by the held update.
+    silv_lane = follow_lane(bitcoind, *silv_ko)
+    settle, _ = silv_lane[-1]
+    assert all(d['txid'] != held for d, _ in silv_lane)
+    moved, k = silv_lane[-2]
+    assert update_n(moved, k) == state
+    assert moved['vout'][k]['asset'] == silv
+    # One settle for both lanes, GOLD's input the peer's own update.
+    assert any(v.get('txid') == gold_upd[0]['txid'] and v.get('vout') == gold_upd[1]
+               for v in settle['vin'])
+    l1.daemon.wait_for_log('Settling state {} over its 2 lanes'.format(state))
+    # The settlement: l1's balance in each asset, and its HTLC in GOLD.
+    outs = {}
+    for o in settle['vout'][:3]:
+        outs.setdefault(o['asset'], []).append(atoms(o['value']))
+    assert sorted(outs[gold]) == sorted([GOLD_CAP - 5_000_000, 5_000_000])
+    assert outs[silv] == [SILV_CAP]
+    l1.daemon.wait_for_log('Telling lightningd about OUR_HTLC_TIMEOUT_TO_US'
+                           ' to resolve SYM_SETTLE/OUR_HTLC')
+    for asset, msat in ((gold, (GOLD_CAP - 5_000_000) * 1000),
+                        (silv, SILV_CAP * 1000)):
+        wait_for(lambda: any(o['txid'] == settle['txid'] and o['asset'] == asset
+                             and o['amount_msat'] == msat
+                             for o in l1.rpc.listfunds()['outputs']))
+
+
+def test_lanes_peer_state_on_one_lane_tower(node_factory, bitcoind, executor,
+                                            directory):
+    """As test_lanes_peer_state_on_one_lane, with l1 offline throughout:
+    speculad, holding l1's store (its best state and the peer's newest,
+    which l1 signed alone), takes the update signatures from GOLD's lane
+    and moves SILV's lane to the same state.  Back online, l1 settles both
+    lanes at once."""
+    from test_watchtower import Speculad, fee_wallet
+    l1, l2, gold, silv, ftxid, silv_ko, held, gold_upd, state = \
+        strand_lane(node_factory, bitcoind, executor,
+                    opts={'watchtower-store': 'on'})
+
+    wallet = fee_wallet(bitcoind, silv, [(silv, 1)])
+    tower = Speculad(l1, bitcoind, wallet, directory)
+    tower.start()
+    try:
+        moved, k = mined_spender(bitcoind, *silv_ko)
+        assert moved['txid'] != held
+        assert update_n(moved, k) == state
+        assert moved['vout'][k]['asset'] == silv
+        assert only_one([o for o in moved['vout']
+                         if o['scriptPubKey']['type'] == 'fee'])['asset'] == silv
+    finally:
+        tower.stop()
+        print(tower.output())
+    assert ('KO -1 stands: replacing it by state {}, whose signatures an'
+            ' update on chain published'.format(state)) in tower.output()
+
+    l1.start()
+    settle, _ = mined_spender(bitcoind, moved['txid'], k)
+    assert any(v.get('txid') == gold_upd[0]['txid'] and v.get('vout') == gold_upd[1]
+               for v in settle['vin'])
+    l1.daemon.wait_for_log('Settling state {} over its 2 lanes'.format(state))
+    for asset, msat in ((gold, (GOLD_CAP - 5_000_000) * 1000),
+                        (silv, SILV_CAP * 1000)):
+        wait_for(lambda: any(o['txid'] == settle['txid'] and o['asset'] == asset
+                             and o['amount_msat'] == msat
+                             for o in l1.rpc.listfunds()['outputs']))
+
+
 def test_lanes_mutual_close(node_factory, bitcoind):
     """A channel of three assets closes cooperatively in one transaction:
     it spends every lane's funding output and pays each side its balance in

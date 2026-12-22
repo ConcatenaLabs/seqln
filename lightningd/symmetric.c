@@ -636,6 +636,22 @@ void sym_spend_start_full(struct channel *channel,
 			tal_free(witness);
 		return;
 	}
+	/* A spend of ours of the same output still under way is superseded:
+	 * onchaind proposes another over an output once it holds a newer
+	 * state to move it to, and the two must not outbid each other. */
+	for (size_t i = 0; i < tal_count(sym_spends); i++) {
+		struct sym_spend *old = sym_spends[i];
+		bool same = sym_spends_out(old, out);
+
+		for (size_t j = 0; j < tal_count(extra); j++)
+			same |= sym_spends_out(old, &extra[j].out);
+		if (old->channel != channel || old->spent || !same)
+			continue;
+		log_debug(channel->log, "symmetric spend of %s: superseded",
+			  fmt_bitcoin_outpoint(tmpctx, &old->out));
+		old->spent = true;
+		sym_release_coins(old);
+	}
 	ss = tal(channel, struct sym_spend);
 	ss->channel = channel;
 	ss->out = *out;

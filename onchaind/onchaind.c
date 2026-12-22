@@ -216,7 +216,8 @@ static void tcov_extract_preimage(struct tracked_output *out,
 				  const struct bitcoin_outpoint *spend);
 static void tcov_claim_with_preimage(struct tracked_output *out,
 				     const struct preimage *preimage);
-static bool tcov_revoke_leaf_paid_us(const struct tx_parts *tx_parts,
+static bool tcov_revoke_leaf_paid_us(const struct tracked_output *out,
+				     const struct tx_parts *tx_parts,
 				     size_t input_num, u32 tx_blockheight);
 
 /* SEQUENTIA: the symmetric channel type, near the end of this file. */
@@ -1533,7 +1534,8 @@ static bool output_spent(struct tracked_output ***outs,
 			 * revoked secret (our watchtower), into our static
 			 * payment script: then it is ours. */
 			if (option_seq_taproot_covenant
-			    && tcov_revoke_leaf_paid_us(tx_parts, input_num,
+			    && tcov_revoke_leaf_paid_us(out, tx_parts,
+							input_num,
 							tx_blockheight)) {
 				resolved_by_other(out, &tx_parts->txid,
 						  OUR_PENALTY_TX);
@@ -3929,22 +3931,41 @@ static void tcov_claim_with_preimage(struct tracked_output *out,
 	}
 }
 
-/* Did the spend of input @input_num pay our static payment script at the
- * same index?  That is a REVOKE leaf's KEEP, run by whoever held the
- * revoked secret: the coin is ours, and the wallet learns it here. */
-static bool tcov_revoke_leaf_paid_us(const struct tx_parts *tx_parts,
+/* Did input @input_num spend @out by its REVOKE leaf, paying our static
+ * payment script the whole of it at the same index?  That is KEEP, run by
+ * whoever held the revoked secret: the coin is ours, and the wallet learns
+ * it here.  The cheater's DELAY leaf, once its delay has passed, may pay
+ * that script too, any amount: that is no penalty of ours. */
+static bool tcov_revoke_leaf_paid_us(const struct tracked_output *out,
+				     const struct tx_parts *tx_parts,
 				     size_t input_num, u32 tx_blockheight)
 {
 	const u8 *ours = scriptpubkey_p2wpkh(tmpctx, &keyset->other_payment_key);
+	const struct wally_tx_witness_stack *wit;
 	struct bitcoin_outpoint outpoint;
 	struct amount_asset asset;
+	const u8 *revoke;
+	size_t n;
 
-	if (input_num >= tal_count(tx_parts->outputs)
+	if (!out->tcov_tree
+	    || input_num >= tal_count(tx_parts->inputs)
+	    || !tx_parts->inputs[input_num]
+	    || input_num >= tal_count(tx_parts->outputs)
 	    || !tx_parts->outputs[input_num]
 	    || !wally_tx_output_scripteq(tx_parts->outputs[input_num], ours))
 		return false;
+	/* The leaf it ran is the item before the control block (an annex,
+	 * which whoever mined it may have added, left out). */
+	wit = tx_parts->inputs[input_num]->witness;
+	n = tap_witness_items(wit);
+	revoke = out->tcov_tree->leaf[TCOV_LEAF_REVOKE];
+	if (n < 2 || !memeq(wit->items[n - 2].witness,
+			    wit->items[n - 2].witness_len,
+			    revoke, tal_bytelen(revoke)))
+		return false;
 	asset = wally_tx_output_get_amount(tx_parts->outputs[input_num]);
-	if (!amount_asset_is(&asset, channel_asset))
+	if (!amount_asset_is(&asset, channel_asset)
+	    || amount_sat_less(amount_sat(asset.value), out->sat))
 		return false;
 	outpoint.txid = tx_parts->txid;
 	outpoint.n = input_num;
@@ -4741,6 +4762,63 @@ static void sym_settled(struct tracked_output ***outs,
 	note_missing_htlcs(unmatched, sym_htlcs);
 }
 
+/* An update into state @num published both its signatures (@wit).  If we
+ * hold that state with our own alone, as we hold the peer's newest until it
+ * acknowledges it, we hold it whole now: it becomes our best state if newer,
+ * and every state output still standing below it is resolved again.  On a
+ * channel of several assets the peer may move one lane alone, and the
+ * settle waits for every lane at one state (common/sym_lanes.h): these
+ * signatures move the others there. */
+static void sym_learn_update(struct tracked_output ***outs, const u8 **wit,
+			     s64 num, const struct bitcoin_txid *txid)
+{
+	const struct sym_state **held[] = { &sym_local, &sym_remote,
+					    &sym_remote_pending };
+	const struct bip340sig *so, *sa;
+	struct bip340sig sig_op, sig_acc;
+	const struct sym_state *st;
+	struct sym_state *done;
+	size_t i;
+
+	/* The one sym_known() finds. */
+	for (i = 0; i < ARRAY_SIZE(held); i++)
+		if (*held[i] && (*held[i])->num == num)
+			break;
+	if (i == ARRAY_SIZE(held))
+		return;
+	st = *held[i];
+	if (sym_state_signed(st, sym_opener, &so, &sa)
+	    || !sym_parse_update_sigs(wit, &sig_op, &sig_acc))
+		return;
+	done = sym_state_complete(tal_parent(st), &sym_sc, st, sym_opener,
+				  &sig_op, &sig_acc);
+	if (!done) {
+		status_unusual("Update %s into state %"PRId64": its signatures"
+			       " are not those of the state we hold",
+			       fmt_bitcoin_txid(tmpctx, txid), num);
+		return;
+	}
+	/* Never our best: that one is whole. */
+	tal_free(st);
+	*held[i] = done;
+	status_info("State %"PRId64" is whole now: update %s published both"
+		    " its signatures", num, fmt_bitcoin_txid(tmpctx, txid));
+	if (sym_best && sym_best->num >= num)
+		return;
+	sym_best = done;
+	for (size_t j = 0; j < tal_count(*outs); j++) {
+		struct tracked_output *o = (*outs)[j];
+
+		if (o->output_type != SYM_STATE_OUTPUT || o->resolved
+		    || o->sym_num >= num)
+			continue;
+		/* What we proposed for it is superseded (lightningd stops
+		 * that spend when it hears of the next). */
+		o->proposal = tal_free(o->proposal);
+		sym_resolve_state(outs, o);
+	}
+}
+
 /* @out, a state output, was spent by input @input_num of @tx. */
 static void sym_state_spent(struct tracked_output ***outs,
 			    struct tracked_output *out,
@@ -4795,6 +4873,7 @@ static void sym_state_spent(struct tracked_output ***outs,
 	asset = wally_tx_output_get_amount(tx->outputs[input_num]);
 	status_info("State %"PRId64" replaced by state %"PRId64" (%s)",
 		    out->sym_num, num, fmt_bitcoin_txid(tmpctx, &tx->txid));
+	sym_learn_update(outs, (const u8 **)items, num, &tx->txid);
 	sym_track_state(outs, &next, tx_blockheight, amount_sat(asset.value),
 			num, &rest, SYM_UPDATE, out->sym_lane);
 }

@@ -355,6 +355,13 @@ size_t sym_witness_len(const u8 **wit);
  * False if @wit (an annex left out) is not an update's. */
 bool sym_parse_update_witness(const u8 **wit, s64 *n, struct sha256 *rest);
 
+/* The two update signatures the same witness published, in UPD's order.
+ * They sign the new state's message, which names no lane and no input, so
+ * they move any older state output of the channel to that state.  False as
+ * sym_parse_update_witness. */
+bool sym_parse_update_sigs(const u8 **wit, struct bip340sig *sig_opener,
+			   struct bip340sig *sig_accepter);
+
 /* The kickoff, unsigned: one input, the funding output (@funding_wscript),
  * and output 0 KO; bitcoin_tx_finalize adds Elements' (empty) fee output.
  * With the settle clock KO holds the marker's one atom and output 1 is the
