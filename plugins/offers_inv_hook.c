@@ -194,7 +194,11 @@ static struct command_result *listinvreqs_done(struct command *cmd,
 		   fmt_amount_msat(tmpctx, amt),
 		   fmt_sha256(tmpctx, &inv->invreq_id));
 
-	req = jsonrpc_request_start(cmd, "xpay",
+	/* Sequentia: `pay` is the payment path that keeps to one asset, and
+	 * it takes the invoice's; xpay routes over channels of any. */
+	req = jsonrpc_request_start(cmd,
+				    chainparams->has_anchor_header
+				    ? "pay" : "xpay",
 				    pay_done, pay_error, inv);
 	json_add_string(req->js, "invstring", invoice_encode(tmpctx, inv->inv));
 	json_add_sha256(req->js, "localinvreqid", &inv->invreq_id);
@@ -223,6 +227,7 @@ struct command_result *handle_invoice(struct command *cmd,
 	struct inv *inv = tal(cmd, struct inv);
 	struct out_req *req;
 	int bad_feature;
+	const char *asset_err;
 	u64 invexpiry;
 
 	inv->reply_path = tal_steal(inv, reply_path);
@@ -288,6 +293,14 @@ struct command_result *handle_invoice(struct command *cmd,
 		return fail_inv(cmd, inv, "Missing invoice_payment_hash");
 	if (!inv->inv->invoice_node_id)
 		return fail_inv(cmd, inv, "Missing invoice_node_id");
+
+	/* SEQUENTIA: the invoice names the asset it is paid in: the one our
+	 * invoice request named, since the request's id, by which we find
+	 * it below, covers the field. */
+	asset_err = bolt12_check_asset(tmpctx, chainparams,
+				       inv->inv->offer_asset);
+	if (asset_err)
+		return fail_inv(cmd, inv, "%s", asset_err);
 
 	/* BOLT #12:
 	 * A reader of an invoice:

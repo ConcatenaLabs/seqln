@@ -3,6 +3,7 @@
 #include "config.h"
 #include <wire/bolt12_wiregen.h>
 
+struct chainparams;
 struct feature_set;
 
 /* BOLT #12:
@@ -191,6 +192,42 @@ const struct tlv_field *any_field_outside_range(const struct tlv_field *fields,
  *     `A`-`Z`, `-`, `_` or `.`.
  */
 bool bolt12_bip353_valid_string(const u8 *str, size_t strlen);
+
+/* SEQUENTIA: on a Sequentia network an amount is in the atoms of one asset
+ * among many, so an offer names the asset its invoices are paid in:
+ * `offer_asset` (TLV 1000048029), the 32-byte asset id in the order its hex
+ * is displayed, as the BOLT11 field `a` carries it.  An invoice request
+ * copies the offer's fields and an invoice the invoice request's, so the
+ * field reaches the invoice under its signature; an invoice request made
+ * without an offer names the asset itself.  No asset is implied by the
+ * field's absence, so there a reader refuses an offer, invoice request or
+ * invoice without it.  On any other chain it is an unknown odd field:
+ * carried, and ignored. */
+#define BOLT12_ASSET_LEN 32
+
+/**
+ * bolt12_asset_tag - the asset an `offer_asset` field names.
+ * @ctx: the context to allocate the return off.
+ * @offer_asset: the field (a tal array), or NULL.
+ *
+ * Returns the 33-byte asset tag (0x01, then the id in serialization order),
+ * the form channels and the wallet record an asset in, or NULL if the field
+ * is absent or is not BOLT12_ASSET_LEN bytes.
+ */
+u8 *bolt12_asset_tag(const tal_t *ctx, const u8 *offer_asset);
+
+/**
+ * bolt12_check_asset - is this `offer_asset` what @chain asks for?
+ * @ctx: the context to allocate the error off.
+ * @chain: the chain the offer, invoice request or invoice is for.
+ * @offer_asset: its field (a tal array), or NULL.
+ *
+ * On a Sequentia network the field must be there and name one asset.
+ * Returns NULL if it is acceptable, otherwise why it is not.
+ */
+const char *bolt12_check_asset(const tal_t *ctx,
+			       const struct chainparams *chain,
+			       const u8 *offer_asset);
 
 /* Extract either offer_recurrence_compulsory or offer_recurrence_optional */
 const struct recurrence *offer_recurrence(const struct tlv_offer *offer);

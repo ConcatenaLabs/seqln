@@ -253,6 +253,13 @@
                 "The pubkey associated with the offer (can be a node id)."
               ]
             },
+            "offer_asset": {
+              "added": "v26.06",
+              "type": "hex",
+              "description": [
+                "On a Sequentia network, the 32-byte display id of the asset an invoice for this offer is to be paid in: the offer's amount is in thousandths of that asset's atoms. An offer on a Sequentia network without it does not decode."
+              ]
+            },
             "offer_recurrence": {
               "type": "object",
               "description": [
@@ -639,6 +646,13 @@
                 "Public key of the offering node (can be a node id)."
               ]
             },
+            "offer_asset": {
+              "added": "v26.06",
+              "type": "hex",
+              "description": [
+                "On a Sequentia network, the 32-byte display id of the asset the invoice is to be paid in: the offer's, or with no offer the asset the payer will pay in. An invoice request on a Sequentia network without it does not decode."
+              ]
+            },
             "offer_recurrence": {
               "type": "object",
               "description": [
@@ -973,6 +987,7 @@
             "offer_quantity_max": {},
             "offer_paths": {},
             "offer_issuer_id": {},
+            "offer_asset": {},
             "offer_recurrence": {},
             "invreq_metadata": {},
             "invreq_payer_id": {},
@@ -1269,6 +1284,13 @@
               "added": "v24.08",
               "description": [
                 "Public key of the offering node (can be a node id)."
+              ]
+            },
+            "offer_asset": {
+              "added": "v26.06",
+              "type": "hex",
+              "description": [
+                "On a Sequentia network, the 32-byte display id of the asset the invoice is to be paid in, copied from the invoice request under the invoice's signature: the amounts are in thousandths of that asset's atoms. An invoice on a Sequentia network without it does not decode."
               ]
             },
             "offer_recurrence": {
@@ -1798,6 +1820,7 @@
             "offer_paths": {},
             "offer_node_id": {},
             "offer_issuer_id": {},
+            "offer_asset": {},
             "offer_recurrence": {},
             "invreq_metadata": {},
             "invreq_payer_id": {},

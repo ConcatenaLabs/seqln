@@ -448,10 +448,31 @@ invoice_check_payment(const tal_t *ctx,
 	details = invoices_get_details(ctx, ld->wallet->invoices, inv_dbid);
 	bolt12_payment = details->invstring && strstarts(details->invstring, "lni1");
 
-	/* Nothing in an invoice or an onion names an asset: an HTLC's amount
-	 * is read in the atoms of whatever its channel holds.  So an invoice
-	 * issued in one asset must refuse an HTLC in another, or it would be
-	 * settled at par in whatever the payer chose. */
+	/* Nothing in an onion names an asset: an HTLC's amount is read in
+	 * the atoms of whatever its channel holds.  So an invoice issued in
+	 * one asset must refuse an HTLC in another, or it would be settled
+	 * at par in whatever the payer chose. */
+	if (chainparams->has_anchor_header) {
+		/* Sequentia: every invoice names its asset and every HTLC
+		 * arrives in one, so when either is unknown there is nothing
+		 * to hold the payment to: refuse it, whatever made the
+		 * invoice. */
+		if (tal_bytelen(details->asset) != 33) {
+			*err = tal_fmt(ctx, "Invoice %s names no asset,"
+				       " so it cannot be paid on %s",
+				       fmt_sha256(tmpctx, &details->rhash),
+				       chainparams->network_name);
+			return tal_free(details);
+		}
+		if (!asset) {
+			*err = tal_fmt(ctx, "%s paid in no known asset,"
+				       " invoice wants %s",
+				       fmt_sha256(tmpctx, &details->rhash),
+				       fmt_asset_id(tmpctx, details->asset));
+			return tal_free(details);
+		}
+	}
+
 	if (asset && details->asset
 	    && !memeq(asset, 33,
 		      details->asset, tal_bytelen(details->asset))) {
@@ -536,6 +557,20 @@ invoice_check_payment(const tal_t *ctx,
 		}
 	}
 	return details;
+}
+
+const u8 *invoice_selfpay_asset(const tal_t *ctx,
+				struct lightningd *ld,
+				const struct sha256 *payment_hash)
+{
+	u64 inv_dbid;
+	const struct invoice_details *details;
+
+	if (!invoices_find_unpaid(ld->wallet->invoices, &inv_dbid, payment_hash))
+		return NULL;
+
+	details = invoices_get_details(tmpctx, ld->wallet->invoices, inv_dbid);
+	return tal_dup_talarr(ctx, u8, details->asset);
 }
 
 void invoice_try_pay(struct lightningd *ld,
@@ -1907,6 +1942,7 @@ static struct command_result *json_createinvoice(struct command *cmd,
 		const char *desc;
 		u32 expiry;
 		enum offer_status status;
+		const u8 *asset;
 
 		inv = invoice_decode_minimal(cmd, invstring, strlen(invstring),
 					     cmd->ld->our_features, chainparams,
@@ -1915,6 +1951,18 @@ static struct command_result *json_createinvoice(struct command *cmd,
 			return command_fail(cmd, JSONRPC2_INVALID_PARAMS,
 					    "Unparsable invoice '%s': %s",
 					    invstring, fail);
+
+		/* Sequentia: the asset the invoice names, in the field we
+		 * are about to sign (decoding refused one that names none).
+		 * Without it the invoice would be recorded as payable in
+		 * anything, so it is never made. */
+		if (chainparams->has_anchor_header) {
+			asset = bolt12_asset_tag(cmd, inv->offer_asset);
+			if (!asset)
+				return command_fail(cmd, JSONRPC2_INVALID_PARAMS,
+						    "Invoice names no asset");
+		} else
+			asset = NULL;
 
 		/* BOLT #12:
 		 * A writer of an invoice:
@@ -1994,6 +2042,10 @@ static struct command_result *json_createinvoice(struct command *cmd,
 				     &payment_hash,
 				     local_offer_id))
 			return fail_exists(cmd, label);
+
+		if (asset)
+			invoices_set_asset(cmd->ld->wallet->invoices, inv_dbid,
+					   asset);
 
 		notify_invoice_creation(cmd->ld, &msat, preimage, label, local_offer_id);
 	}

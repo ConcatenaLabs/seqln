@@ -337,8 +337,189 @@ struct find_best_peer_data {
 	u64 needed_features;
 	const struct amount_msat *amount;
 	const struct pubkey *fronting_nodes;
+	/* Sequentia: if non-NULL, the only channels of ours to consider */
+	const struct short_channel_id *asset_scids;
 	void *arg;
 };
+
+/* Sequentia: an asset id in listpeerchannels (32-byte hex in display
+ * order, which is the `offer_asset` field itself); NULL if it is not one. */
+static const u8 *json_to_offer_asset(const tal_t *ctx,
+				     const char *buf, const jsmntok_t *tok)
+{
+	u8 *id;
+
+	if (!tok)
+		return NULL;
+	id = json_tok_bin_from_hex(ctx, buf, tok);
+	if (tal_bytelen(id) != BOLT12_ASSET_LEN)
+		return tal_free(id);
+	return id;
+}
+
+/* Can this channel in listpeerchannels carry a payment to us?  The states
+ * lightningd's `invoice` counts (channel_state_can_add_htlc). */
+static bool chan_can_receive(const char *buf, const jsmntok_t *chan)
+{
+	const jsmntok_t *state = json_get_member(buf, chan, "state");
+
+	return state
+		&& (json_tok_streq(buf, state, "CHANNELD_NORMAL")
+		    || json_tok_streq(buf, state, "CHANNELD_AWAITING_SPLICE"));
+}
+
+/* Sequentia: does this channel in listpeerchannels hold @asset: its own, or
+ * one of its lanes' (common/sym_lanes.h)? */
+static bool chan_holds_asset(const char *buf, const jsmntok_t *chan,
+			     const u8 *asset)
+{
+	const jsmntok_t *lanes = json_get_member(buf, chan, "seq_lanes"), *t;
+	const u8 *id;
+	size_t i;
+
+	id = json_to_offer_asset(tmpctx, buf,
+				 json_get_member(buf, chan, "channel_asset"));
+	if (id && memeq(id, tal_bytelen(id), asset, tal_bytelen(asset)))
+		return true;
+	if (!lanes)
+		return false;
+	json_for_each_arr(i, t, lanes) {
+		id = json_to_offer_asset(tmpctx, buf,
+					 json_get_member(buf, t, "asset"));
+		if (id && memeq(id, tal_bytelen(id), asset, tal_bytelen(asset)))
+			return true;
+	}
+	return false;
+}
+
+/* Sequentia: our channels that hold @asset, as listincoming names them: by
+ * short_channel_id, or by local alias until they have one. */
+static struct short_channel_id *asset_channel_scids(const tal_t *ctx,
+						    struct command *cmd,
+						    const u8 *asset)
+{
+	const char *buf;
+	const jsmntok_t *result, *chans, *t;
+	struct short_channel_id *scids = tal_arr(ctx, struct short_channel_id, 0);
+	size_t i;
+
+	result = jsonrpc_request_sync(tmpctx, cmd, "listpeerchannels",
+				      NULL, &buf);
+	chans = json_get_member(buf, result, "channels");
+	json_for_each_arr(i, t, chans) {
+		const jsmntok_t *scidtok, *alias;
+		struct short_channel_id scid;
+
+		if (!chan_holds_asset(buf, t, asset))
+			continue;
+		scidtok = json_get_member(buf, t, "short_channel_id");
+		alias = json_get_member(buf, t, "alias");
+		if (!scidtok && alias)
+			scidtok = json_get_member(buf, alias, "local");
+		if (scidtok && json_to_short_channel_id(buf, scidtok, &scid))
+			tal_arr_expand(&scids, scid);
+	}
+	return scids;
+}
+
+static bool is_in_scids(const struct short_channel_id *scids,
+			struct short_channel_id scid)
+{
+	for (size_t i = 0; i < tal_count(scids); i++) {
+		if (short_channel_id_eq(scids[i], scid))
+			return true;
+	}
+	return false;
+}
+
+struct command_result *param_offer_asset(struct command *cmd,
+					 const char *name,
+					 const char *buffer,
+					 const jsmntok_t *tok,
+					 const u8 **asset)
+{
+	*asset = json_to_offer_asset(cmd, buffer, tok);
+	if (!*asset)
+		return command_fail_badparam(cmd, name, buffer, tok,
+					     "expected a 32-byte hex asset id");
+	return NULL;
+}
+
+struct command_result *offers_asset(struct command *cmd,
+				    const tal_t *ctx,
+				    const char *what,
+				    const u8 *named,
+				    u8 **asset)
+{
+	const struct offers_data *od = get_offers_data(cmd->plugin);
+	const char *buf;
+	const jsmntok_t *result, *chans, *t;
+	const u8 *found = NULL;
+	bool several = false;
+	size_t i;
+
+	/* Elsewhere an amount is in the chain's one coin: there is no asset
+	 * to name, and the field is not written. */
+	if (!chainparams->has_anchor_header) {
+		*asset = NULL;
+		if (named)
+			return command_fail(cmd, JSONRPC2_INVALID_PARAMS,
+					    "asset: an %s names the asset it is"
+					    " paid in only on a Sequentia"
+					    " network, not on %s",
+					    what, chainparams->network_name);
+		return NULL;
+	}
+
+	if (named) {
+		*asset = tal_dup_talarr(ctx, u8, named);
+		return NULL;
+	}
+
+	/* As `invoice` does: the asset of this node's channels when they
+	 * all hold one.  Picking among several would be our choice, not the
+	 * caller's, and the Sequence token is no default. */
+	result = jsonrpc_request_sync(tmpctx, cmd, "listpeerchannels",
+				      NULL, &buf);
+	chans = json_get_member(buf, result, "channels");
+	json_for_each_arr(i, t, chans) {
+		const u8 *id;
+
+		if (!chan_can_receive(buf, t))
+			continue;
+		/* A channel of several assets holds several. */
+		if (json_get_member(buf, t, "seq_lanes")) {
+			several = true;
+			break;
+		}
+		id = json_to_offer_asset(tmpctx, buf,
+					 json_get_member(buf, t,
+							 "channel_asset"));
+		if (!id)
+			continue;
+		if (!found)
+			found = id;
+		else if (!memeq(found, tal_bytelen(found),
+				id, tal_bytelen(id))) {
+			several = true;
+			break;
+		}
+	}
+
+	if (!several && !found)
+		found = od->dev_invoice_asset;
+	if (several || !found)
+		return command_fail(cmd, JSONRPC2_INVALID_PARAMS,
+				    "%s: name the asset this %s is paid in"
+				    " with asset=",
+				    several
+				    ? "This node's channels hold several assets"
+				    : "This node has no channel that can receive",
+				    what);
+
+	*asset = tal_dup_talarr(ctx, u8, found);
+	return NULL;
+}
 
 static bool is_in_pubkeys(const struct pubkey *pubkeys,
 			  const struct pubkey *k)
@@ -368,10 +549,12 @@ static struct command_result *listincoming_done(struct command *cmd,
 		u64 feature_bits;
 		const char *err;
 		struct amount_msat feebase;
+		struct short_channel_id scid;
 		bool enabled;
 
 		err = json_scan(tmpctx, buf, t,
 				"{id:%,"
+				"short_channel_id:%,"
 				"incoming_capacity_msat:%,"
 				"htlc_min_msat:%,"
 				"htlc_max_msat:%,"
@@ -380,6 +563,7 @@ static struct command_result *listincoming_done(struct command *cmd,
 				"cltv_expiry_delta:%,"
 				"enabled:%}",
 				JSON_SCAN(json_to_pubkey, &ci.id),
+				JSON_SCAN(json_to_short_channel_id, &scid),
 				JSON_SCAN(json_to_msat, &ci.capacity),
 				JSON_SCAN(json_to_msat, &ci.htlc_min),
 				JSON_SCAN(json_to_msat, &ci.htlc_max),
@@ -394,6 +578,12 @@ static struct command_result *listincoming_done(struct command *cmd,
 			continue;
 		}
 		ci.feebase = feebase.millisatoshis; /* Raw: feebase */
+
+		/* Sequentia: a payment in one asset reaches us only over a
+		 * channel that holds it: the peer would refuse to forward it
+		 * into any other. */
+		if (data->asset_scids && !is_in_scids(data->asset_scids, scid))
+			continue;
 
 		if (data->fronting_nodes) {
 			if (!is_in_pubkeys(data->fronting_nodes, &ci.id))
@@ -447,6 +637,7 @@ static struct command_result *listincoming_done(struct command *cmd,
 struct command_result *find_best_peer_(struct command *cmd,
 				       u64 needed_features,
 				       const struct amount_msat *amount,
+				       const u8 *asset,
 				       const struct pubkey *fronting_nodes,
 				       struct command_result *(*cb)(struct command *,
 								    const struct chaninfo *,
@@ -459,6 +650,10 @@ struct command_result *find_best_peer_(struct command *cmd,
 	data->arg = arg;
 	data->amount = tal_dup_or_null(data, struct amount_msat, amount);
 	data->needed_features = needed_features;
+	if (asset)
+		data->asset_scids = asset_channel_scids(data, cmd, asset);
+	else
+		data->asset_scids = NULL;
 	if (fronting_nodes)
 		data->fronting_nodes = tal_dup_talarr(data, struct pubkey, fronting_nodes);
 	else
@@ -925,7 +1120,8 @@ static bool json_add_offer_fields(struct command *cmd,
 				  const struct recurrence *offer_recurrence_optional,
 				  const struct recurrence_paywindow *offer_recurrence_paywindow,
 				  const u32 *offer_recurrence_limit,
-				  const struct recurrence_base *offer_recurrence_base)
+				  const struct recurrence_base *offer_recurrence_base,
+				  const u8 *offer_asset)
 {
 	bool valid = true;
 
@@ -994,6 +1190,11 @@ static bool json_add_offer_fields(struct command *cmd,
 	if (offer_issuer_id)
 		json_add_pubkey(js, "offer_issuer_id", offer_issuer_id);
 
+	/* Sequentia: the asset it is paid in, as a 32-byte display id (the
+	 * decoders refused a Sequentia one without it). */
+	if (offer_asset)
+		json_add_hex_talarr(js, "offer_asset", offer_asset);
+
 	return valid;
 }
 
@@ -1045,7 +1246,8 @@ static void json_add_offer(struct command *cmd, struct json_stream *js, const st
 				       offer->offer_recurrence_optional,
 				       offer->offer_recurrence_paywindow,
 				       offer->offer_recurrence_limit,
-				       offer->offer_recurrence_base);
+				       offer->offer_recurrence_base,
+				       offer->offer_asset);
 	/* BOLT #12:
 	 * - if neither `offer_issuer_id` nor `offer_paths` are set:
 	 *   - MUST NOT respond to the offer.
@@ -1268,7 +1470,8 @@ static void json_add_invoice_request(struct command *cmd,
 				       invreq->offer_recurrence_optional,
 				       invreq->offer_recurrence_paywindow,
 				       invreq->offer_recurrence_limit,
-				       invreq->offer_recurrence_base);
+				       invreq->offer_recurrence_base,
+				       invreq->offer_asset);
 	valid &= json_add_invreq_fields(cmd, js,
 					invreq->invreq_metadata,
 					invreq->invreq_chain,
@@ -1402,7 +1605,8 @@ static void json_add_b12_invoice(struct command *cmd,
 				       invoice->offer_recurrence_optional,
 				       invoice->offer_recurrence_paywindow,
 				       invoice->offer_recurrence_limit,
-				       invoice->offer_recurrence_base);
+				       invoice->offer_recurrence_base,
+				       invoice->offer_asset);
 	valid &= json_add_invreq_fields(cmd, js,
 					invoice->invreq_metadata,
 					invoice->invreq_chain,
@@ -1929,9 +2133,11 @@ static const char *init(struct command *init_cmd,
 		 take(json_out_obj(NULL, NULL, NULL)),
 		 "{configs:"
 		 "{cltv-final:{value_int:%},"
-		 "payment-fronting-node?:{values_str:%}}}",
+		 "payment-fronting-node?:{values_str:%},"
+		 "dev-invoice-asset?:{value_str:%}}}",
 		 JSON_SCAN(json_to_u16, &od->cltv_final),
-		 JSON_SCAN_TAL(od, json_to_pubkeys, &od->fronting_nodes));
+		 JSON_SCAN_TAL(od, json_to_pubkeys, &od->fronting_nodes),
+		 JSON_SCAN_TAL(od, json_to_offer_asset, &od->dev_invoice_asset));
 	/* Keep it simple if no fronting nodes */
 	if (tal_count(od->fronting_nodes) == 0)
 		od->fronting_nodes = tal_free(od->fronting_nodes);
@@ -2019,6 +2225,7 @@ int main(int argc, char *argv[])
 	od->disable_connect = false;
 	od->dev_invoice_bpath_scid = false;
 	od->dev_invoice_internal_scid = NULL;
+	od->dev_invoice_asset = NULL;
 	od->global_gossmap_ = NULL;
 
 	/* We deal in UTC; mktime() uses local time */

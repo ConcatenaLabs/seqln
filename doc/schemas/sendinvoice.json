@@ -121,6 +121,13 @@
           "1-based index indicating order this invoice was changed (only present if it has changed since creation)."
         ]
       },
+      "asset": {
+        "added": "v26.06",
+        "type": "hex",
+        "description": [
+          "On an asset-aware chain, the 32-byte display id of the asset this invoice is to be paid in, which it names: on a Sequentia network, the asset the invoice request named."
+        ]
+      },
       "amount_received_msat": {},
       "paid_at": {},
       "pay_index": {},
@@ -158,6 +165,7 @@
             "expires_at": {},
             "created_index": {},
             "updated_index": {},
+            "asset": {},
             "pay_index": {
               "type": "u64",
               "description": [

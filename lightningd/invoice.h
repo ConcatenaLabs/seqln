@@ -40,7 +40,9 @@ struct invoice_details {
 	u8 *features;
 	/* The offer this refers to, if any. */
 	struct sha256 *local_offer_id;
-	/* The asset it is to be paid in (33-byte tag), or NULL for any. */
+	/* The asset it is to be paid in (33-byte tag).  NULL on a chain
+	 * without assets; on a Sequentia network an invoice without one is
+	 * never paid. */
 	const u8 *asset;
 	/* Index values */
 	u64 created_index, updated_index;
@@ -54,9 +56,14 @@ struct invoice_details {
  * @msat: amount they offer to pay.
  * @expected_msat_override: if set: overrides the amount we expect to be payed.
  * @payment_secret: they payment secret they sent, if any.
- * @asset: the asset of the channel it arrives on (33-byte tag), or NULL
- *	   when it arrives on none (paying ourselves).
+ * @asset: the asset it arrives in (33-byte tag): its channel's, or when we
+ *	   pay ourselves invoice_selfpay_asset().  NULL on a chain without
+ *	   assets.
  * @err: error string if it returns NULL.
+ *
+ * On a Sequentia network the invoice and the payment must each name an
+ * asset, the same one: a payment in another, or to an invoice that names
+ * none, is refused.
  *
  * Returns NULL if there's a problem, otherwise returns the invoice details.
  */
@@ -68,6 +75,20 @@ const struct invoice_details *invoice_check_payment(const tal_t *ctx,
 						    const struct secret *payment_secret,
 						    const u8 *asset,
 						    const char **err);
+
+/**
+ * invoice_selfpay_asset - the asset a payment to our own invoice is in
+ * @ctx: tal context to allocate return off
+ * @ld: lightningd
+ * @payment_hash: hash of preimage of the invoice.
+ *
+ * A payment to ourselves arrives on no channel, so it is in whatever the
+ * invoice names.  Returns NULL if there is no such unpaid invoice, or it
+ * names no asset.
+ */
+const u8 *invoice_selfpay_asset(const tal_t *ctx,
+				struct lightningd *ld,
+				const struct sha256 *payment_hash);
 
 /**
  * invoice_check_onchain_payment - check if this on-chain payment would be valid

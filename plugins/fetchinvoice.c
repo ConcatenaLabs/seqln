@@ -213,6 +213,17 @@ static struct command_result *handle_invreq_response(struct command *cmd,
 		goto badinv;
 	}
 
+	/* SEQUENTIA: the invoice is in the asset the offer named, which the
+	 * request carried: its amount is in that asset's atoms, and `pay`
+	 * takes the asset from this field.  (The match above covers it,
+	 * since the field is in the ranges compared; an invoice that named
+	 * none, or another, must never reach the caller.) */
+	if (bolt12_check_asset(tmpctx, chainparams, inv->offer_asset)
+	    || !tal_arr_eq(inv->offer_asset, sent->invreq->offer_asset)) {
+		badfield = "offer_asset";
+		goto badinv;
+	}
+
 	/* BOLT #12:
 	 * A reader of an invoice:
 	 *   - MUST reject the invoice if `invoice_amount` is not present.

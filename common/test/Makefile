@@ -117,6 +117,17 @@ common/test/run-bolt12_merkle-json:			\
 	common/base32.o					\
 	common/wireaddr.o
 
+common/test/run-bolt12_asset:				\
+	common/amount.o					\
+	common/bigsize.o				\
+	common/bolt12.o					\
+	common/sciddir_or_pubkey.o			\
+	wire/bolt12_wiregen.o				\
+	wire/onion_wiregen.o				\
+	wire/tlvstream.o				\
+	wire/fromwire.o					\
+	wire/towire.o
+
 common/test/run-bolt12_proof common/test/run-bolt12_proof_vectors: \
 	common/bolt12.o					\
 	common/bigsize.o				\

@@ -50,6 +50,13 @@
           "Indicates that the `invoice_request` is only valid once; we may attempt multiple payments, but as soon as one is successful no more invoices are accepted (i.e. only one person can take the money)."
         ],
         "default": "True"
+      },
+      "asset": {
+        "added": "v26.06",
+        "type": "hex",
+        "description": [
+          "On a Sequentia network, the 32-byte display id of the asset this node will pay the invoice in: *amount* is in thousandths of that asset's atoms. The invoice request carries it in its `offer_asset` field, and an invoice sent for it must name the same asset. The default is the asset of this node's channels when they all hold one; a node with channels in several assets, or none, must name it. On any other network an invoice request names no asset, and this is refused."
+        ]
       }
     }
   },

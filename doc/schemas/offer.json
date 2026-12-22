@@ -114,6 +114,13 @@
         ],
         "default": "The `payment-fronting-node` configuration setting"
       },
+      "asset": {
+        "added": "v26.06",
+        "type": "hex",
+        "description": [
+          "On a Sequentia network, the 32-byte display id of the asset invoices for this offer are to be paid in: *amount* is in thousandths of that asset's atoms. The offer carries it in its `offer_asset` field, which each invoice copies under its signature; a payer reads it from there, and an HTLC arriving on a channel in any other asset is refused. The default is the asset of this node's channels when they all hold one; a node with channels in several assets, or none, must name it. On any other network an offer names no asset, and this is refused."
+        ]
+      },
       "dev_paths": {
         "hidden": true
       }
