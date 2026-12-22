@@ -20,6 +20,8 @@
 //! commitment — both carry the HTLC set), FULL output validation:
 //!
 //!  * the single input spends the tracked funding outpoint;
+//!  * the HTLCs the request lists are ones a channel can carry
+//!    ([`check_listed_htlcs`]), and one listed with no output is dust there;
 //!  * every non-fee output pays to one of the EXPECTED scripts, each rebuilt from
 //!    the channel keys + the request's per-commitment point:
 //!      - `to_local`  = P2WSH of the revocable-delayed script (the correct
@@ -36,6 +38,8 @@
 //!
 //! A validated commitment also yields what it pays this side ([`Split`]),
 //! which the dispatcher records and [`validate_mutual_close`] holds a close to.
+//! Its number is the one its transaction carries ([`bound_commitment_number`]),
+//! never the request's alone.
 //!
 //! For `WIRE_HSMD_SIGN_COMMITMENT_TX` (our own commitment, msg 5: the
 //! signature that lets the host broadcast it) the request carries no HTLC
@@ -61,7 +65,7 @@
 //! two commitment requests, in `crate::payments`.
 
 use crate::kernel::{ElementsTx, Kernel, Network, TxOutput};
-use crate::payments::{AssetKey, Ledger, Offered, PayTrack, SideTrack};
+use crate::payments::{AssetKey, Ledger, Offered, PayTrack, SideTrack, MAX_HTLCS_PER_SIDE};
 use crate::taproot;
 use bitcoin::hashes::{hash160, ripemd160, sha256, Hash};
 
@@ -119,11 +123,48 @@ pub struct Htlc {
     pub cltv_expiry: u32,
 }
 
+/// Which anchor type a channel has. The two put the same scripts in a
+/// commitment and differ in the fee of the HTLC transactions that spend it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum AnchorType {
+    /// No anchors.
+    #[default]
+    None,
+    /// `option_anchor_outputs` (bits 20/21, deprecated): HTLC transactions
+    /// pay a fee at the commitment's feerate.
+    AnchorOutputs,
+    /// `option_anchors_zero_fee_htlc_tx` (bits 22/23): HTLC transactions pay
+    /// no fee, so every HTLC at or above the dust limit has an output.
+    ZeroFeeHtlc,
+}
+
+impl AnchorType {
+    /// The store's byte for it. A store older than version 17 has only 0 and
+    /// 1, whichever of the two types the channel had: its 1 is read as the
+    /// zero-fee type, the one a node negotiates and the stricter one.
+    fn to_byte(self) -> u8 {
+        match self {
+            AnchorType::None => 0,
+            AnchorType::ZeroFeeHtlc => 1,
+            AnchorType::AnchorOutputs => 2,
+        }
+    }
+
+    fn from_byte(b: u8, version: u8) -> Result<AnchorType, String> {
+        match b {
+            0 => Ok(AnchorType::None),
+            1 => Ok(AnchorType::ZeroFeeHtlc),
+            2 if version >= 17 => Ok(AnchorType::AnchorOutputs),
+            v => Err(format!("bad anchor type {v} in channel-store blob")),
+        }
+    }
+}
+
 /// Per-channel state, keyed by (peer node_id, dbid), built from
 /// `WIRE_HSMD_SETUP_CHANNEL`. Everything needed to derive the expected
 /// commitment outputs; OUR own basepoints are re-derived from the kernel on
 /// demand (they are a pure function of the seed + node_id + dbid).
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct ChannelState {
     pub funding_sats: u64,
     pub funding_txid: [u8; 32],
@@ -140,7 +181,8 @@ pub struct ChannelState {
     pub remote_delayed: [u8; 33],
     pub remote_funding: [u8; 33],
     pub option_static_remotekey: bool,
-    pub option_anchors: bool,
+    /// Which anchor type the channel has, if any.
+    pub anchor_type: AnchorType,
     /// `option_seq_taproot_covenant`: the commitments pay taproot outputs
     /// (`crate::taproot`) and carry no second-stage HTLC transactions.
     pub option_tcov: bool,
@@ -240,6 +282,24 @@ pub struct ChannelState {
     /// later commitment's, never leaves the device, so a commitment the host
     /// was given fully signed can never become a revoked one.
     pub broadcast_from: Option<u64>,
+    /// The latest of the PEER's commitments this device signed: its number
+    /// and its txid (SIGN_REMOTE_COMMITMENT_TX). Under that number the
+    /// device signs that one transaction again (channeld re-sends a
+    /// commitment the peer did not acknowledge) and no other: a second
+    /// commitment under a number the peer already holds a signature for
+    /// could never be revoked. `None` for a store from before it was kept.
+    pub remote_signed: Option<(u64, [u8; 32])>,
+    /// The device signed a mutual close of this channel (SIGN_MUTUAL_CLOSE_TX,
+    /// or the closing transaction under SIGN_COMMITMENT_TX). With
+    /// `broadcast_from`, it is what lets FORGET_CHANNEL retire the channel.
+    pub close_signed: bool,
+    /// The channel was closed and the node forgot it (FORGET_CHANNEL after
+    /// the device signed a close of it, or on a channel that predates
+    /// validation). The record stays, with everything the device learned,
+    /// so that nothing can set the channel up afresh under the same keys:
+    /// the device takes no further commitment step for it and no
+    /// `setup_channel`. Never cleared.
+    pub closed: bool,
 }
 
 /// The most further lanes a channel may have (`SYM_MAX_LANES`).
@@ -327,6 +387,11 @@ fn newer(a: Option<(u64, Split)>, b: Option<(u64, Split)>) -> Option<(u64, Split
 }
 
 impl ChannelState {
+    /// Whether the channel's commitments carry anchors, of either type.
+    pub fn has_anchors(&self) -> bool {
+        self.anchor_type != AnchorType::None
+    }
+
     /// Fold what an earlier record of the same channel knew into a fresh one
     /// from `setup_channel`, which channeld re-sends at every start and the
     /// proxy replays after every reconnect: the revocation counters only
@@ -378,6 +443,68 @@ impl ChannelState {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
+        // So do the peer's commitment the device signed last, a close it
+        // signed, and the channel's end.
+        self.remote_signed = match (self.remote_signed, old.remote_signed) {
+            (Some(a), Some(b)) => Some(if b.0 > a.0 { b } else { a }),
+            (a, b) => a.or(b),
+        };
+        self.close_signed |= old.close_signed;
+        self.closed |= old.closed;
+    }
+
+    /// Whether the device has learned nothing about the channel since
+    /// `setup_channel` named it: it has signed and validated no commitment
+    /// or state, revealed no secret, signed no close and holds no note. Such
+    /// a record is what a first `setup_channel` leaves, so dropping it
+    /// (an open that was abandoned) or replacing it loses nothing.
+    pub fn untouched(&self) -> bool {
+        self.revoked_through.is_none()
+            && self.validated_through.is_none()
+            && self.local_split.is_none()
+            && self.remote_split.is_none()
+            && self.validated.is_empty()
+            && self.pay == PayTrack::default()
+            && !self.predates_validation
+            && !self.peer_reached_reserve
+            && self.credit.is_none()
+            && self.lanes.is_empty()
+            && self.clock_issuer.is_none()
+            && self.clock_seed.is_none()
+            && self.broadcast_from.is_none()
+            && self.remote_signed.is_none()
+            && !self.close_signed
+            && !self.closed
+    }
+
+    /// The first parameter of a `setup_channel` (`new`) that differs from
+    /// what this record holds for the channel, if any. They are fixed when a
+    /// channel is funded: its funding output and amount, who opened it, the
+    /// two delays, the peer's keys and the channel type. A record that has
+    /// seen no `setup_channel` (armed from the node's data, or from a
+    /// version-1 store: its opener is unknown) takes the opener and the
+    /// symmetric type from the first one.
+    pub fn parameter_conflict(&self, new: &ChannelState) -> Option<&'static str> {
+        let armed = self.is_outbound.is_none();
+        let checks: [(bool, &'static str); 15] = [
+            (self.funding_txid != new.funding_txid || self.funding_txout != new.funding_txout, "funding outpoint"),
+            (self.funding_sats != new.funding_sats, "funding amount"),
+            (!armed && self.is_outbound != new.is_outbound, "opener"),
+            (self.local_to_self_delay != new.local_to_self_delay, "local to_self_delay"),
+            (self.remote_to_self_delay != new.remote_to_self_delay, "remote to_self_delay"),
+            (self.remote_funding != new.remote_funding, "remote funding key"),
+            (self.remote_revocation != new.remote_revocation, "remote revocation basepoint"),
+            (self.remote_payment != new.remote_payment, "remote payment basepoint"),
+            (self.remote_htlc != new.remote_htlc, "remote HTLC basepoint"),
+            (self.remote_delayed != new.remote_delayed, "remote delayed-payment basepoint"),
+            (self.option_static_remotekey != new.option_static_remotekey, "channel type (static_remotekey)"),
+            (self.anchor_type != new.anchor_type, "channel type (anchors)"),
+            (self.option_tcov != new.option_tcov || self.option_credit != new.option_credit,
+             "channel type (taproot covenant, credit)"),
+            (!armed && self.option_sym != new.option_sym, "channel type (symmetric)"),
+            (!armed && self.option_sym_clock != new.option_sym_clock, "channel type (settle clock)"),
+        ];
+        checks.iter().find(|(differs, _)| *differs).map(|(_, what)| *what)
     }
 }
 
@@ -456,13 +583,26 @@ pub struct ChannelStore {
     /// most [`MAX_CLOSE_TXIDS`]. What such a close pays this wallet is a
     /// close output: the device signs its spend only to its own scripts
     /// (`dispatch.rs`, `check_withdrawal`). Kept apart from the channel
-    /// records, which `FORGET_CHANNEL` drops long before the output is spent.
+    /// records: the output is spent long after the channel is forgotten.
     pub close_txids: Vec<[u8; 32]>,
 }
 
 /// How many mutual-close txids the store keeps. A node closes few channels
 /// and a close negotiation signs a handful of proposals; the oldest go first.
 pub const MAX_CLOSE_TXIDS: usize = 256;
+
+/// What importing a persisted entry did to the store
+/// ([`ChannelStore::insert_if_absent`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Imported {
+    /// The channel was not tracked: the entry was added.
+    Added,
+    /// The channel was tracked, and its record took a mark from the entry
+    /// (closed, or predating validation) it did not have.
+    Marked,
+    /// The channel was tracked, and its record stays as it was.
+    Unchanged,
+}
 
 impl ChannelStore {
     pub fn new() -> Self {
@@ -496,9 +636,11 @@ impl ChannelStore {
         }
         changed
     }
-    /// The assets of every channel whose asset is known.
+    /// The assets of every channel whose asset is known (a channel closed
+    /// and forgotten pays nothing more).
     pub fn assets(&self) -> Vec<AssetKey> {
-        let mut v: Vec<AssetKey> = self.map.values().filter_map(|st| st.pay.asset).collect();
+        let mut v: Vec<AssetKey> =
+            self.map.values().filter(|st| !st.closed).filter_map(|st| st.pay.asset).collect();
         v.sort();
         v.dedup();
         v
@@ -519,35 +661,47 @@ impl ChannelStore {
     pub fn iter(&self) -> impl Iterator<Item = (&([u8; 33], u64), &ChannelState)> {
         self.map.iter()
     }
-    /// Remove a channel (FORGET_CHANNEL). Returns whether anything was removed,
+    /// Remove a channel's record. Only for one the device learned nothing
+    /// about ([`ChannelState::untouched`]): any other is kept, closed, when
+    /// the node forgets the channel. Returns whether anything was removed,
     /// so the caller knows to re-persist.
     pub fn remove(&mut self, node_id: &[u8; 33], dbid: u64) -> bool {
         self.map.remove(&(*node_id, dbid)).is_some()
     }
     /// Insert only if absent (blob import: live state from a real setup_channel
-    /// this session always outranks a persisted snapshot). Returns whether the
-    /// entry was added.
-    pub fn insert_if_absent(&mut self, node_id: [u8; 33], dbid: u64, st: ChannelState) -> bool {
+    /// this session always outranks a persisted snapshot). Returns what it did
+    /// to the store, so the caller knows whether to re-persist.
+    pub fn insert_if_absent(&mut self, node_id: [u8; 33], dbid: u64, st: ChannelState) -> Imported {
         use std::collections::hash_map::Entry;
         match self.map.entry((node_id, dbid)) {
             // The live record stays, but a channel the snapshot says
-            // predates validation does (the flag only spreads).
+            // predates validation does, and one it says is closed is (the
+            // flags only spread).
             Entry::Occupied(mut o) => {
-                o.get_mut().predates_validation |= st.predates_validation;
-                false
+                let live = o.get_mut();
+                let before = (live.predates_validation, live.closed);
+                live.predates_validation |= st.predates_validation;
+                live.closed |= st.closed;
+                if (live.predates_validation, live.closed) == before {
+                    Imported::Unchanged
+                } else {
+                    Imported::Marked
+                }
             }
             Entry::Vacant(v) => {
                 v.insert(st);
-                true
+                Imported::Added
             }
         }
     }
     pub fn len(&self) -> usize {
         self.map.len()
     }
-    /// The channels that predate validation, in key order.
+    /// The channels that predate validation, in key order (those since
+    /// closed and forgotten left out: there is nothing more to tell the
+    /// user about them).
     pub fn predating(&self) -> Vec<(&([u8; 33], u64), &ChannelState)> {
-        self.entries_sorted().into_iter().filter(|(_, st)| st.predates_validation).collect()
+        self.entries_sorted().into_iter().filter(|(_, st)| st.predates_validation && !st.closed).collect()
     }
     /// Entries in key order, so the encoding (and therefore its MAC) is
     /// deterministic for a given store.
@@ -601,16 +755,22 @@ pub const CHSTORE_MAGIC: [u8; 4] = *b"SQCH";
 /// transactions whose losses the ledger charged (count(2), then txid(32)
 /// each). Version 16 adds, after each entry's settle clock, the lowest
 /// commitment of ours signed for broadcast (flag(1), then number(8) if set).
+/// Version 17 adds, after that, the latest commitment of the peer's the
+/// device signed (flag(1), then number(8) and txid(32) if set), whether it
+/// signed a mutual close of the channel (1 byte) and whether the channel is
+/// closed and forgotten (1 byte); and the anchors byte of the fixed part
+/// names the anchor type (0 none, 1 zero-fee HTLC transactions, 2 the
+/// deprecated type), where before it was 1 for either.
 /// Versions 1 to 9 still import (the fields they lack unknown); each channel of a store older
 /// than version 6, written by a device that validated nothing, predates
 /// validation.
-pub const CHSTORE_VERSION: u8 = 16;
+pub const CHSTORE_VERSION: u8 = 17;
 
 /// The first store version a validating device wrote.
 pub const CHSTORE_FIRST_VALIDATING: u8 = 6;
 /// The fixed part of an entry, which is the whole of a version-1 entry:
 /// node_id(33) dbid(8) sats(8) txid(32) txout(2) local_delay(2) remote_delay(2)
-/// 5 pubkeys(165) static_remotekey(1) anchors(1)
+/// 5 pubkeys(165) static_remotekey(1) anchor type(1)
 pub const CHSTORE_ENTRY_LEN: usize = 33 + 8 + 8 + 32 + 2 + 2 + 2 + 33 * 5 + 1 + 1;
 
 fn push_opt_bool(out: &mut Vec<u8>, v: Option<bool>) {
@@ -718,7 +878,7 @@ pub fn encode_channel_store(store: &ChannelStore) -> Vec<u8> {
         out.extend_from_slice(&st.remote_delayed);
         out.extend_from_slice(&st.remote_funding);
         out.push(st.option_static_remotekey as u8);
-        out.push(st.option_anchors as u8);
+        out.push(st.anchor_type.to_byte());
         push_opt_bool(&mut out, st.is_outbound);
         push_opt_u64(&mut out, st.revoked_through);
         push_opt_u64(&mut out, st.validated_through);
@@ -805,6 +965,16 @@ pub fn encode_channel_store(store: &ChannelStore) -> Vec<u8> {
                 out.extend_from_slice(&n.to_le_bytes());
             }
         }
+        match st.remote_signed {
+            None => out.push(0),
+            Some((n, txid)) => {
+                out.push(1);
+                out.extend_from_slice(&n.to_le_bytes());
+                out.extend_from_slice(&txid);
+            }
+        }
+        out.push(st.close_signed as u8);
+        out.push(st.closed as u8);
     }
     push_ledger(&mut out, &store.ledger);
     out.extend_from_slice(&(store.close_txids.len() as u16).to_le_bytes());
@@ -933,7 +1103,7 @@ impl<'a> StoreReader<'a> {
 pub type DecodedStore = (Vec<(([u8; 33], u64), ChannelState)>, Ledger, Vec<[u8; 32]>);
 
 /// Decode a channel-store payload (the MAC must already have been verified
-/// and stripped by the caller). Takes versions 1 to 10.
+/// and stripped by the caller). Takes every version up to [`CHSTORE_VERSION`].
 pub fn decode_channel_store(bytes: &[u8]) -> Result<DecodedStore, String> {
     if bytes.len() < 9 || bytes[..4] != CHSTORE_MAGIC {
         return Err("not a channel-store blob (bad magic)".to_string());
@@ -965,7 +1135,7 @@ pub fn decode_channel_store(bytes: &[u8]) -> Result<DecodedStore, String> {
             remote_delayed: arr33(&e[186..219]),
             remote_funding: arr33(&e[219..252]),
             option_static_remotekey: e[252] != 0,
-            option_anchors: e[253] != 0,
+            anchor_type: AnchorType::from_byte(e[253], version)?,
             option_tcov: false,
             is_outbound: None,
             local_shutdown_script: Vec::new(),
@@ -988,6 +1158,9 @@ pub fn decode_channel_store(bytes: &[u8]) -> Result<DecodedStore, String> {
             clock_issuer: None,
             clock_seed: None,
             broadcast_from: None,
+            remote_signed: None,
+            close_signed: false,
+            closed: false,
         };
         if version >= 2 {
             st.is_outbound = r.opt_bool()?;
@@ -1127,6 +1300,24 @@ pub fn decode_channel_store(bytes: &[u8]) -> Result<DecodedStore, String> {
                 v => return Err(format!("bad broadcast flag {v} in channel-store blob")),
             };
         }
+        if version >= 17 {
+            st.remote_signed = match r.u8()? {
+                0 => None,
+                1 => {
+                    let n = r.u64()?;
+                    Some((n, r.take(32)?.try_into().unwrap()))
+                }
+                v => return Err(format!("bad signed-commitment flag {v} in channel-store blob")),
+            };
+            let mut flag = |what: &str| match r.u8() {
+                Ok(0) => Ok(false),
+                Ok(1) => Ok(true),
+                Ok(v) => Err(format!("bad {what} flag {v} in channel-store blob")),
+                Err(e) => Err(e),
+            };
+            st.close_signed = flag("close-signed")?;
+            st.closed = flag("closed")?;
+        }
         out.push(((node_id, dbid), st));
     }
     let mut ledger = if version >= 5 { r.ledger()? } else { Ledger::default() };
@@ -1157,11 +1348,13 @@ pub fn decode_channel_store(bytes: &[u8]) -> Result<DecodedStore, String> {
 
 /// Decode a BOLT/BOLT channel_type feature bitfield (BOLT-1 big-endian: the
 /// last byte holds bits 0..7) into the flags the commitment scripts need:
-/// (static_remotekey, anchors, taproot covenant).
+/// (static_remotekey, anchor type, taproot covenant).
 /// `option_static_remotekey` = bit 12/13, `option_anchor_outputs` (deprecated) =
 /// 20/21, `option_anchors_zero_fee_htlc_tx` = 22/23, Sequentia's
 /// `option_seq_taproot_covenant` = 172/173. Anchors imply static.
-pub fn parse_channel_type(features: &[u8]) -> (bool, bool, bool) {
+/// With both anchor types named, HTLC transactions pay no fee, as in
+/// lightningd (`common/htlc_tx.h`).
+pub fn parse_channel_type(features: &[u8]) -> (bool, AnchorType, bool) {
     let bit = |n: usize| -> bool {
         if features.is_empty() {
             return false;
@@ -1173,8 +1366,14 @@ pub fn parse_channel_type(features: &[u8]) -> (bool, bool, bool) {
         let byte = features[features.len() - 1 - byte_from_end];
         (byte >> (n % 8)) & 1 == 1
     };
-    let anchors = bit(20) || bit(21) || bit(22) || bit(23);
-    let static_remotekey = bit(12) || bit(13) || anchors;
+    let anchors = if bit(22) || bit(23) {
+        AnchorType::ZeroFeeHtlc
+    } else if bit(20) || bit(21) {
+        AnchorType::AnchorOutputs
+    } else {
+        AnchorType::None
+    };
+    let static_remotekey = bit(12) || bit(13) || anchors != AnchorType::None;
     (static_remotekey, anchors, bit(172) || bit(173))
 }
 
@@ -1562,14 +1761,14 @@ fn expected_scripts(ks: &Keyset, st: &ChannelState, side: Side, htlcs: &[Htlc]) 
     )));
 
     // to_remote (pays the OTHER side).
-    if st.option_anchors {
+    if st.has_anchors() {
         set.push(p2wsh(&wscript_to_remote_anchored(&ks.other_payment_key, 1)));
     } else {
         set.push(p2wpkh(&ks.other_payment_key));
     }
 
     // Anchors (option_anchors only).
-    if st.option_anchors {
+    if st.has_anchors() {
         set.push(p2wsh(&wscript_anchor(&ks.self_funding)));
         set.push(p2wsh(&wscript_anchor(&ks.other_funding)));
     }
@@ -1583,7 +1782,7 @@ fn expected_scripts(ks: &Keyset, st: &ChannelState, side: Side, htlcs: &[Htlc]) 
                 &ks.other_htlc_key,
                 &h.payment_hash,
                 &ks.self_revocation_key,
-                st.option_anchors,
+                st.has_anchors(),
             )
         } else {
             wscript_htlc_receive(
@@ -1592,7 +1791,7 @@ fn expected_scripts(ks: &Keyset, st: &ChannelState, side: Side, htlcs: &[Htlc]) 
                 &ks.other_htlc_key,
                 &h.payment_hash,
                 &ks.self_revocation_key,
-                st.option_anchors,
+                st.has_anchors(),
             )
         };
         set.push(p2wsh(&ws));
@@ -1658,6 +1857,33 @@ pub struct Validated {
     pub trimmed: u64,
 }
 
+/// The HTLCs a commitment request lists are ones a channel can carry: each
+/// offered by one side or the other, at most [`MAX_HTLCS_PER_SIDE`] by each,
+/// and none of no value (BOLT 2 allows neither more nor an HTLC of zero).
+/// The list is the host's word, and every entry of it counts as an atom of
+/// rounding in the balance check, so an inflated one is refused outright.
+pub fn check_listed_htlcs(htlcs: &[Htlc]) -> Result<(), String> {
+    for (side, who) in [(Side::Local, "this side"), (Side::Remote, "the peer")] {
+        let n = htlcs.iter().filter(|h| h.side == side as u8).count();
+        if n > MAX_HTLCS_PER_SIDE {
+            return Err(format!(
+                "it lists {n} HTLCs offered by {who}, more than the {MAX_HTLCS_PER_SIDE} a side \
+                 may have in flight"
+            ));
+        }
+    }
+    if let Some(h) = htlcs.iter().find(|h| h.side > Side::Remote as u8) {
+        return Err(format!("it lists an HTLC offered by neither side (owner {})", h.side));
+    }
+    if let Some(h) = htlcs.iter().find(|h| h.amount_msat == 0) {
+        return Err(format!(
+            "it lists an HTLC of no value (payment hash {})",
+            hexstr(&h.payment_hash)
+        ));
+    }
+    Ok(())
+}
+
 /// FULL commitment validation (used for the peer's commitment and — since it
 /// also carries the HTLC set — our own local commitment). Returns what the
 /// commitment pays this side, and the peer's main output (0 when trimmed),
@@ -1674,7 +1900,8 @@ pub fn validate_commitment(
     htlcs: &[Htlc],
     tx: &ElementsTx,
 ) -> Result<Validated, String> {
-    let static_remotekey = st.option_static_remotekey || st.option_anchors;
+    check_listed_htlcs(htlcs)?;
+    let static_remotekey = st.option_static_remotekey || st.has_anchors();
     let our_bp = kernel.channel_basepoints(node_id, dbid);
     let ks = build_keyset(kernel, st, &our_bp, side, point, static_remotekey)?;
     let whitelist = if st.option_tcov {
@@ -1705,7 +1932,7 @@ pub fn validate_commitment(
         Side::Remote => (&whitelist[1], &whitelist[0]),
     };
     let mut theirs = 0u64;
-    let anchor_scripts: &[Vec<u8>] = if st.option_anchors { &whitelist[2..4] } else { &[] };
+    let anchor_scripts: &[Vec<u8>] = if st.has_anchors() { &whitelist[2..4] } else { &[] };
 
     // Every output pays to an expected script; total value is conserved.
     let mut total: u128 = 0;
@@ -1744,9 +1971,10 @@ pub fn validate_commitment(
 
     // The HTLCs listed with no output of their own (script and value) were
     // trimmed: their value is in the fee. Each output pays at most one.
-    let first_htlc = if st.option_anchors { 4 } else { 2 };
+    let first_htlc = if st.has_anchors() { 4 } else { 2 };
     let mut taken = vec![false; tx.outputs.len()];
     let mut trimmed = 0u64;
+    let mut without_output: Vec<&Htlc> = Vec::new();
     for (k, h) in htlcs.iter().enumerate() {
         let script = &whitelist[first_htlc + k];
         let atoms = h.amount_msat / 1000;
@@ -1755,11 +1983,77 @@ pub fn validate_commitment(
         });
         match found {
             Some(i) => taken[i] = true,
-            None => trimmed = trimmed.saturating_add(atoms),
+            None => {
+                trimmed = trimmed.saturating_add(atoms);
+                without_output.push(h);
+            }
         }
     }
+    check_trimmed(st, side, split.fee, trimmed, &without_output)?;
     check_credit_floor(st, theirs)?;
     Ok(Validated { split, theirs, trimmed })
+}
+
+/// The HTLCs a commitment lists without an output are dust there, and not
+/// merely said to be. BOLT 3 leaves an HTLC out of a commitment when its
+/// amount is under the dust limit of the commitment's owner plus the fee of
+/// the HTLC transaction that would spend it, and its value then adds to the
+/// commitment's fee. So:
+///
+///  * together they are at most the commitment's fee (`fee`), where their
+///    value is;
+///  * each is under the owner's dust limit (`setup_channel` names it: ours
+///    for our commitment, the peer's for its own) plus the most an HTLC
+///    transaction's fee can be. On a channel with zero-fee HTLC transactions
+///    that is nothing. On any other it is what is left of the fee once they
+///    are taken out of it: the commitment's own base fee, which at one
+///    feerate is never below an HTLC transaction's (a commitment weighs
+///    more), so it bounds the second term without taking the host's word
+///    for a feerate.
+///
+/// A channel whose limits the node did not send is held to the first rule
+/// only.
+fn check_trimmed(
+    st: &ChannelState,
+    side: Side,
+    fee: u64,
+    trimmed: u64,
+    without_output: &[&Htlc],
+) -> Result<(), String> {
+    if trimmed > fee {
+        return Err(format!(
+            "it lists {} HTLCs with no output, {trimmed} atoms in all, but its fee is {fee}: an \
+             HTLC left out as dust is in the fee",
+            without_output.len()
+        ));
+    }
+    let dust = match st.limits {
+        Some(l) => match side {
+            Side::Local => l.our_dust,
+            Side::Remote => l.peer_dust,
+        },
+        None => return Ok(()),
+    };
+    let base_fee = fee - trimmed;
+    let (htlc_fee, why) = match st.anchor_type {
+        AnchorType::ZeroFeeHtlc => (0, "its HTLC transactions pay no fee".to_string()),
+        AnchorType::None | AnchorType::AnchorOutputs => {
+            (base_fee, format!("its fee of {base_fee} for the most an HTLC transaction would cost"))
+        }
+    };
+    let ceiling = dust.saturating_add(htlc_fee);
+    for h in without_output {
+        if h.amount_msat as u128 >= ceiling as u128 * 1000 {
+            return Err(format!(
+                "it lists an HTLC of {} msat (payment hash {}) with no output, which is not dust: \
+                 this commitment leaves out an HTLC under {ceiling} atoms ({dust} of dust limit, \
+                 and {why})",
+                h.amount_msat,
+                hexstr(&h.payment_hash)
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// On a credit channel, the provider's balance output (`theirs`: this
@@ -1835,8 +2129,21 @@ pub fn commitment_number(
     if !is_commitment_shaped(tx) {
         return None;
     }
+    Some(commitment_number_as(kernel, node_id, dbid, st, tx, st.is_outbound?))
+}
+
+/// [`commitment_number`] of a commitment-shaped transaction, with this side
+/// the channel's opener or not as `we_opened` says.
+fn commitment_number_as(
+    kernel: &Kernel,
+    node_id: &[u8; 33],
+    dbid: u64,
+    st: &ChannelState,
+    tx: &ElementsTx,
+    we_opened: bool,
+) -> u64 {
     let ours = kernel.channel_basepoints(node_id, dbid)[1];
-    let (opener, accepter) = if st.is_outbound? {
+    let (opener, accepter) = if we_opened {
         (ours, st.remote_payment)
     } else {
         (st.remote_payment, ours)
@@ -1851,7 +2158,43 @@ pub fn commitment_number(
     }
     let obscured = ((tx.inputs[0].sequence as u64 & 0x00ff_ffff) << 24)
         | (tx.locktime as u64 & 0x00ff_ffff);
-    Some(obscured ^ obscurer)
+    obscured ^ obscurer
+}
+
+/// The number of a commitment, read off the transaction and held to the one
+/// the request names (`claimed`). The request's number is the host's word:
+/// taken alone, an old commitment could be passed under any number, or a new
+/// one under an old number. Returns the number the transaction carries.
+///
+/// With the channel's opener unknown (a channel armed from the node's data
+/// that has seen no `setup_channel`), the obscuring factor has two readings,
+/// one per ordering of the two payment basepoints: the request's number must
+/// be the transaction's under one of them.
+pub fn bound_commitment_number(
+    kernel: &Kernel,
+    node_id: &[u8; 33],
+    dbid: u64,
+    st: &ChannelState,
+    tx: &ElementsTx,
+    claimed: u64,
+) -> Result<u64, String> {
+    if !is_commitment_shaped(tx) {
+        return Err("the transaction does not carry a commitment number (BOLT 3 locktime and \
+                    sequence)"
+            .to_string());
+    }
+    let read = |we_opened: bool| commitment_number_as(kernel, node_id, dbid, st, tx, we_opened);
+    let carried: Vec<u64> = match st.is_outbound {
+        Some(o) => vec![read(o)],
+        None => vec![read(true), read(false)],
+    };
+    if carried.contains(&claimed) {
+        return Ok(claimed);
+    }
+    Err(match carried.as_slice() {
+        [n] => format!("the request names commitment {claimed}, but the transaction is commitment {n}"),
+        _ => format!("the request names commitment {claimed}, which is not the transaction's number"),
+    })
 }
 
 /// The dust limit a node that does not send the channel's limits gives its
@@ -2171,7 +2514,7 @@ pub fn expected_htlc_tx_to_local(
     side: Side,
     point: &[u8; 33],
 ) -> Result<Vec<u8>, String> {
-    let static_remotekey = st.option_static_remotekey || st.option_anchors;
+    let static_remotekey = st.option_static_remotekey || st.has_anchors();
     let our_bp = kernel.channel_basepoints(node_id, dbid);
     let ks = build_keyset(kernel, st, &our_bp, side, point, static_remotekey)?;
     Ok(p2wsh(&wscript_to_local(
@@ -2193,7 +2536,7 @@ pub fn htlc_output_script(
     point: &[u8; 33],
     htlc: &Htlc,
 ) -> Result<Vec<u8>, String> {
-    let static_remotekey = st.option_static_remotekey || st.option_anchors;
+    let static_remotekey = st.option_static_remotekey || st.has_anchors();
     let our_bp = kernel.channel_basepoints(node_id, dbid);
     let ks = build_keyset(kernel, st, &our_bp, side, point, static_remotekey)?;
     if st.option_tcov {

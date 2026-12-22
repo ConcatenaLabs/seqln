@@ -9,7 +9,7 @@
 
 use seqln_signer::dispatch::Signer;
 use seqln_signer::hsm_secret;
-use seqln_signer::policy::{ChannelState, Policy, Split};
+use seqln_signer::policy::{AnchorType, ChannelState, Policy, Split};
 
 const MNEMONIC: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
 const OTHER_MNEMONIC: &str = "legal winner thank year wave sausage worth useful legal winner thank yellow";
@@ -40,7 +40,11 @@ fn chan(seed: u8) -> ChannelState {
         remote_delayed: [seed.wrapping_add(4); 33],
         remote_funding: [seed.wrapping_add(5); 33],
         option_static_remotekey: true,
-        option_anchors: seed % 2 == 0,
+        anchor_type: match seed {
+            10 => AnchorType::AnchorOutputs,
+            20 => AnchorType::ZeroFeeHtlc,
+            _ => AnchorType::None,
+        },
         option_tcov: seed == 10,
         is_outbound: Some(seed % 3 == 0),
         local_shutdown_script: vec![0x00, 0x14, seed, seed],
@@ -76,6 +80,11 @@ fn chan(seed: u8) -> ChannelState {
         clock_seed: (seed == 11).then_some(2),
         // And the commitment it signed for broadcast.
         broadcast_from: (seed == 11).then_some(seed as u64 * 7 + 1),
+        // The peer's commitment it signed last, a close it signed, and the
+        // mark of a channel closed and forgotten ride it too.
+        remote_signed: (seed == 20).then_some((seed as u64 + 3, [seed.wrapping_add(15); 32])),
+        close_signed: seed == 20,
+        closed: seed == 20,
     }
 }
 

@@ -266,7 +266,8 @@ export class SeqlnSigner {
   // One-time recovery: track a channel from `listpeerchannels` data after the
   // persisted store was lost. Hex strings throughout; fundingTxid in DISPLAY
   // order (as the RPC shows it). Returns false if the channel was already
-  // tracked (never overwrites). Persists on success.
+  // tracked (never overwrites). Persists on success. `anchors` names
+  // option_anchors_zero_fee_htlc_tx.
   armChannel({ peerId, dbid, fundingSats, fundingTxid, fundingOutnum,
                localToSelfDelay, remoteToSelfDelay,
                revocation, payment, htlc, delayed, funding,
