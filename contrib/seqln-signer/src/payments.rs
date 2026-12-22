@@ -723,7 +723,76 @@ impl BalanceCheck {
     }
 }
 
+/// The first state the device signs on a side of a symmetric channel is
+/// numbered below this: the range of a BOLT commitment number, which a
+/// node's counter never leaves. Every later state is the next number
+/// ([`PayTrack::state_step`]), so no side comes near the last number a
+/// state can carry (2^61), where it would have no successor and nothing
+/// could replace it on chain.
+pub const FIRST_STATE_CEILING: u64 = 1 << 48;
+
+/// Where a symmetric state's commitment number stands against the latest
+/// state the device tracks on its side.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StateStep {
+    /// The first state on its side: the baseline.
+    First,
+    /// The number after the latest: the channel's next step, held to the
+    /// balance.
+    Next,
+    /// The latest number again: signed only as the very state it was.
+    Again,
+}
+
 impl PayTrack {
+    /// Where state `n` of `local` (ours) or the peer's side stands. On
+    /// chain a state is replaced by any state of a higher number and by no
+    /// other, so the numbers the device signs on a side go up one at a time:
+    ///
+    ///  * a number below the latest is refused: the state would be one the
+    ///    latest already replaces, and nothing holds it to the balance;
+    ///  * a number more than one above the latest is refused: a state
+    ///    signed far ahead outranks every state the channel signs after it,
+    ///    and the peer could settle it whatever those pay;
+    ///  * the first state on a side is below [`FIRST_STATE_CEILING`].
+    pub fn state_step(&self, local: bool, n: u64) -> Result<StateStep, String> {
+        let whose = if local { "ours" } else { "the peer's" };
+        match if local { &self.local } else { &self.remote } {
+            None if n < FIRST_STATE_CEILING => Ok(StateStep::First),
+            None => Err(format!(
+                "state {n} would be the first of {whose} this device signs, and a first state is \
+                 numbered below {FIRST_STATE_CEILING}: later states could not outrank one numbered \
+                 that far ahead"
+            )),
+            Some(t) if n == t.n => Ok(StateStep::Again),
+            Some(t) if t.n.checked_add(1) == Some(n) => Ok(StateStep::Next),
+            Some(t) if n < t.n => Err(format!(
+                "state {n} comes before state {}, the latest of {whose} this device signed: it \
+                 signs no earlier state again",
+                t.n
+            )),
+            Some(t) => Err(format!(
+                "state {n} skips ahead of state {}, the latest of {whose} this device signed: \
+                 it signs the next state, {}, and no other, since a state numbered ahead would \
+                 outrank every state signed after it",
+                t.n,
+                t.n.saturating_add(1)
+            )),
+        }
+    }
+
+    /// Whether the latest state tracked on a side leaves this side exactly
+    /// `value` atoms and lists exactly the HTLCs `offered` of ours.
+    pub fn side_is(&self, local: bool, value: u64, offered: &[Offered]) -> bool {
+        let mut offered = offered.to_vec();
+        offered.sort();
+        offered.truncate(MAX_OFFERED);
+        match if local { &self.local } else { &self.remote } {
+            Some(t) => t.value == value && t.offered == offered,
+            None => false,
+        }
+    }
+
     /// Plan a commitment of `local` (ours) or the peer's side, number `n`,
     /// that leaves this side `value` atoms and lists our offered HTLCs
     /// `offered`. With no record of either side (a channel this device has
@@ -1045,6 +1114,72 @@ mod tests {
                 assert!(t.plan(local, n, a, 495_000, vec![], 0).unwrap().balance.unwrap().refusal().is_none());
             }
         }
+    }
+
+    /// A symmetric state's number goes up one at a time on its side. A
+    /// number far ahead (the last one a state can carry, 2^61 - 1) was taken
+    /// as the next step whenever the split was honest, and every state
+    /// signed after it was then numbered lower: nothing could replace it on
+    /// chain. It is refused, as a first state and as a later one; so is any
+    /// earlier number; the latest number is told apart from the next.
+    #[test]
+    fn state_numbers_step_by_one() {
+        let a = AssetKey::Asset([7; 32]);
+        let last = (1u64 << 61) - 1;
+        let fresh = PayTrack::default();
+        for local in [false, true] {
+            assert_eq!(fresh.state_step(local, 0), Ok(StateStep::First));
+            // A channel tracked from mid-life starts where it stands.
+            assert_eq!(fresh.state_step(local, 41_000), Ok(StateStep::First));
+            assert_eq!(fresh.state_step(local, FIRST_STATE_CEILING - 1), Ok(StateStep::First));
+            for n in [FIRST_STATE_CEILING, last, u64::MAX] {
+                let e = fresh.state_step(local, n).unwrap_err();
+                assert!(e.contains("a first state is numbered below"), "{e}");
+            }
+        }
+        let mut t = PayTrack::default();
+        for n in 0..=4 {
+            t = t.plan(true, n, a, 495_000, vec![], 0).unwrap().track;
+            t = t.plan(false, n, a, 495_000, vec![], 0).unwrap().track;
+        }
+        for local in [false, true] {
+            let whose = if local { "of ours" } else { "of the peer's" };
+            assert_eq!(t.state_step(local, 4), Ok(StateStep::Again));
+            assert_eq!(t.state_step(local, 5), Ok(StateStep::Next));
+            for n in [6, 7, 1 << 20, FIRST_STATE_CEILING, last, u64::MAX] {
+                let e = t.state_step(local, n).unwrap_err();
+                assert!(e.contains(&format!("state {n} skips ahead of state 4")) && e.contains(whose), "{e}");
+                assert!(e.contains("it signs the next state, 5, and no other"), "{e}");
+            }
+            for n in 0..4 {
+                let e = t.state_step(local, n).unwrap_err();
+                assert!(e.contains(&format!("state {n} comes before state 4")) && e.contains(whose), "{e}");
+            }
+        }
+        // One side's number says nothing of the other's.
+        let one = PayTrack::default().plan(false, 9, a, 1, vec![], 0).unwrap().track;
+        assert_eq!(one.state_step(false, 10), Ok(StateStep::Next));
+        assert_eq!(one.state_step(true, 0), Ok(StateStep::First));
+        // The last number of all has no next.
+        let end = PayTrack::default().plan(false, u64::MAX, a, 1, vec![], 0).unwrap().track;
+        assert_eq!(end.state_step(false, u64::MAX), Ok(StateStep::Again));
+        assert!(end.state_step(false, 0).is_err());
+    }
+
+    /// What the latest state on a side left, compared whole.
+    #[test]
+    fn side_is_compares_value_and_offered() {
+        let a = AssetKey::Asset([7; 32]);
+        let t = PayTrack::default()
+            .plan(false, 3, a, 600_000, vec![h(2, 5_000), h(1, 7_000)], 2)
+            .unwrap()
+            .track;
+        assert!(t.side_is(false, 600_000, &[h(1, 7_000), h(2, 5_000)]));
+        assert!(t.side_is(false, 600_000, &[h(2, 5_000), h(1, 7_000)]));
+        assert!(!t.side_is(false, 599_999, &[h(1, 7_000), h(2, 5_000)]));
+        assert!(!t.side_is(false, 600_000, &[h(1, 7_000)]));
+        assert!(!t.side_is(false, 600_000, &[h(1, 7_000), h(2, 5_001)]));
+        assert!(!t.side_is(true, 600_000, &[h(1, 7_000), h(2, 5_000)]));
     }
 
     /// A shortfall within the rounding allowance was signed and charged to

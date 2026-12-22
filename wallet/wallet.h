@@ -1324,6 +1324,27 @@ struct bitcoin_tx *wallet_transaction_get(const tal_t *ctx, struct wallet *w,
 					  const struct bitcoin_txid *txid);
 
 /**
+ * wallet_psbt_add_prevtxs - give each coin's input its previous transaction
+ * @w: the wallet, whose transactions table holds them
+ * @psbt: a psbt with an input spending each of @utxos
+ * @utxos: the wallet's coins
+ *
+ * Sets PSBT_IN_NON_WITNESS_UTXO, the whole transaction that made the coin,
+ * on each input of @psbt that spends one of @utxos and has none yet.
+ * psbt_using_utxos() leaves it off on Elements, where a signer needs it to
+ * learn a coin's asset: a segwit v0 signature commits to the value of the
+ * coin it spends but not to its asset, and the transaction that made the
+ * coin, which hashes to the coin's txid, is what proves it.  Use it for
+ * every psbt whose fee coins hsmd signs beside outputs the wallet does not
+ * own (SIGN_HTLC_TX_MINGLE).
+ *
+ * Returns false if the wallet has no transaction for some coin; that
+ * coin's input is left without one.
+ */
+bool wallet_psbt_add_prevtxs(struct wallet *w, struct wally_psbt *psbt,
+			     struct utxo **utxos);
+
+/**
  * Get the confirmation height of a transaction we are watching by its
  * txid. Returns 0 if the transaction was not part of any block.
  */

@@ -486,6 +486,10 @@ static struct bitcoin_tx *sym_build(const tal_t *ctx, struct sym_spend *ss,
 	}
 	tal_wally_end(psbt);
 
+	/* The signer learns each fee coin's asset from the transaction that
+	 * made it: without it, a coin that could be another lane's asset is
+	 * refused. */
+	wallet_psbt_add_prevtxs(ld->wallet, psbt, coins);
 	msg = towire_hsmd_sign_htlc_tx_mingle(NULL, &channel->peer->id,
 					      channel->dbid,
 					      utxos_to_hsm_utxos(tmpctx, coins),

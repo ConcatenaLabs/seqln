@@ -137,11 +137,12 @@ pub struct Signer {
     /// hash commits to it.
     genesis: Option<[u8; 32]>,
     /// The taproot-covenant claims SIGN_TCOV_LOCAL_HTLC approved in this
-    /// session, as (txid, D): SIGN_HTLC_TX_MINGLE may then sign the claim's
-    /// fee coins with D, the covenant's output, among the outputs. At most
-    /// [`TCOV_CLAIMS`], the oldest dropped first. Not persisted: after a
-    /// restart lightningd builds the claim again and asks again.
-    tcov_claims: std::cell::RefCell<std::collections::VecDeque<([u8; 32], Vec<u8>)>>,
+    /// session, as (txid, output index, D): SIGN_HTLC_TX_MINGLE may then
+    /// sign the claim's fee coins with D, the covenant's output, at that
+    /// index among the outputs. At most [`TCOV_CLAIMS`], the oldest dropped
+    /// first. Not persisted: after a restart lightningd builds the claim
+    /// again and asks again.
+    tcov_claims: std::cell::RefCell<std::collections::VecDeque<([u8; 32], usize, Vec<u8>)>>,
 }
 
 /// How many approved taproot-covenant claims the signer remembers.
@@ -175,6 +176,21 @@ fn approval_expired(at: u64, now: u64) -> bool {
 
 /// What one transaction lets leave this device, in atoms per asset.
 type Losses = std::collections::BTreeMap<AssetKey, u64>;
+
+/// Sums of a transaction's outputs, in atoms per asset. Wide enough that no
+/// set of outputs overflows one.
+type Amounts = std::collections::BTreeMap<AssetKey, u128>;
+
+/// A wallet coin this device is asked to sign into a transaction: the input
+/// that spends it, the value its signature commits to, and its asset when
+/// the request carries the transaction that made it
+/// ([`Signer::signed_coins`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Coin {
+    input: usize,
+    amount: u64,
+    asset: Option<AssetKey>,
+}
 
 /// A commitment the device validated in full, ours or the peer's.
 #[derive(Clone)]
@@ -615,9 +631,10 @@ impl Signer {
     /// known. The note must name this channel (its id from the funding
     /// outpoint) and carry the credit key's signature (the provider's
     /// funding key, tweaked); a preimage must open its payment hash. The
-    /// device keeps the latest (`ChannelState::learn_credit`) and from then
-    /// on refuses a commitment whose provider output could not pay it, and
-    /// a close that does not pay it. In enforce mode a note that fails a
+    /// device keeps the latest, and the latest whose preimage it holds
+    /// (`ChannelState::learn_credit`), and from then on refuses a commitment
+    /// whose provider output could not pay the latest, and a close that
+    /// does not pay it. In enforce mode a note that fails a
     /// check is refused; otherwise it is acknowledged and not kept.
     fn credit_note(&mut self, req: &Request) -> Outcome {
         let checked = (|| -> Result<policy::CreditNote, String> {
@@ -675,20 +692,25 @@ impl Signer {
         }
     }
 
-    /// The credit notes this device holds, one per credit channel: (peer,
-    /// channel dbid, funding txid as lightningd holds it, funding output,
-    /// note), for a wallet to show what its user is owed and keep a copy.
+    /// The credit notes this device holds: (peer, channel dbid, funding
+    /// txid as lightningd holds it, funding output, note), for a wallet to
+    /// show what its user is owed and keep a copy. For each credit channel
+    /// its latest note, and after it the latest note whose preimage the
+    /// device holds when that is another one: the note a claim on chain
+    /// needs, which a later note with no preimage does not replace.
     #[allow(clippy::type_complexity)]
     pub fn credit_notes(&self) -> Vec<([u8; 33], u64, [u8; 32], u16, policy::CreditNote)> {
         let mut v: Vec<_> = self
             .store
             .iter()
-            .filter_map(|((peer, dbid), st)| {
-                st.credit
-                    .filter(|_| st.option_credit)
+            .filter(|(_, st)| st.option_credit)
+            .flat_map(|((peer, dbid), st)| {
+                st.credit_notes()
+                    .into_iter()
                     .map(|n| (*peer, *dbid, st.funding_txid, st.funding_txout, n))
             })
             .collect();
+        // Stable: each channel's latest note stays ahead of its enforceable one.
         v.sort_by_key(|e| (e.0, e.1));
         v
     }
@@ -1063,6 +1085,7 @@ impl Signer {
                 let mut r = wire::Reader::new(&req.hsmd_msg);
                 r.u16().ok_or("malformed request")?;
                 let bt = wire::read_bitcoin_tx(&mut r).ok_or("malformed request")?;
+                Self::closes_one_asset(st)?;
                 let own_close = self.own_close_script(st);
                 policy::validate_mutual_close(st, self.own_sweep_script_set(), own_close.as_deref(),
                     &self.close_destinations, &bt.tx)?;
@@ -1085,6 +1108,20 @@ impl Signer {
             self.note_close_signed(&req.node_id, req.dbid);
         }
         opt(reply)
+    }
+
+    /// A close that spends the funding output alone is the close of a
+    /// channel of one asset. A channel of several assets closes every lane
+    /// in one transaction (SIGN_MUTUAL_CLOSE_LANES_TX), each held to what it
+    /// owes this side: a close of its first lane only would be recorded as
+    /// the channel's close with the other lanes still unspent.
+    fn closes_one_asset(st: &ChannelState) -> Result<(), String> {
+        if st.is_lanes() {
+            return Err("the channel holds several assets: its close spends every lane's \
+                        funding output in one transaction"
+                .to_string());
+        }
+        Ok(())
     }
 
     /// The device signed a mutual close of the channel: record it in the
@@ -1446,12 +1483,21 @@ impl Signer {
         st.pay.plan(local, n, asset, value, offered, htlcs.len())
     }
 
-    /// Every HTLC the commitment newly offers carries an approved payment
+    /// What a commitment or state leaves this side is the balance the
+    /// device tracks, every HTLC it newly offers carries an approved payment
     /// hash, and what it pays away fits in the asset's allowance.
     fn check_plan(&self, plan: &Plan) -> Result<(), String> {
         if let Some(refusal) = plan.balance.and_then(|b| b.refusal()) {
             return Err(refusal);
         }
+        self.check_plan_charges(plan)
+    }
+
+    /// [`Self::check_plan`] without the balance: for the one lane a swap
+    /// this device approved gives from, whose shortfall is that leg. The
+    /// plan charges it, and the charge must fit the allowance like any
+    /// other.
+    fn check_plan_charges(&self, plan: &Plan) -> Result<(), String> {
         for h in &plan.new_offered {
             if !self.store.ledger.is_approved(&h.hash, self.now, self.limits.period_secs) {
                 return Err(format!(
@@ -1481,6 +1527,72 @@ impl Signer {
         }
     }
 
+    /// Each kind of channel has one form of state, and the device signs a
+    /// channel's states in that form only. A symmetric channel has states
+    /// (SIGN_SYM_STATE, SIGN_SYM_CLOCK_STATE or SIGN_SYM_LANES_STATE, each
+    /// for its own type: [`Self::sym_form`]) and no commitment transaction:
+    /// one signed for it would spend the funding output past the kickoff,
+    /// by rules the channel does not run on.
+    fn has_commitments(st: &ChannelState) -> Result<(), String> {
+        if st.option_sym {
+            return Err("the channel is a symmetric channel: it has states, and no commitment \
+                        transaction is signed or validated for it"
+                .to_string());
+        }
+        Ok(())
+    }
+
+    /// The one form a symmetric channel's states are signed in, by its
+    /// type, which `setup_channel` fixed:
+    ///
+    ///  * a channel of several assets ([`ChannelState::is_lanes`]): the
+    ///    lanes form only (SIGN_SYM_LANES_STATE), which settles every lane.
+    ///    A plain state commits to the channel asset's outputs alone, and
+    ///    one settlement spends every lane's output: whoever published it
+    ///    would take all the other lanes hold;
+    ///  * a settle-clock channel: the clock form only
+    ///    (SIGN_SYM_CLOCK_STATE). Its capacity sits in the clock, which
+    ///    pays anywhere once the marker's state is settled, and only the
+    ///    clock form's update keeps the marker from a settlement that does
+    ///    not bind the clock;
+    ///  * any other symmetric channel: the plain form only (SIGN_SYM_STATE).
+    ///
+    /// The three forms share the update tag, so on chain a signature for
+    /// one form satisfies another form's update: the device is what keeps
+    /// them apart, and a channel naming two types gets no state at all.
+    fn sym_form(st: &ChannelState, asked: SymForm) -> Result<(), String> {
+        if !st.option_sym {
+            return Err("the channel is not a symmetric channel".to_string());
+        }
+        let own = match (st.is_lanes(), st.option_sym_clock) {
+            (true, true) => {
+                return Err("the channel names both several assets and a settle clock: no state \
+                            has both forms"
+                    .to_string())
+            }
+            (true, false) => SymForm::Lanes,
+            (false, true) => SymForm::Clock,
+            // A record that does not know yet whether the channel holds
+            // several assets takes the lanes form too: its first such state
+            // records the lanes, and the channel is one of several assets
+            // from then on.
+            (false, false) if asked == SymForm::Lanes && st.option_sym_lanes.is_none() => SymForm::Lanes,
+            (false, false) => SymForm::Plain,
+        };
+        if own == asked {
+            return Ok(());
+        }
+        Err(match own {
+            SymForm::Lanes => "the channel holds several assets: only a state that settles every \
+                               lane is signed for it (SIGN_SYM_LANES_STATE)",
+            SymForm::Clock => "a settle-clock channel's state is signed over its clock \
+                               (SIGN_SYM_CLOCK_STATE)",
+            SymForm::Plain if asked == SymForm::Clock => "the channel has no settle clock",
+            SymForm::Plain => "the channel holds one asset: its states name no lanes (SIGN_SYM_STATE)",
+        }
+        .to_string())
+    }
+
     /// Full validation of a peer commitment (`side = REMOTE`): its number,
     /// what it pays this side and the peer's main output.
     ///
@@ -1504,6 +1616,7 @@ impl Signer {
             .store
             .get(&req.node_id, req.dbid)
             .ok_or_else(|| self.untracked(&req.node_id, req.dbid))?;
+        Self::has_commitments(st)?;
         let (bt, remote_funding, remote_per_commit, htlcs, commit_num) =
             parse_remote_commitment(&req.hsmd_msg)
                 .ok_or_else(|| "malformed request".to_string())?;
@@ -1582,6 +1695,7 @@ impl Signer {
             .store
             .get(&req.node_id, req.dbid)
             .ok_or_else(|| self.untracked(&req.node_id, req.dbid))?;
+        Self::has_commitments(st)?;
         let (bt, htlcs, commit_num) =
             parse_local_commitment(&req.hsmd_msg).ok_or_else(|| "malformed request".to_string())?;
         let (sig, sighash) = parse_local_commitment_sig(&req.hsmd_msg)
@@ -1676,6 +1790,7 @@ impl Signer {
                 policy::validate_lanes_close(
                     st, self.own_sweep_script_set(), own_close.as_deref(), &self.close_destinations, &bt.tx)?;
             } else {
+                Self::closes_one_asset(st)?;
                 policy::validate_mutual_close(
                     st, self.own_sweep_script_set(), own_close.as_deref(), &self.close_destinations, &bt.tx)?;
             }
@@ -2287,14 +2402,14 @@ impl Signer {
 
         let k = self.kernel();
         let s = k.channel_secrets(&peer_id, dbid);
-        let (label, sk, local_point) = match key {
+        let (label, sk, local) = match key {
             Key::Delayed(n) => {
                 let point = k.per_commit_point_at(&s.shaseed, n);
                 ("SIGN_TCOV_DELAYED_TO_US", k.derive_simple_privkey(&s.delayed, &point), None)
             }
             Key::LocalHtlc(n) => {
                 let point = k.per_commit_point_at(&s.shaseed, n);
-                ("SIGN_TCOV_LOCAL_HTLC", k.derive_simple_privkey(&s.htlc, &point), Some(point))
+                ("SIGN_TCOV_LOCAL_HTLC", k.derive_simple_privkey(&s.htlc, &point), Some((point, n)))
             }
             Key::RemoteHtlc(point) => {
                 ("SIGN_TCOV_REMOTE_HTLC_TO_US", k.derive_simple_privkey(&s.htlc, &point), None)
@@ -2305,7 +2420,7 @@ impl Signer {
                 ("SIGN_TCOV_PENALTY", k.derive_revocation_privkey(&s.revocation, &rev, &point), None)
             }
         };
-        self.enforce_tcov(label, &peer_id, dbid, &bt, proofs_empty, input, &prevouts, local_point.as_ref())
+        self.enforce_tcov(label, &peer_id, dbid, &bt, proofs_empty, input, &prevouts, local.as_ref())
             .ok()?;
         let sighash = taproot::elements_sighash(
             &bt.tx,
@@ -2455,7 +2570,13 @@ impl Signer {
             // is this channel's), kicked off alone to the same KO, in its
             // own asset for its whole value. Its signature binds that value
             // (BIP143); the lane is recorded for every later state and close.
+            if st.option_sym_lanes == Some(false) {
+                return Err("the channel holds one asset: it has no other lane to kick off".to_string());
+            }
             let v = explicit_amount(&o.value).ok_or("output 0's value is not explicit")?;
+            if v == 0 {
+                return Err("a lane holds at least one atom".to_string());
+            }
             if st.pay.asset.is_some() && explicit_asset(&asset) == st.pay.asset {
                 return Err("another lane in the channel's own asset".to_string());
             }
@@ -2503,6 +2624,11 @@ impl Signer {
     /// payments this device approved, as a commitment's split is. A state of
     /// our own counts as validated, for the revocations and for the balance
     /// a mutual close is held to, once the peer's signature on it verifies.
+    ///
+    /// The state is in the channel's own form ([`Self::sym_form`]), and its
+    /// number is the next on its side ([`Self::sym_step`]): the latest
+    /// number is signed again only as the state it was, with nothing
+    /// checked or recorded anew.
     fn sign_sym_state_checked(&mut self, req: &Request, clock: bool) -> Outcome {
         let name = if clock { "SIGN_SYM_CLOCK_STATE" } else { "SIGN_SYM_STATE" };
         if let Some(reason) = self.no_step(&req.node_id, req.dbid) {
@@ -2513,7 +2639,7 @@ impl Signer {
             match &checked {
                 Err(reason) => return Outcome::Reject(format!("{name} refused: {reason}")),
                 Ok(c) => {
-                    if let Err(reason) = self.check_plan(&c.plan) {
+                    if let Some(Err(reason)) = c.plan.as_ref().map(|p| self.check_plan(p)) {
                         return Outcome::Reject(format!("{name} refused: {reason}"));
                     }
                 }
@@ -2526,31 +2652,103 @@ impl Signer {
         };
         let sk = self.kernel().channel_secrets(&req.node_id, req.dbid).delayed;
         let sig = taproot::sign(self.kernel().secp(), &c.msg, &sk);
+        self.note_sym_signed(&req.node_id, req.dbid, c.local, c.commit_num, c.peer_signed, c.paid.ours, &c.msg);
         if let Some(st) = self.store.get_mut(&req.node_id, req.dbid) {
-            let split = Split { ours: c.paid.ours, fee: 0, anchors: 0 };
-            if c.local {
-                if c.peer_signed {
-                    if st.validated_through.map_or(true, |v| c.commit_num > v) {
-                        st.validated_through = Some(c.commit_num);
-                    }
-                    if st.local_split.map_or(true, |(m, _)| c.commit_num >= m) {
-                        st.local_split = Some((c.commit_num, split));
-                    }
-                }
-            } else if st.remote_split.map_or(true, |(m, _)| c.commit_num >= m) {
-                st.remote_split = Some((c.commit_num, split));
-            }
             // The settle clock's issuer, from the first state that names
             // it (check_sym_state refuses another).
             if let Some(issuer) = c.clock_issuer {
-                st.clock_issuer.get_or_insert(issuer);
+                if st.clock_issuer.is_none() {
+                    st.clock_issuer = Some(issuer);
+                    self.store_dirty = true;
+                }
             }
-            self.store_dirty = true;
         }
-        self.apply_plan(&req.node_id, req.dbid, c.plan);
+        if let Some(plan) = c.plan {
+            self.apply_plan(&req.node_id, req.dbid, plan);
+        }
         let mut w = Writer::new(if clock { msg::HSMD_SIGN_SYM_CLOCK_STATE_REPLY } else { msg::HSMD_SIGN_SYM_STATE_REPLY });
         w.bytes(&sig);
         Outcome::Reply(w.into_vec())
+    }
+
+    /// Record a symmetric state the device signed: what it pays this side
+    /// (ours once the peer's signature on it verified, the peer's always),
+    /// and the state itself under its number, the one state the device
+    /// signs under that number again ([`Self::sym_step`]).
+    #[allow(clippy::too_many_arguments)]
+    fn note_sym_signed(
+        &mut self,
+        peer: &[u8; 33],
+        dbid: u64,
+        local: bool,
+        commit_num: u64,
+        peer_signed: bool,
+        ours: u64,
+        msg: &[u8; 32],
+    ) {
+        let Some(st) = self.store.get_mut(peer, dbid) else {
+            return;
+        };
+        let before = (st.validated_through, st.local_split, st.remote_split, st.local_signed, st.remote_signed);
+        let split = Split { ours, fee: 0, anchors: 0 };
+        if local {
+            if peer_signed {
+                if st.validated_through.map_or(true, |v| commit_num > v) {
+                    st.validated_through = Some(commit_num);
+                }
+                if st.local_split.map_or(true, |(m, _)| commit_num >= m) {
+                    st.local_split = Some((commit_num, split));
+                }
+            }
+            st.local_signed = Some((commit_num, *msg));
+        } else {
+            if st.remote_split.map_or(true, |(m, _)| commit_num >= m) {
+                st.remote_split = Some((commit_num, split));
+            }
+            st.remote_signed = Some((commit_num, *msg));
+        }
+        if before != (st.validated_through, st.local_split, st.remote_split, st.local_signed, st.remote_signed) {
+            self.store_dirty = true;
+        }
+    }
+
+    /// Where a symmetric state stands against the latest the device signed
+    /// on its side: `Ok(true)` for a new state (the first on its side, or
+    /// the next number), to be held to the balance; `Ok(false)` for the
+    /// latest state asked for again, to be signed as it was.
+    ///
+    /// On chain a state gives way to any state of a higher number and to no
+    /// other, and nothing on a symmetric channel is punished. So under one
+    /// number the device signs one state, and its numbers go up by one
+    /// (`PayTrack::state_step`): never back, where the latest state already
+    /// replaces it; never ahead, where it would outrank every state signed
+    /// after it. `msg` is the message the state is signed by, which names
+    /// its number and its whole settlement: the state's identity.
+    ///
+    /// A record from before the device kept that identity has none for its
+    /// latest state: the state is then taken as that one only if it leaves
+    /// this side exactly what the record tracks (`unchanged`), and its
+    /// identity is kept from then on.
+    fn sym_step(st: &ChannelState, local: bool, n: u64, msg: &[u8; 32], unchanged: bool) -> Result<bool, String> {
+        let whose = if local { "ours" } else { "the peer's" };
+        match st.pay.state_step(local, n)? {
+            payments::StateStep::First | payments::StateStep::Next => Ok(true),
+            payments::StateStep::Again => match if local { st.local_signed } else { st.remote_signed } {
+                Some((k, id)) if k == n && id == *msg => Ok(false),
+                Some((k, _)) if k == n => Err(format!(
+                    "this device already signed another state as state {n} of {whose}: it signs \
+                     one state for each number, since two of one number cannot replace each \
+                     other"
+                )),
+                _ if unchanged => Ok(false),
+                _ => Err(format!(
+                    "this device signed state {n} of {whose} before it kept each state it signs, \
+                     and this one leaves this wallet something else than it tracks for that \
+                     state: it signs the next state, {}, and no other",
+                    n.saturating_add(1)
+                )),
+            },
+        }
     }
 
     fn check_sym_state(&self, req: &Request, clock: bool) -> Result<SymChecked, String> {
@@ -2558,18 +2756,7 @@ impl Signer {
             .store
             .get(&req.node_id, req.dbid)
             .ok_or_else(|| self.untracked(&req.node_id, req.dbid))?;
-        if !st.option_sym {
-            return Err("the channel is not a symmetric channel".to_string());
-        }
-        // A settle-clock channel's states are signed over its clock, and
-        // only its states are.
-        if st.option_sym_clock != clock {
-            return Err(if clock {
-                "the channel has no settle clock".to_string()
-            } else {
-                "a settle-clock channel's state is signed over its clock (SIGN_SYM_CLOCK_STATE)".to_string()
-            });
-        }
+        Self::sym_form(st, if clock { SymForm::Clock } else { SymForm::Plain })?;
         let (q, ck) = if clock {
             let (q, ck) = parse_sym_clock_state(&req.hsmd_msg).ok_or("malformed request")?;
             (q, Some(ck))
@@ -2644,6 +2831,7 @@ impl Signer {
             &st.remote_htlc,
             &htlcs,
             &q.outs,
+            Self::sym_dust(st),
         )?;
         let mut ch = self.sym_channel(&req.node_id, req.dbid, st, &q.asset)?;
         if let Some(ck) = &ck {
@@ -2677,7 +2865,12 @@ impl Signer {
         if clock && value > 0 && st.clock_seed.is_none() {
             return Err("its funding is not checked yet: no state may pay this side".to_string());
         }
-        let plan = st.pay.plan(local, q.commit_num, asset, value, offered, htlcs.len())?;
+        let unchanged = st.pay.side_is(local, value, &offered);
+        let plan = if Self::sym_step(st, local, q.commit_num, &msg, unchanged)? {
+            Some(st.pay.plan(local, q.commit_num, asset, value, offered, htlcs.len())?)
+        } else {
+            None
+        };
         Ok(SymChecked {
             local,
             commit_num: q.commit_num,
@@ -2687,6 +2880,12 @@ impl Signer {
             plan,
             clock_issuer: ck.map(|c| c.issuer),
         })
+    }
+
+    /// The dust limit of a symmetric channel's settlements: the larger of
+    /// the two sides' (`sym_dust_limit`), when `setup_channel` named them.
+    fn sym_dust(st: &ChannelState) -> Option<u64> {
+        st.limits.map(|l| l.our_dust.max(l.peer_dust))
     }
 
     /// `ch` with its settle clock: the marker `issuer` makes, this channel's
@@ -2856,7 +3055,9 @@ impl Signer {
     /// it leaves this side in each lane to the payments this device
     /// approved in that lane's asset, and to the swaps it approved
     /// (APPROVE_SYM_SWAP): a state that gives a lane's asset away with no
-    /// payment or swap of ours to account for it is refused.
+    /// payment or swap of ours to account for it is refused. The state is
+    /// in the channel's own form and its number is the next on its side, as
+    /// for a channel of one asset ([`Self::sign_sym_state_checked`]).
     fn sign_sym_lanes_state_checked(&mut self, req: &Request) -> Outcome {
         const WHAT: &str = "SIGN_SYM_LANES_STATE refused";
         if let Some(reason) = self.no_step(&req.node_id, req.dbid) {
@@ -2874,14 +3075,21 @@ impl Signer {
         };
         let mut swap_used = None;
         if self.policy.is_enforce() {
-            match self.lanes_balance(req, &c) {
+            // Every lane is held to its balance. The one exception is the
+            // lane a swap this device approved gives from: it is short by
+            // that leg, which its plan charges like any other shortfall.
+            let swap = match self.lanes_balance(req, &c) {
                 Err(reason) => return Outcome::Reject(format!("{WHAT}: {reason}")),
-                Ok(s) => swap_used = s,
-            }
+                Ok(s) => s,
+            };
+            swap_used = swap.map(|(i, _)| i);
             for (l, plan) in c.plans.iter().enumerate() {
-                let mut p = plan.clone();
-                p.balance = None;
-                if let Err(reason) = self.check_plan(&p) {
+                let held = if swap.map(|(_, give)| give) == Some(l) {
+                    self.check_plan_charges(plan)
+                } else {
+                    self.check_plan(plan)
+                };
+                if let Err(reason) = held {
                     return Outcome::Reject(format!("{WHAT}: lane {l}: {reason}"));
                 }
             }
@@ -2891,22 +3099,7 @@ impl Signer {
         }
         let sk = self.kernel().channel_secrets(&req.node_id, req.dbid).delayed;
         let sig = taproot::sign(self.kernel().secp(), &c.msg, &sk);
-        if let Some(st) = self.store.get_mut(&req.node_id, req.dbid) {
-            let split = Split { ours: c.paid0, fee: 0, anchors: 0 };
-            if c.local {
-                if c.peer_signed {
-                    if st.validated_through.map_or(true, |v| c.commit_num > v) {
-                        st.validated_through = Some(c.commit_num);
-                    }
-                    if st.local_split.map_or(true, |(m, _)| c.commit_num >= m) {
-                        st.local_split = Some((c.commit_num, split));
-                    }
-                }
-            } else if st.remote_split.map_or(true, |(m, _)| c.commit_num >= m) {
-                st.remote_split = Some((c.commit_num, split));
-            }
-            self.store_dirty = true;
-        }
+        self.note_sym_signed(&req.node_id, req.dbid, c.local, c.commit_num, c.peer_signed, c.paid0, &c.msg);
         let plans = std::mem::take(&mut c.plans);
         for (l, plan) in plans.into_iter().enumerate() {
             if l == 0 {
@@ -2942,8 +3135,9 @@ impl Signer {
 
     /// The lanes' balance checks: a lane short of what this device tracks is
     /// refused, unless it is the leg this side gives of a swap it approved
-    /// whose other leg this state pays it. Ok(Some(i)): swap `i` applied.
-    fn lanes_balance(&self, req: &Request, c: &LanesChecked) -> Result<Option<usize>, String> {
+    /// whose other leg this state pays it. Ok(Some((i, lane))): swap `i`
+    /// applied, and `lane` is the one it gives from.
+    fn lanes_balance(&self, req: &Request, c: &LanesChecked) -> Result<Option<(usize, usize)>, String> {
         let short: Vec<usize> = (0..c.plans.len())
             .filter(|&l| c.plans[l].balance.map_or(false, |b| b.short > 0))
             .collect();
@@ -2975,7 +3169,7 @@ impl Signer {
                 };
                 let before = tb.prev_value.saturating_sub(tb.removed_atoms);
                 if tb.value.saturating_add(1) >= before.saturating_add(sw.take_msat / 1000) {
-                    return Ok(Some(i));
+                    return Ok(Some((i, g)));
                 }
             }
         }
@@ -2992,9 +3186,7 @@ impl Signer {
             .store
             .get(&req.node_id, req.dbid)
             .ok_or_else(|| self.untracked(&req.node_id, req.dbid))?;
-        if !st.option_sym {
-            return Err("the channel is not a symmetric channel".to_string());
-        }
+        Self::sym_form(st, SymForm::Lanes)?;
         let q = parse_sym_lanes_state(&req.hsmd_msg).ok_or("malformed request")?;
         let b = &q.base;
         if b.funding_txid != st.funding_txid || b.funding_vout != st.funding_txout as u32 {
@@ -3028,6 +3220,12 @@ impl Signer {
         for (l, (a, v)) in q.lanes.iter().enumerate() {
             if a[0] != 0x01 || lane_assets.contains(a) {
                 return Err(format!("lane {}'s asset is the channel's or another lane's", l + 1));
+            }
+            // A lane of nothing has no output, so the state would be the
+            // state of a channel without it: another form under this one's
+            // name.
+            if *v == 0 {
+                return Err(format!("lane {} holds nothing: a lane holds at least one atom", l + 1));
             }
             match st.lanes.get(l) {
                 Some(known) if known.asset != *a || known.sats != *v => {
@@ -3074,7 +3272,16 @@ impl Signer {
         }
         let secp = self.kernel().secp();
         let bp = self.kernel().channel_basepoints(&req.node_id, req.dbid);
-        let mut plans = Vec::with_capacity(lane_assets.len());
+        // What the state leaves this side in each lane, against that lane's
+        // own record (lane 0's is the channel's).
+        struct LaneState {
+            track: payments::PayTrack,
+            asset: AssetKey,
+            value: u64,
+            offered: Vec<Offered>,
+            listed: usize,
+        }
+        let mut lanes = Vec::with_capacity(lane_assets.len());
         let mut paid0 = 0;
         for l in 0..lane_assets.len() {
             let outs: Vec<sym::Out> =
@@ -3097,6 +3304,7 @@ impl Signer {
                 &st.remote_htlc,
                 &htlcs,
                 &outs,
+                Self::sym_dust(st),
             )
             .map_err(|e| format!("lane {l}: {e}"))?;
             if l == 0 {
@@ -3107,18 +3315,17 @@ impl Signer {
                 .filter(|h| h.ours)
                 .map(|h| Offered { amount_msat: h.amount_msat, hash: h.payment_hash, cltv: h.cltv_expiry })
                 .collect();
-            let key = explicit_asset(&lane_assets[l]).ok_or("a lane's asset is not explicit")?;
-            let track = if l == 0 {
-                st.pay.clone()
-            } else {
-                st.lanes.get(l - 1).map(|x| x.pay.clone()).unwrap_or_default()
-            };
-            let value = paid.ours.saturating_add(paid.offered);
-            plans.push(
-                track
-                    .plan(local, b.commit_num, key, value, offered, htlcs.len())
-                    .map_err(|e| format!("lane {l}: {e}"))?,
-            );
+            lanes.push(LaneState {
+                track: if l == 0 {
+                    st.pay.clone()
+                } else {
+                    st.lanes.get(l - 1).map(|x| x.pay.clone()).unwrap_or_default()
+                },
+                asset: explicit_asset(&lane_assets[l]).ok_or("a lane's asset is not explicit")?,
+                value: paid.ours.saturating_add(paid.offered),
+                offered,
+                listed: htlcs.len(),
+            });
         }
         let ch = self.sym_channel(&req.node_id, req.dbid, st, &b.asset)?;
         let (program, rest) =
@@ -3133,6 +3340,27 @@ impl Signer {
                 true
             }
         };
+        // One state moves every lane, so the lanes stand at one number:
+        // the channel's (a lane first named by this state has none yet).
+        let side_n = |t: &payments::PayTrack| (if local { &t.local } else { &t.remote }).as_ref().map(|s| s.n);
+        let n0 = side_n(&st.pay);
+        if let Some((l, n)) = (1..lanes.len()).find_map(|l| side_n(&lanes[l].track).filter(|n| Some(*n) != n0).map(|n| (l, n))) {
+            return Err(format!(
+                "lane {l} stands at state {n} and the channel at {}: a state moves every lane together",
+                n0.map_or("none".to_string(), |n| n.to_string())
+            ));
+        }
+        let unchanged = lanes.iter().all(|x| x.track.side_is(local, x.value, &x.offered));
+        let mut plans = Vec::with_capacity(lanes.len());
+        if Self::sym_step(st, local, b.commit_num, &msg, unchanged)? {
+            for (l, x) in lanes.into_iter().enumerate() {
+                plans.push(
+                    x.track
+                        .plan(local, b.commit_num, x.asset, x.value, x.offered, x.listed)
+                        .map_err(|e| format!("lane {l}: {e}"))?,
+                );
+            }
+        }
         Ok(LanesChecked { local, commit_num: b.commit_num, paid0, msg, peer_signed, plans, lane_assets, pin })
     }
 
@@ -3315,13 +3543,21 @@ impl Signer {
 
     /// The enforce gate for a taproot-covenant spend, whose signature commits
     /// to every output: each one is unblinded and pays one of the node's own
-    /// scripts, or, for SIGN_TCOV_LOCAL_HTLC (`local_point` given), D, the
-    /// to_local of our commitment at that point, at the input's own index,
-    /// where the covenant sends the HTLC's value; and what leaves, the fee
-    /// outputs, is within the payment limit of each asset. The input it signs
-    /// is in the channel's asset, unblinded, and the transaction has no
-    /// issuance or output proof (its signature hash takes them as empty). An
-    /// approved claim's (txid, D) is kept for SIGN_HTLC_TX_MINGLE.
+    /// scripts, or, for SIGN_TCOV_LOCAL_HTLC (`local` given: the point and
+    /// number of our commitment), D, the to_local of that commitment, at the
+    /// input's own index, where the covenant sends the HTLC's value; and
+    /// what leaves, the fee outputs, is within the payment limit of each
+    /// asset. The input it signs is in the channel's asset, unblinded, and
+    /// the transaction has no issuance or output proof (its signature hash
+    /// takes them as empty).
+    ///
+    /// D carries exactly the input's value in the input's asset, as the
+    /// covenant sends it: the signature commits to every input's previous
+    /// output as the request states it, so it is good only if that value is
+    /// the output's own. And the commitment is not one whose secret this
+    /// device revealed: the peer takes a revoked commitment's D.
+    ///
+    /// An approved claim's (txid, index, D) is kept for SIGN_HTLC_TX_MINGLE.
     #[allow(clippy::too_many_arguments)]
     fn enforce_tcov(
         &self,
@@ -3332,7 +3568,7 @@ impl Signer {
         proofs_empty: bool,
         input: usize,
         prevouts: &[taproot::Prevout],
-        local_point: Option<&[u8; 33]>,
+        local: Option<&([u8; 33], u64)>,
     ) -> Result<(), ()> {
         if !self.policy.is_enforce() {
             return Ok(());
@@ -3350,12 +3586,18 @@ impl Signer {
                     return Err(format!("the input is not in the channel's asset {}", chan.display()));
                 }
             }
-            let d = match local_point {
+            let d = match local {
                 None => None,
-                Some(point) => {
+                Some((point, n)) => {
                     let st = st.ok_or_else(|| self.untracked(peer_id, dbid))?;
                     if !st.option_tcov {
                         return Err("the channel is not a taproot-covenant channel".to_string());
+                    }
+                    if let Some(r) = st.revoked_through.filter(|r| n <= r) {
+                        return Err(format!(
+                            "commitment {n} of ours is revoked (secrets revealed through {r}): the \
+                             peer takes what its claims pay"
+                        ));
                     }
                     Some(policy::tcov_local_to_local(self.kernel(), peer_id, dbid, st, point)?)
                 }
@@ -3371,11 +3613,19 @@ impl Signer {
                 if o.script.is_empty() {
                     let f = fees.entry(a).or_insert(0);
                     *f = f.saturating_add(v);
-                } else if !own.contains(&o.script) && !(i == input && d.as_ref() == Some(&o.script)) {
-                    return Err(format!(
-                        "output {i} pays {}, which is not one of this device's own scripts",
-                        hexbytes(&o.script)
-                    ));
+                } else if !own.contains(&o.script) {
+                    if !(i == input && d.as_ref() == Some(&o.script)) {
+                        return Err(format!(
+                            "output {i} pays {}, which is not one of this device's own scripts",
+                            hexbytes(&o.script)
+                        ));
+                    }
+                    if o.asset != prevouts[input].asset || o.value != prevouts[input].value {
+                        return Err(format!(
+                            "output {i} pays the commitment's to_local {v} atoms, not the value of \
+                             the HTLC output the claim spends"
+                        ));
+                    }
                 }
             }
             for (a, fee) in &fees {
@@ -3390,7 +3640,7 @@ impl Signer {
                     if claims.len() >= TCOV_CLAIMS {
                         claims.pop_front();
                     }
-                    claims.push_back((bt.txid, d));
+                    claims.push_back((bt.txid, input, d));
                 }
                 Ok(())
             }
@@ -3401,32 +3651,73 @@ impl Signer {
         }
     }
 
+    /// The outputs of a spend of channel (`peer_id`, `dbid`)'s outputs
+    /// that are the spend's own: what its channel inputs pass on, which
+    /// pays neither this device's scripts nor a fee, and which
+    /// SIGN_HTLC_TX_MINGLE lets through while it signs the spend's fee
+    /// coins. By index, for this one transaction:
+    ///
+    ///  * D of a covenant claim SIGN_TCOV_LOCAL_HTLC approved for this very
+    ///    transaction, at the claim's own input index;
+    ///  * the two outputs of a credit claim ([`Self::credit_claim_outputs`]);
+    ///  * the leading outputs of a symmetric channel's kickoff, update or
+    ///    settlement, which pass on what every channel input brings: on a
+    ///    channel of several assets, every lane's ([`Self::sym_spend_outputs`]).
+    ///
+    /// Which outputs these are is read from the request, and so is what the
+    /// channel's inputs are worth: neither is trusted with the wallet's coins.
+    /// Whatever is let through here, the coins the device signs must come
+    /// back to its own scripts or be the fee
+    /// ([`Self::fee_coins_come_back`]), so the outputs named here are paid
+    /// by the inputs the device does not sign, or the transaction does not
+    /// balance.
+    fn channel_spend_outputs(
+        &self,
+        peer_id: &[u8; 33],
+        dbid: u64,
+        utxos: &[wire::HsmUtxo],
+        psbt: &[u8],
+        tx: &kernel::ElementsTx,
+        txid: &[u8; 32],
+    ) -> std::collections::BTreeSet<usize> {
+        let mut passed: std::collections::BTreeSet<usize> = self
+            .tcov_claims
+            .borrow()
+            .iter()
+            .filter(|(t, i, d)| t == txid && tx.outputs.get(*i).is_some_and(|o| o.script == *d))
+            .map(|(_, i, _)| *i)
+            .collect();
+        if let Some(st) = self.store.get(peer_id, dbid) {
+            passed.extend(self.credit_claim_outputs(peer_id, dbid, st, psbt, tx));
+            passed.extend(Self::sym_spend_outputs(st, utxos, psbt, tx));
+        }
+        passed
+    }
+
     /// A credit claim this device's side makes (`option_seq_credit`): input
     /// 0 spends the provider's credit output by its CLAIM leaf, which needs
     /// no signature, so the fee coins are all lightningd asks to be signed.
     /// Its output 0 keeps the rest under the input's own script, at most the
     /// input's value in the input's asset, and output 1 pays this side's
-    /// static payment script (the claim leaf's U). Those two outputs are
-    /// recorded as a claim's, like a covenant claim's D, so the withdrawal
-    /// rule lets the fee coins sign: what the coins bring still goes only to
-    /// fees within the limits and to the device's own scripts.
-    fn note_credit_claim(&self, peer_id: &[u8; 33], dbid: u64, psbt: &[u8]) {
-        let Some(st) = self.store.get(peer_id, dbid) else {
-            return;
-        };
+    /// static payment script (the claim leaf's U). Those two outputs are the
+    /// claim's own: returned (as 0 and 1) when the transaction has that
+    /// shape, else nothing.
+    fn credit_claim_outputs(
+        &self,
+        peer_id: &[u8; 33],
+        dbid: u64,
+        st: &ChannelState,
+        psbt: &[u8],
+        tx: &kernel::ElementsTx,
+    ) -> Vec<usize> {
         if !st.option_credit || st.is_outbound != Some(false) {
-            return;
+            return Vec::new();
         }
-        let Some(tx) = wire::reconstruct_elements_tx_from_pset(psbt) else {
-            return;
-        };
-        let (Some((in_asset, in_value, in_spk)), Some(txid)) =
-            (wire::psbt_input_elements_prevout(psbt, 0), wire::unsigned_txid(&tx))
-        else {
-            return;
+        let Some((in_asset, in_value, in_spk)) = wire::psbt_input_elements_prevout(psbt, 0) else {
+            return Vec::new();
         };
         let (Some(o0), Some(o1)) = (tx.outputs.first(), tx.outputs.get(1)) else {
-            return;
+            return Vec::new();
         };
         let u = taproot::p2wpkh(&self.kernel().channel_basepoints(peer_id, dbid)[1]);
         let same_asset = |a: &[u8]| explicit_asset(a).is_some() && a == in_asset.as_slice();
@@ -3434,141 +3725,255 @@ impl Signer {
             && same_asset(&o0.asset)
             && matches!((explicit_amount(&o0.value), explicit_amount(&in_value)), (Some(a), Some(b)) if a <= b);
         if keeps && o1.script == u && same_asset(&o1.asset) && o0.nonce == [0x00] && o1.nonce == [0x00] {
-            let mut claims = self.tcov_claims.borrow_mut();
-            while claims.len() + 2 > TCOV_CLAIMS {
-                claims.pop_front();
-            }
-            claims.push_back((txid, o0.script.clone()));
-            claims.push_back((txid, u));
+            vec![0, 1]
+        } else {
+            Vec::new()
         }
     }
 
     /// A symmetric channel's kickoff, update or settle (`crate::sym`), whose
-    /// fee coins this device is asked to sign: input 0 is the channel's
-    /// output, which this device does not sign here (its witness is the
-    /// kickoff's two signatures from the open, both update signatures, or
-    /// nothing at all), and the outputs from 0 on pass its value on. Those
-    /// outputs are let through the withdrawal rule, for this transaction
-    /// only, when together they carry exactly input 0's explicit value in its
-    /// explicit asset: the wallet's coins then fund only the fee and their
-    /// own change, which the rule still holds to the limits.
-    fn note_sym_spend(&self, peer_id: &[u8; 33], dbid: u64, utxos: &[wire::HsmUtxo], psbt: &[u8]) {
-        let Some(st) = self.store.get(peer_id, dbid) else {
-            return;
-        };
+    /// fee coins this device is asked to sign. Its channel inputs are those
+    /// that are not wallet coins of the request, input 0 among them: the
+    /// channel's outputs, which this device does not sign here (their
+    /// witness is the kickoff's two signatures from the open, both update
+    /// signatures, or nothing at all). The outputs from 0 on pass their
+    /// value on, and those leading outputs are the spend's own when
+    /// together they carry, asset by asset, exactly the explicit value the
+    /// channel inputs bring in each explicit asset, as the request states
+    /// them: returned by index, else nothing.
+    ///
+    /// Most spends have one channel input. A settle-clock channel's kickoff
+    /// and settle spend two, in two assets (the funding or a state's marker,
+    /// and the seed or the clock). A channel of several assets settles every
+    /// lane's state output in one transaction, each in its lane's asset,
+    /// and its leading outputs are lane 0's settlement, then lane 1's, and
+    /// so on; each of its channel inputs must be its own lane's output
+    /// ([`Self::lane_inputs_are_the_channels`]).
+    fn sym_spend_outputs(
+        st: &ChannelState,
+        utxos: &[wire::HsmUtxo],
+        psbt: &[u8],
+        tx: &kernel::ElementsTx,
+    ) -> Vec<usize> {
+        let none = Vec::new();
         if !st.option_sym {
-            return;
+            return none;
         }
-        let Some(tx) = wire::reconstruct_elements_tx_from_pset(psbt) else {
-            return;
-        };
-        let (Some((in_asset, in_value, _)), Some(txid), Some(i0)) =
-            (wire::psbt_input_elements_prevout(psbt, 0), wire::unsigned_txid(&tx), tx.inputs.first())
-        else {
-            return;
-        };
-        if utxos.iter().any(|u| u.txid == i0.txhash && u.vout == i0.index) {
-            return;
+        let is_coin = |i: &kernel::TxInput| utxos.iter().any(|u| u.txid == i.txhash && u.vout == i.index);
+        if tx.inputs.first().is_none_or(is_coin) {
+            return none;
         }
-        // A settle-clock channel's kickoff and settle spend two channel
-        // outputs in two assets (the funding or a state's marker, and the
-        // seed or the clock): the leading outputs must carry, asset by
-        // asset, exactly what the inputs that are not wallet coins bring.
-        if st.option_sym_clock {
-            let mut owed: Vec<(Vec<u8>, u64)> = Vec::new();
-            for (j, inp) in tx.inputs.iter().enumerate() {
-                if utxos.iter().any(|u| u.txid == inp.txhash && u.vout == inp.index) {
-                    continue;
-                }
-                let Some((a, v, _)) = wire::psbt_input_elements_prevout(psbt, j) else {
-                    return;
-                };
-                let (Some(_), Some(v)) = (explicit_asset(&a), explicit_amount(&v)) else {
-                    return;
-                };
-                match owed.iter_mut().find(|(x, _)| *x == a) {
-                    Some((_, t)) => *t = t.saturating_add(v),
-                    None => owed.push((a, v)),
-                }
+        // What each channel input brings, as (explicit asset, value).
+        let mut brought: Vec<(Vec<u8>, u64)> = Vec::new();
+        for (j, inp) in tx.inputs.iter().enumerate() {
+            if is_coin(inp) {
+                continue;
             }
-            let mut m = 0;
-            while owed.iter().any(|(_, t)| *t > 0) {
-                let Some(o) = tx.outputs.get(m) else {
-                    return;
-                };
-                let Some(v) = explicit_amount(&o.value) else {
-                    return;
-                };
-                let Some((_, t)) = owed.iter_mut().find(|(x, _)| *x == o.asset) else {
-                    return;
-                };
-                if o.script.is_empty() || o.nonce != [0x00] || v > *t {
-                    return;
-                }
-                *t -= v;
-                m += 1;
-            }
-            let mut claims = self.tcov_claims.borrow_mut();
-            for o in &tx.outputs[..m] {
-                if claims.len() >= TCOV_CLAIMS {
-                    claims.pop_front();
-                }
-                claims.push_back((txid, o.script.clone()));
-            }
-            return;
+            let Some((a, v, _)) = wire::psbt_input_elements_prevout(psbt, j) else {
+                return none;
+            };
+            let (Some(_), Some(v)) = (explicit_asset(&a), explicit_amount(&v)) else {
+                return none;
+            };
+            brought.push((a, v));
         }
-        let (Some(_), Some(v0)) = (explicit_asset(&in_asset), explicit_amount(&in_value)) else {
-            return;
-        };
-        let mut carried: u64 = 0;
+        if !Self::lane_inputs_are_the_channels(st, &brought) {
+            return none;
+        }
+        let mut owed: Vec<(Vec<u8>, u64)> = Vec::new();
+        for (a, v) in brought {
+            match owed.iter_mut().find(|(x, _)| *x == a) {
+                Some((_, t)) => match t.checked_add(v) {
+                    Some(sum) => *t = sum,
+                    None => return none,
+                },
+                None => owed.push((a, v)),
+            }
+        }
         let mut m = 0;
-        for o in &tx.outputs {
-            if carried == v0 {
-                break;
-            }
+        while owed.iter().any(|(_, t)| *t > 0) {
+            let Some(o) = tx.outputs.get(m) else {
+                return none;
+            };
             let Some(v) = explicit_amount(&o.value) else {
-                return;
+                return none;
             };
-            if o.script.is_empty() || o.asset != in_asset || o.nonce != [0x00] {
-                return;
+            let Some((_, t)) = owed.iter_mut().find(|(x, _)| *x == o.asset) else {
+                return none;
+            };
+            if o.script.is_empty() || o.nonce != [0x00] || v > *t {
+                return none;
             }
-            let Some(c) = carried.checked_add(v) else {
-                return;
-            };
-            carried = c;
+            *t -= v;
             m += 1;
         }
-        if m == 0 || carried != v0 {
-            return;
-        }
-        let mut claims = self.tcov_claims.borrow_mut();
-        for o in &tx.outputs[..m] {
-            if claims.len() >= TCOV_CLAIMS {
-                claims.pop_front();
-            }
-            claims.push_back((txid, o.script.clone()));
-        }
+        (0..m).collect()
     }
 
-    /// Whether `script`, paid by the transaction `txid`, is D, the covenant
-    /// output of a taproot-covenant claim SIGN_TCOV_LOCAL_HTLC approved.
-    fn tcov_claim_pays(&self, txid: &[u8; 32], script: &[u8]) -> bool {
-        self.tcov_claims.borrow().iter().any(|(t, d)| t == txid && d.as_slice() == script)
+    /// Whether the channel inputs of a spend (`brought`: each one's explicit
+    /// asset and value, as the request states them) are, on a channel of
+    /// several assets whose lanes this device knows, each a different
+    /// lane's output holding that lane's whole funding in its asset: lane
+    /// 0's the funding amount in the channel's asset (in any asset no
+    /// further lane holds while the device has not learnt the channel's),
+    /// lane i's the atoms the device holds for it. A lane's funding output,
+    /// its KO and its every state output hold exactly that, since a kickoff
+    /// and UPD keep an output's value and asset; so a request that claims a
+    /// lane holds more, or spends one lane twice, names no spend of the
+    /// channel. Every other channel's spend, and one of several assets whose
+    /// lanes the device has not learnt, is held to conservation alone
+    /// ([`Self::fee_coins_come_back`]).
+    fn lane_inputs_are_the_channels(st: &ChannelState, brought: &[(Vec<u8>, u64)]) -> bool {
+        if st.lanes.is_empty() {
+            return true;
+        }
+        let mut spent = vec![false; 1 + st.lanes.len()];
+        brought.iter().all(|(a, v)| {
+            let lane = match st.lanes.iter().position(|l| l.asset[..] == a[..]) {
+                Some(l) => Some((1 + l, st.lanes[l].sats)),
+                None if st.pay.asset.is_none_or(|c| explicit_asset(a) == Some(c)) => Some((0, st.funding_sats)),
+                None => None,
+            };
+            match lane {
+                Some((l, sats)) if !spent[l] && *v == sats => {
+                    spent[l] = true;
+                    true
+                }
+                _ => false,
+            }
+        })
+    }
+
+    /// The wallet coins of `psbt` this device would sign, each with the
+    /// value its signature commits to and, when the request carries the
+    /// transaction that made it (`PSBT_IN_NON_WITNESS_UTXO`), its asset. A
+    /// segregated-witness signature binds the value of the coin it spends
+    /// and not its asset, and the input's witness_utxo is the host's word:
+    /// only the previous transaction, whose hash is the outpoint's txid,
+    /// says what asset the coin is in. One that is not the outpoint's, or
+    /// that does not hold the script and value the request names, is
+    /// refused outright.
+    fn signed_coins(utxos: &[wire::HsmUtxo], tx: &kernel::ElementsTx, psbt: &[u8]) -> Result<Vec<Coin>, String> {
+        let mut coins = Vec::new();
+        for u in utxos {
+            let Some(j) = tx.inputs.iter().position(|i| i.txhash == u.txid && i.index == u.vout) else {
+                continue;
+            };
+            // Never signed: a close output named without its channel.
+            if u.is_unilateral_close && u.close.is_none() {
+                continue;
+            }
+            let asset = match wire::psbt_input_prev_tx(psbt, j) {
+                None => None,
+                Some(prev) => {
+                    let o = wire::prev_output(prev, tx.network, &u.txid, u.vout).ok_or_else(|| {
+                        format!("input {j} carries a previous transaction that is not the one its outpoint names")
+                    })?;
+                    if o.script != u.script_pubkey || explicit_amount(&o.value) != Some(u.amount) {
+                        return Err(format!(
+                            "input {j}'s previous transaction pays its outpoint another script or \
+                             amount than the request names"
+                        ));
+                    }
+                    Some(explicit_asset(&o.asset).ok_or_else(|| format!("input {j}'s coin has a blinded asset"))?)
+                }
+            };
+            coins.push(Coin { input: j, amount: u.amount, asset });
+        }
+        Ok(coins)
+    }
+
+    /// Conservation for a transaction that passes a channel output's value
+    /// on (`passed`: what its own outputs carry, per asset) while this
+    /// device signs wallet coins (`coins`) into it. The coins must come
+    /// back: for every asset the spend passes on, the coins that may be in
+    /// that asset are worth at most what the transaction pays this device's
+    /// own scripts in it (`back`) and its fee in it (`fees`, held to the
+    /// payment limit by the caller).
+    ///
+    /// Every output of such a transaction is one of those three kinds
+    /// ([`Self::check_withdrawal`]), all explicit, and the chain makes a
+    /// transaction balance asset by asset. So in an asset the spend passes
+    /// nothing on in, the coins in it can only become own outputs and fee;
+    /// and in one it does pass on, this rule says the same. The outputs
+    /// that are not this device's are then paid by the inputs it does not
+    /// sign, whatever the request says those inputs hold: nothing here
+    /// takes the host's word for a value or an asset.
+    ///
+    /// A coin may be in an asset unless its previous transaction shows
+    /// another ([`Self::signed_coins`]), or it is worth more than every
+    /// output in that asset together (`total`), which no input in that
+    /// asset can be. A coin with no previous transaction therefore signs
+    /// beside outputs in its own asset when its change and fee account for
+    /// it, and beside outputs in another asset only when it could not be
+    /// that asset's.
+    fn fee_coins_come_back(
+        coins: &[Coin],
+        passed: &Amounts,
+        back: &Amounts,
+        fees: &Amounts,
+        total: &Amounts,
+    ) -> Result<(), String> {
+        for (asset, &on) in passed {
+            if on == 0 {
+                continue;
+            }
+            let all = total.get(asset).copied().unwrap_or(0);
+            let may: Vec<&Coin> = coins
+                .iter()
+                .filter(|c| match c.asset {
+                    Some(a) => a == *asset,
+                    None => c.amount as u128 <= all,
+                })
+                .collect();
+            let brought = may.iter().fold(0u128, |t, c| t + c.amount as u128);
+            let returned = back.get(asset).copied().unwrap_or(0) + fees.get(asset).copied().unwrap_or(0);
+            if brought > returned {
+                let unproven: Vec<String> =
+                    may.iter().filter(|c| c.asset.is_none()).map(|c| c.input.to_string()).collect();
+                return Err(format!(
+                    "it passes {on} atoms of {} on to outputs that are not this device's, and the \
+                     wallet coins it would sign that may be in that asset bring {brought} atoms, of \
+                     which {returned} come back to its own scripts or pay the fee: a channel \
+                     spend's own outputs are paid by the channel's output, never by the wallet's \
+                     coins{}",
+                    asset.display(),
+                    if unproven.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            " (input{} {} carr{} no previous transaction to show another asset)",
+                            if unproven.len() == 1 { "" } else { "s" },
+                            unproven.join(", "),
+                            if unproven.len() == 1 { "ies" } else { "y" }
+                        )
+                    }
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// SIGN_HTLC_TX_MINGLE (149): sign the wallet's fee coins of a spend of a
-    /// commitment output whose own input lightningd has finished: on a
-    /// taproot-covenant channel, a claim's fee coins, in whatever asset pays
+    /// channel output whose own input lightningd has finished: a covenant or
+    /// credit claim on a taproot-covenant channel, a symmetric channel's
+    /// kickoff, update or settlement, with fee coins in whatever asset pays
     /// the fee. The coins are held to the withdrawal rule
     /// ([`Self::check_withdrawal`], each spend on its own against the payment
-    /// limits), which also lets an output pay the D of a claim
-    /// SIGN_TCOV_LOCAL_HTLC approved. A refused request gets its PSBT back
-    /// unsigned, which lightningd cannot finalize, so it tries again later.
+    /// limits). The spend's own outputs ([`Self::channel_spend_outputs`])
+    /// are let through, and then the coins must come back to this device's
+    /// scripts or be the fee ([`Self::fee_coins_come_back`]): the device
+    /// does not sign the channel's input, so it takes nothing the request
+    /// says about it as a reason to let its own coins go. lightningd sends
+    /// each coin with the transaction that made it
+    /// (`wallet_psbt_add_prevtxs`), the only word on its asset the device
+    /// takes; a coin without one counts as in every asset it could be in.
+    /// A refused request gets its PSBT back unsigned, which lightningd
+    /// cannot finalize, so it tries again later.
     fn h_sign_htlc_tx_mingle(&self, m: &[u8]) -> Option<Vec<u8>> {
         let (peer_id, dbid, utxos, psbt) = wire::parse_sign_htlc_tx_mingle(m)?;
-        self.note_credit_claim(&peer_id, dbid, &psbt);
-        self.note_sym_spend(&peer_id, dbid, &utxos, &psbt);
-        let (out, _) = self.sign_wallet_inputs_into_psbt("SIGN_HTLC_TX_MINGLE", &utxos, psbt, Bound::Each, 0)?;
+        let (out, _) = self.sign_wallet_inputs_into_psbt(
+            "SIGN_HTLC_TX_MINGLE", &utxos, psbt, Bound::Each, 0, Some((&peer_id, dbid)))?;
         let mut w = Writer::new(msg::HSMD_SIGN_HTLC_TX_MINGLE_REPLY);
         w.u32(out.len() as u32);
         w.bytes(&out);
@@ -3595,7 +4000,7 @@ impl Signer {
     fn h_sign_withdrawal(&mut self, m: &[u8]) -> Option<Vec<u8>> {
         let (utxos, psbt) = wire::parse_sign_withdrawal(m)?;
         let (out, charge) =
-            self.sign_wallet_inputs_into_psbt("SIGN_WITHDRAWAL", &utxos, psbt, Bound::Period, 0)?;
+            self.sign_wallet_inputs_into_psbt("SIGN_WITHDRAWAL", &utxos, psbt, Bound::Period, 0, None)?;
         if let Some((txid, losses, used)) = charge {
             // The approvals of outside addresses it used now belong to it.
             for i in used {
@@ -3635,6 +4040,11 @@ impl Signer {
     /// (`take_refusal`). With the PSBT, it returns the transaction's txid and
     /// what it lets leave, for the caller to charge, when it checked and
     /// signed.
+    ///
+    /// `spend` names the channel whose output the transaction spends, for
+    /// SIGN_HTLC_TX_MINGLE alone: that spend's own outputs are let through,
+    /// under conservation ([`Self::channel_spend_outputs`]). A withdrawal
+    /// and an anchor spend have none.
     #[allow(clippy::type_complexity)]
     fn sign_wallet_inputs_into_psbt(
         &self,
@@ -3643,6 +4053,7 @@ impl Signer {
         psbt: Vec<u8>,
         bound: Bound,
         extra_signed: u64,
+        spend: Option<(&[u8; 33], u64)>,
     ) -> Option<(Vec<u8>, Option<([u8; 32], Losses, Vec<usize>)>)> {
         let network = wire::detect_network(&psbt);
         // The tx being signed comes from the PSBT. On the Bitcoin path lightningd
@@ -3702,7 +4113,18 @@ impl Signer {
             let check = txid
                 .ok_or_else(|| "the transaction's txid cannot be computed".to_string())
                 .and_then(|txid| {
-                    let (losses, used) = self.check_withdrawal(&tx, &txid, network, signed, bound)?;
+                    // The outputs a channel spend passes its channel
+                    // inputs' value on to, and with them the coins that
+                    // must come back.
+                    let passed = match spend {
+                        Some((peer, dbid)) if network == kernel::Network::Elements => {
+                            self.channel_spend_outputs(peer, dbid, utxos, &out, &tx, &txid)
+                        }
+                        _ => Default::default(),
+                    };
+                    let coins = if passed.is_empty() { Vec::new() } else { Self::signed_coins(utxos, &tx, &out)? };
+                    let (losses, used) =
+                        self.check_withdrawal(&tx, &txid, network, signed, bound, &passed, &coins)?;
                     self.losses_fit(&txid, &losses, bound)?;
                     Ok((txid, losses, used))
                 });
@@ -3878,6 +4300,16 @@ impl Signer {
     /// reaches the wallet's script stays the user's, so like the node's own
     /// scripts it is not counted as leaving; what an approved address gets
     /// is.
+    ///
+    /// The fee coins of a channel output's spend (SIGN_HTLC_TX_MINGLE) come
+    /// with that spend's own outputs (`passed`, by index:
+    /// [`Self::channel_spend_outputs`]), which pay scripts that are not this
+    /// device's. Then every output is one of this device's own, a fee or
+    /// one of those, and the wallet coins it signs (`coins`) are held to
+    /// conservation ([`Self::fee_coins_come_back`]): they come back to its
+    /// own scripts or are the fee, so nothing of them reaches the outputs
+    /// let through.
+    ///
     /// Returns what the transaction lets leave the device, per asset: its
     /// fee, what it pays approved outside addresses, and for a funding output
     /// what the channel's first commitments give the peer. On Sequentia the
@@ -3887,6 +4319,7 @@ impl Signer {
     /// outputs, every one of which stays with this device, goes into the
     /// channel or to an approved address. With it, the index in
     /// `spend_approvals` of each approval the spend uses.
+    #[allow(clippy::too_many_arguments)]
     fn check_withdrawal(
         &self,
         tx: &kernel::ElementsTx,
@@ -3894,6 +4327,8 @@ impl Signer {
         network: kernel::Network,
         signed: u64,
         bound: Bound,
+        passed: &std::collections::BTreeSet<usize>,
+        coins: &[Coin],
     ) -> Result<(Losses, Vec<usize>), String> {
         let own = self.own_sweep_script_set();
         let mut losses = Losses::new();
@@ -3905,6 +4340,11 @@ impl Signer {
             let f = losses.entry(asset).or_insert(0);
             *f = f.saturating_add(v);
         };
+        // For a channel spend, per asset: every output, the fee, what comes
+        // back to this device's scripts and what the spend passes on.
+        let (mut total, mut fees, mut back, mut passed_on) =
+            (Amounts::new(), Amounts::new(), Amounts::new(), Amounts::new());
+        let tally = |m: &mut Amounts, asset: AssetKey, v: u64| *m.entry(asset).or_insert(0) += v as u128;
         let mut paid: u64 = 0;
         for (i, o) in tx.outputs.iter().enumerate() {
             if network == kernel::Network::Elements && o.script.is_empty() {
@@ -3913,31 +4353,50 @@ impl Signer {
                 let v = explicit_amount(&o.value)
                     .ok_or_else(|| format!("fee output {i} has a blinded value"))?;
                 add(asset, v);
+                tally(&mut total, asset, v);
+                tally(&mut fees, asset, v);
                 continue;
             }
-            let amount = match network {
+            // (asset, value) of an Elements output; the amount of a Bitcoin one.
+            let (held, amount) = match network {
                 kernel::Network::Elements => {
-                    if explicit_asset(&o.asset).is_none()
-                        || explicit_amount(&o.value).is_none()
-                        || o.nonce != [0x00]
-                    {
-                        return Err(format!("output {i} is blinded"));
-                    }
-                    0
+                    let unblinded = (o.nonce == [0x00])
+                        .then(|| explicit_asset(&o.asset).zip(explicit_amount(&o.value)))
+                        .flatten();
+                    (Some(unblinded.ok_or_else(|| format!("output {i} is blinded"))?), 0)
                 }
-                kernel::Network::Bitcoin => u64::from_le_bytes(
-                    o.value
-                        .get(0..8)
-                        .and_then(|b| b.try_into().ok())
-                        .ok_or_else(|| format!("output {i} has no amount"))?,
+                kernel::Network::Bitcoin => (
+                    None,
+                    u64::from_le_bytes(
+                        o.value
+                            .get(0..8)
+                            .and_then(|b| b.try_into().ok())
+                            .ok_or_else(|| format!("output {i} has no amount"))?,
+                    ),
                 ),
             };
+            if let Some((asset, v)) = held {
+                tally(&mut total, asset, v);
+            }
             paid = paid.saturating_add(amount);
-            if own.contains(&o.script)
-                || self.close_destinations.contains(&o.script)
-                || self.tcov_claim_pays(txid, &o.script)
-            {
+            if own.contains(&o.script) || self.close_destinations.contains(&o.script) {
+                if let Some((asset, v)) = held {
+                    tally(&mut back, asset, v);
+                }
                 continue;
+            }
+            if let (true, Some((asset, v))) = (passed.contains(&i), held) {
+                tally(&mut passed_on, asset, v);
+                continue;
+            }
+            // A channel spend pays its own outputs, this device's scripts
+            // and a fee: it funds no channel and pays no one else.
+            if !passed.is_empty() {
+                return Err(format!(
+                    "output {i} pays {}, which is neither one of this device's own scripts nor one \
+                     of the outputs the channel's spend passes its channel inputs on to",
+                    hexbytes(&o.script)
+                ));
             }
             // The seed of a settle-clock channel this side is opening, as
             // CHECK_SYM_CLOCK_FUNDING found it: one atom of the marker the
@@ -3951,13 +4410,7 @@ impl Signer {
                 Some(Ok((asset, push))) => add(asset, push),
                 Some(Err(reason)) => return Err(format!("output {i}: {reason}")),
                 None if bound == Bound::Period && self.spend_approvals.iter().any(|a| a.script == o.script) => {
-                    let (asset, value) = match network {
-                        kernel::Network::Elements => (
-                            explicit_asset(&o.asset).ok_or_else(|| format!("output {i} is blinded"))?,
-                            explicit_amount(&o.value).ok_or_else(|| format!("output {i} is blinded"))?,
-                        ),
-                        kernel::Network::Bitcoin => (AssetKey::Btc, amount),
-                    };
+                    let (asset, value) = held.unwrap_or((AssetKey::Btc, amount));
                     let e = outside.entry((o.script.clone(), asset)).or_insert((0, i));
                     e.0 = e.0.saturating_add(value);
                 }
@@ -3972,6 +4425,9 @@ impl Signer {
                     ))
                 }
             }
+        }
+        if !passed.is_empty() {
+            Self::fee_coins_come_back(coins, &passed_on, &back, &fees, &total)?;
         }
         if network == kernel::Network::Bitcoin {
             add(AssetKey::Btc, signed.saturating_sub(paid));
@@ -4225,7 +4681,7 @@ impl Signer {
         // (a) sign the appended wallet fee inputs, exactly as a withdrawal.
         let unsigned = psbt.clone();
         let (out, _) = self.sign_wallet_inputs_into_psbt(
-            "SIGN_ANCHORSPEND", &utxos, psbt, Bound::Each, anchor_amount.max(1))?;
+            "SIGN_ANCHORSPEND", &utxos, psbt, Bound::Each, anchor_amount.max(1), None)?;
         if out == unsigned && self.refusal.borrow().is_some() {
             let mut w = Writer::new(msg::HSMD_SIGN_ANCHORSPEND_REPLY);
             w.u32(out.len() as u32);
@@ -4650,13 +5106,16 @@ fn parse_setup_channel(m: &[u8]) -> Option<ChannelState> {
         peer_reached_reserve: false,
         option_credit,
         credit: None,
+        credit_enforceable: None,
         option_sym: policy::channel_type_has_sym(&features),
+        option_sym_lanes: Some(policy::channel_type_has_sym_lanes(&features)),
         lanes: Vec::new(),
         option_sym_clock: policy::channel_type_has_sym_clock(&features),
         clock_issuer: None,
         clock_seed: None,
         broadcast_from: None,
         remote_signed: None,
+        local_signed: None,
         close_signed: false,
         closed: false,
     })
@@ -4906,8 +5365,9 @@ fn parse_sym_lanes_state(m: &[u8]) -> Option<LanesRequest> {
 }
 
 /// A state of a channel of several assets this device checked: as
-/// [`SymChecked`], with a plan per lane (lane 0 first), each lane's asset,
-/// and the lanes to record.
+/// [`SymChecked`], with a plan per lane (lane 0 first; none at all for the
+/// latest state asked for again), each lane's asset, and the lanes to
+/// record.
 struct LanesChecked {
     local: bool,
     commit_num: u64,
@@ -4919,6 +5379,17 @@ struct LanesChecked {
     pin: Vec<([u8; 33], u64)>,
 }
 
+/// The form of a symmetric channel's states ([`Signer::sym_form`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SymForm {
+    /// One asset, no clock (SIGN_SYM_STATE).
+    Plain,
+    /// One asset over the settle clock (SIGN_SYM_CLOCK_STATE).
+    Clock,
+    /// Several assets (SIGN_SYM_LANES_STATE).
+    Lanes,
+}
+
 /// A state this device checked: whose it is, what it pays this side, the
 /// message to sign, whether the peer signed it, and its payment plan.
 struct SymChecked {
@@ -4927,7 +5398,9 @@ struct SymChecked {
     paid: sym::Paid,
     msg: [u8; 32],
     peer_signed: bool,
-    plan: Plan,
+    /// `None` for the latest state of its side asked for again: it is
+    /// signed as it was, with nothing to hold to the balance or to charge.
+    plan: Option<Plan>,
     /// A settle-clock state's issuer, to pin.
     clock_issuer: Option<([u8; 32], u32)>,
 }
@@ -6056,8 +6529,40 @@ mod close_and_revocation_tests {
         assert!(s.store.record_close([0x99; 32]));
         assert!(!s.store.record_close([0x99; 32]));
         s.store.ledger.mark_charged_txid([0x77; 32]);
-        let v17 = policy::encode_channel_store(&s.store);
-        assert_eq!(v17[4], 17);
+        let v18 = policy::encode_channel_store(&s.store);
+        assert_eq!(v18[4], 18);
+        // A version-17 payload: the same, without the entry's record of
+        // whether its type names several assets (recorded here: it does
+        // not), its flag for a state of ours signed and its flag for a note
+        // whose preimage is held (the three bytes before the ledger, the
+        // close record and the charged txids).
+        let v17 = {
+            let l = &s.store.ledger;
+            let tail = (2 + 32 * l.charged_txids.len()) + (2 + 32)
+                + (2 + 40 * l.approvals.len() + 2 + 49 * l.spends.len());
+            let at18 = v18.len() - tail - 3;
+            assert_eq!(&v18[at18..at18 + 3], &[1, 0, 0]);
+            let mut v17 = [&v18[..at18], &v18[at18 + 3..]].concat();
+            v17[4] = 17;
+            v17
+        };
+        let (back, _, _) = policy::decode_channel_store(&v17).unwrap();
+        assert_eq!((back[0].1.option_sym_lanes, back[0].1.local_signed, back[0].1.credit_enforceable),
+                   (None, None, None));
+        assert_eq!(back[0].1.remote_signed, st(&s).remote_signed);
+        assert_eq!(back[0].1.pay, st(&s).pay);
+        // The three round-trip, each of its values.
+        for lanes_type in [None, Some(false), Some(true)] {
+            let mut kept = ChannelStore::new();
+            let mut m = st(&s).clone();
+            m.option_sym_lanes = lanes_type;
+            m.local_signed = Some((9, [0x32; 32]));
+            m.credit_enforceable =
+                Some(policy::CreditNote { credit: 5, payment_hash: [0x33; 32], sig: [0x34; 64], preimage: Some([0x35; 32]) });
+            kept.insert(PEER, DBID, m.clone());
+            let (back, _, _) = policy::decode_channel_store(&policy::encode_channel_store(&kept)).unwrap();
+            assert!(back[0].1 == m);
+        }
         // A version-16 payload: the same, without the entry's record of the
         // peer's commitment it signed last (a flag, its number and txid) and
         // its close-signed and closed flags (the 43 bytes before the ledger,
@@ -7818,13 +8323,13 @@ mod close_and_revocation_tests {
         for n in 0..2 {
             assert!(matches!(validate(&mut s, n, 300_000, 699_000, 1_000), Outcome::Reply(_)));
         }
-        let v17 = policy::encode_channel_store(&s.store);
-        // Version 17 less its record of charged txids (none, two bytes) is
-        // version 15 without it; less the entry's fourteen flags, its lane
+        let v18 = policy::encode_channel_store(&s.store);
+        // Version 18 less its record of charged txids (none, two bytes) is
+        // version 15 without it; less the entry's seventeen flags, its lane
         // count and the close record, version 6.
-        assert_eq!(&v17[v17.len() - 2..], &[0, 0]);
-        let full = &v17[..v17.len() - 2];
-        let mut payload = [&full[..full.len() - 2 - 4 - 15], &full[full.len() - 2 - 4..full.len() - 2]].concat();
+        assert_eq!(&v18[v18.len() - 2..], &[0, 0]);
+        let full = &v18[..v18.len() - 2];
+        let mut payload = [&full[..full.len() - 2 - 4 - 18], &full[full.len() - 2 - 4..full.len() - 2]].concat();
         payload[4] = 6;
         let mac = s.chstore_mac(&payload);
         payload.extend_from_slice(&mac);
@@ -9836,14 +10341,17 @@ mod close_output_spend_tests {
             option_credit: false,
             option_sym: false,
             lanes: Vec::new(),
+            option_sym_lanes: None,
             option_sym_clock: false,
             clock_issuer: None,
             clock_seed: None,
             broadcast_from: None,
             remote_signed: None,
+            local_signed: None,
             close_signed: false,
             closed: false,
             credit: None,
+            credit_enforceable: None,
         }
     }
 }
@@ -9924,14 +10432,17 @@ mod tcov_tests {
             option_credit: false,
             option_sym: false,
             lanes: Vec::new(),
+            option_sym_lanes: None,
             option_sym_clock: false,
             clock_issuer: None,
             clock_seed: None,
             broadcast_from: None,
             remote_signed: None,
+            local_signed: None,
             close_signed: false,
             closed: false,
             credit: None,
+            credit_enforceable: None,
         }
     }
 
@@ -9966,6 +10477,7 @@ mod tcov_tests {
         (a, b)
     }
 
+    #[derive(Clone)]
     struct Spend {
         /// (txid, vout, asset, amount, script, sequence)
         ins: Vec<([u8; 32], u32, [u8; 32], u64, Vec<u8>, u32)>,
@@ -9999,6 +10511,13 @@ mod tcov_tests {
         }
 
         fn pset(&self) -> Vec<u8> {
+            self.pset_with(&[])
+        }
+
+        /// The PSET, with the previous transaction of each input `prev`
+        /// names (`PSBT_IN_NON_WITNESS_UTXO`), as the node attaches a fee
+        /// coin's.
+        fn pset_with(&self, prev: &[(usize, Vec<u8>)]) -> Vec<u8> {
             let rec = |key: &[u8], val: &[u8]| {
                 let mut r = compact_size(key.len());
                 r.extend_from_slice(key);
@@ -10012,13 +10531,16 @@ mod tcov_tests {
             p.extend(rec(&[0x04], &[self.ins.len() as u8]));
             p.extend(rec(&[0x05], &[self.outs.len() as u8]));
             p.push(0x00);
-            for (txid, vout, asset, v, spk, seq) in &self.ins {
+            for (j, (txid, vout, asset, v, spk, seq)) in self.ins.iter().enumerate() {
                 let (a, b) = explicit(asset, *v);
                 let mut wu = a;
                 wu.extend(b);
                 wu.push(0x00);
                 wu.extend(compact_size(spk.len()));
                 wu.extend_from_slice(spk);
+                if let Some((_, raw)) = prev.iter().find(|(k, _)| *k == j) {
+                    p.extend(rec(&[0x00], raw));
+                }
                 p.extend(rec(&[0x01], &wu));
                 p.extend(rec(&[0x0e], txid));
                 p.extend(rec(&[0x0f], &vout.to_le_bytes()));
@@ -10029,6 +10551,67 @@ mod tcov_tests {
                 p.extend(rec(&[0xfc, 0x04, 0x70, 0x73, 0x65, 0x74, 0x02], asset));
                 p.extend(rec(&[0x03], &v.to_le_bytes()));
                 p.extend(rec(&[0x04], spk));
+                p.push(0x00);
+            }
+            p
+        }
+
+        /// The PSET byte for byte as lightningd sends a channel spend's fee
+        /// coins to be signed (`sym_build`, `tcov_build`), as libwally
+        /// serializes it: `create_psbt`'s global map (version, fallback
+        /// locktime, counts, inputs and outputs modifiable); per input the
+        /// previous transaction `prev` names, without its witness, as
+        /// `wallet_psbt_add_prevtxs` attaches a fee coin's, then the
+        /// witness_utxo, the final witness `witness` names (a channel input
+        /// lightningd finished), the outpoint and a sequence that is not
+        /// final; per output its amount, its script (empty for the fee)
+        /// and its asset.
+        fn node_pset(&self, prev: &[(usize, Vec<u8>)], witness: &[(usize, Vec<Vec<u8>>)]) -> Vec<u8> {
+            let rec = |key: &[u8], val: &[u8]| {
+                let mut r = compact_size(key.len());
+                r.extend_from_slice(key);
+                r.extend(compact_size(val.len()));
+                r.extend_from_slice(val);
+                r
+            };
+            let mut p = b"pset\xff".to_vec();
+            p.extend(rec(&[0x02], &2u32.to_le_bytes()));
+            p.extend(rec(&[0x03], &self.locktime.to_le_bytes()));
+            p.extend(rec(&[0x04], &compact_size(self.ins.len())));
+            p.extend(rec(&[0x05], &compact_size(self.outs.len())));
+            p.extend(rec(&[0x06], &[0x03]));
+            p.extend(rec(&[0xfb], &2u32.to_le_bytes()));
+            p.push(0x00);
+            for (j, (txid, vout, asset, v, spk, seq)) in self.ins.iter().enumerate() {
+                if let Some((_, raw)) = prev.iter().find(|(k, _)| *k == j) {
+                    p.extend(rec(&[0x00], raw));
+                }
+                let (a, b) = explicit(asset, *v);
+                let mut wu = a;
+                wu.extend(b);
+                wu.push(0x00);
+                wu.extend(compact_size(spk.len()));
+                wu.extend_from_slice(spk);
+                p.extend(rec(&[0x01], &wu));
+                if let Some((_, items)) = witness.iter().find(|(k, _)| *k == j) {
+                    let mut w = compact_size(items.len());
+                    for item in items {
+                        w.extend(compact_size(item.len()));
+                        w.extend_from_slice(item);
+                    }
+                    p.extend(rec(&[0x08], &w));
+                }
+                p.extend(rec(&[0x0e], txid));
+                p.extend(rec(&[0x0f], &vout.to_le_bytes()));
+                if *seq != 0xffff_ffff {
+                    p.extend(rec(&[0x10], &seq.to_le_bytes()));
+                }
+                p.push(0x00);
+            }
+            for (asset, v, spk) in &self.outs {
+                p.extend(rec(&[0x03], &v.to_le_bytes()));
+                p.extend(rec(&[0x04], spk));
+                p.extend(rec(&[0xfc, 0x04, 0x70, 0x73, 0x65, 0x74, 0x02], asset));
                 p.push(0x00);
             }
             p
@@ -10058,6 +10641,43 @@ mod tcov_tests {
         (tree, d)
     }
 
+    /// A transaction whose output 1 pays `spk` `amount` atoms of `asset`
+    /// (output 0 is someone else's), and its txid: the transaction that
+    /// made a wallet coin, as the node's wallet keeps it.
+    fn coin_tx(asset: &[u8; 32], amount: u64, spk: &[u8]) -> (Vec<u8>, [u8; 32]) {
+        let mut t = 2u32.to_le_bytes().to_vec();
+        t.push(0x00);
+        t.push(0x01);
+        t.extend_from_slice(&[0x11; 32]);
+        t.extend_from_slice(&0u32.to_le_bytes());
+        t.push(0x00);
+        t.extend_from_slice(&0xffff_fffdu32.to_le_bytes());
+        t.push(0x02);
+        for (a, v, script) in [(&[0x99u8; 32], 7u64, &[0x51u8][..]), (asset, amount, spk)] {
+            let (a, b) = explicit(a, v);
+            t.extend(a);
+            t.extend(b);
+            t.push(0x00);
+            t.extend(compact_size(script.len()));
+            t.extend_from_slice(script);
+        }
+        t.extend_from_slice(&0u32.to_le_bytes());
+        let txid = wire::parse_elements_tx_span_txid(&t);
+        (t, txid)
+    }
+
+    /// The wallet's SILV fee coin: the transaction that made it and its
+    /// txid (the coin is its output 1).
+    fn fee_coin(s: &Signer) -> (Vec<u8>, [u8; 32]) {
+        coin_tx(&SILV, FEE_COIN, &wallet(s))
+    }
+
+    /// `sp`'s PSET as the node sends it for its fee coins: input 1, the
+    /// SILV fee coin, with the transaction that made it.
+    fn proven(s: &Signer, sp: &Spend) -> Vec<u8> {
+        sp.pset_with(&[(1, fee_coin(s).0)])
+    }
+
     /// The covenant claim: the HTLC to D, a SILV fee coin, its change to the
     /// wallet and the fee.
     fn claim(s: &Signer, out0: Vec<u8>, fee: u64) -> Spend {
@@ -10065,7 +10685,7 @@ mod tcov_tests {
         Spend {
             ins: vec![
                 ([0xaa; 32], 2, GOLD, X, tree.script_pubkey(), 0xffff_fffe),
-                ([0xbb; 32], 1, SILV, FEE_COIN, wallet(s), 0xffff_fffd),
+                (fee_coin(s).1, 1, SILV, FEE_COIN, wallet(s), 0xffff_fffd),
             ],
             outs: vec![(GOLD, X, out0), (SILV, FEE_COIN - fee, wallet(s)), (SILV, fee, Vec::new())],
             locktime: CLTV,
@@ -10150,8 +10770,10 @@ mod tcov_tests {
         let (_, keys) = our_keys(&s, N);
         assert!(verifies(&s, &sp, 0, Some(&tree.leaves[0]), &sig, &keys.self_htlc[1..]));
 
-        // The fee coin: SIGN_HTLC_TX_MINGLE adds its partial signature.
-        let psbt = sp.pset();
+        // The fee coin: SIGN_HTLC_TX_MINGLE adds its partial signature. It
+        // is a SILV coin beside a GOLD output that is not this device's, so
+        // it comes with the transaction that made it.
+        let psbt = proven(&s, &sp);
         let m = mingle_msg(&s, &sp, &psbt);
         match s.handle(&req(m)) {
             Outcome::Reply(r) => {
@@ -10168,11 +10790,17 @@ mod tcov_tests {
     }
 
     fn mingle_msg(s: &Signer, sp: &Spend, psbt: &[u8]) -> Vec<u8> {
+        let _ = s;
+        mingle_msg_coin(sp, psbt, 1)
+    }
+
+    /// SIGN_HTLC_TX_MINGLE for `sp`'s wallet coin, its input `j`.
+    fn mingle_msg_coin(sp: &Spend, psbt: &[u8], j: usize) -> Vec<u8> {
         let mut w = Writer::new(msg::HSMD_SIGN_HTLC_TX_MINGLE);
         w.bytes(&PEER);
         w.u64(DBID);
         w.u16(1);
-        let (txid, vout, _, v, spk, _) = &sp.ins[1];
+        let (txid, vout, _, v, spk, _) = &sp.ins[j];
         w.bytes(txid);
         w.u32(*vout);
         w.u64(*v);
@@ -10184,7 +10812,6 @@ mod tcov_tests {
         w.bool(false); // not coinbase
         w.u32(psbt.len() as u32);
         w.bytes(psbt);
-        let _ = s;
         w.into_vec()
     }
 
@@ -10669,16 +11296,17 @@ mod tcov_tests {
         let prov = taproot::credit_to_remote_spk(&secp256k1::Secp256k1::new(), &peer[1], 144, &cp, 699_000).unwrap();
         let u = cp.holder_spk.clone();
         let w = wallet(&s);
+        let coin = fee_coin(&s).1;
         let claim = |rest: (u64, Vec<u8>), paid: (u64, Vec<u8>)| Spend {
             ins: vec![
                 ([0xaa; 32], 1, GOLD, 699_000, prov.clone(), 0xffff_fffd),
-                ([0xbb; 32], 1, SILV, FEE_COIN, w.clone(), 0xffff_fffd),
+                (coin, 1, SILV, FEE_COIN, w.clone(), 0xffff_fffd),
             ],
             outs: vec![(GOLD, rest.0, rest.1), (GOLD, paid.0, paid.1), (SILV, FEE_COIN - 1_000, w.clone()), (SILV, 1_000, Vec::new())],
             locktime: 0,
         };
         let signs = |s: &mut Signer, sp: &Spend| {
-            let psbt = sp.pset();
+            let psbt = proven(s, sp);
             match s.handle(&req(mingle_msg(s, sp, &psbt))) {
                 Outcome::Reply(r) => r[6..].len() > psbt.len(),
                 _ => panic!("no reply"),
@@ -10699,6 +11327,428 @@ mod tcov_tests {
         // Not a credit channel.
         let mut t = tracked(Policy::Enforce);
         assert!(!signs(&mut t, &claim((249_000, prov.clone()), (450_000, u.clone()))));
+    }
+
+    // A symmetric channel of three assets (`option_seq_symmetric_lanes`):
+    // lane 0 is the funding's 1_000_000 GOLD, lanes 1 and 2 hold COPR and
+    // TIN, each its own output of the funding transaction.
+    const COPR: [u8; 32] = [0x43; 32];
+    const TIN: [u8; 32] = [0x54; 32];
+    const MARK: [u8; 32] = [0x4d; 32];
+    const LANE0: u64 = 1_000_000;
+    const LANE1: u64 = 400_000;
+    const LANE2: u64 = 250_000;
+
+    fn asset33(id: &[u8; 32]) -> [u8; 33] {
+        let mut a = [0x01; 33];
+        a[1..].copy_from_slice(id);
+        a
+    }
+
+    /// The symmetric channel: of three assets when `lanes`, whose further
+    /// lanes this device learnt from the states it signed when `known`.
+    fn sym_state(lanes: bool, known: bool) -> ChannelState {
+        let mut st = channel();
+        st.option_tcov = false;
+        st.option_sym = true;
+        st.option_sym_lanes = Some(lanes);
+        if lanes && known {
+            st.lanes = [(COPR, LANE1, 1), (TIN, LANE2, 2)]
+                .iter()
+                .map(|(a, sats, outnum)| policy::Lane {
+                    asset: asset33(a),
+                    sats: *sats,
+                    outnum: Some(*outnum),
+                    pay: Default::default(),
+                })
+                .collect();
+        }
+        st
+    }
+
+    fn sym_tracked(st: ChannelState) -> Signer {
+        let mut s = signer(Policy::Enforce);
+        s.store.insert(PEER, DBID, st);
+        s
+    }
+
+    /// A taproot output no signature of this device's spends: a state's
+    /// P(n), KO or the clock.
+    fn covenant_spk(b: u8) -> Vec<u8> {
+        [0x51u8, 0x20].iter().copied().chain([b; 32]).collect()
+    }
+
+    fn attacker() -> Vec<u8> {
+        [0x00u8, 0x14].iter().copied().chain([0xee; 20]).collect()
+    }
+
+    /// One lane's settlement in `asset`, worth `total` atoms: this side's
+    /// balance (`ours`), an HTLC this side offered when `htlc` is not 0,
+    /// and the peer's balance.
+    fn lane_settlement(s: &Signer, asset: [u8; 32], total: u64, ours: u64, htlc: u64) -> Vec<([u8; 32], u64, Vec<u8>)> {
+        let secp = s.kernel().secp();
+        let bp = s.kernel().channel_basepoints(&PEER, DBID);
+        let peer = peer_bp();
+        let mut outs = vec![(asset, ours, taproot::p2wpkh(&bp[1]))];
+        if htlc > 0 {
+            let tree = crate::sym::htlc_tree(secp, &bp[2], &peer[2], &PAYMENT_HASH, CLTV).unwrap();
+            outs.push((asset, htlc, tree.script_pubkey()));
+        }
+        outs.push((asset, total - ours - htlc, taproot::p2wpkh(&peer[1])));
+        outs
+    }
+
+    /// The wallet's fee coin of `asset`: its outpoint's txid (output 1).
+    fn fee_coin_of(s: &Signer, asset: &[u8; 32]) -> [u8; 32] {
+        coin_tx(asset, FEE_COIN, &wallet(s)).1
+    }
+
+    /// The unilateral settle of the channel of three assets: inputs 0 to 2
+    /// are every lane's state output (SETTLE takes no signature), input 3
+    /// the wallet's fee coin of `fee`. Its outputs are lane 0's settlement
+    /// in GOLD (outputs 0 to 2), lane 1's in COPR (3 to 5) and lane 2's in
+    /// TIN (6 and 7), then the coin's change to the wallet and the fee.
+    fn lanes_settle(s: &Signer, fee: [u8; 32]) -> Spend {
+        let mut outs = lane_settlement(s, GOLD, LANE0, 550_000, 50_000);
+        outs.extend(lane_settlement(s, COPR, LANE1, 100_000, 30_000));
+        outs.extend(lane_settlement(s, TIN, LANE2, 60_000, 0));
+        outs.push((fee, FEE_COIN - 1_000, wallet(s)));
+        outs.push((fee, 1_000, Vec::new()));
+        Spend {
+            ins: vec![
+                ([0xb0; 32], 0, GOLD, LANE0, covenant_spk(0x5a), 144),
+                ([0xb0; 32], 1, COPR, LANE1, covenant_spk(0x5a), 144),
+                ([0xb0; 32], 2, TIN, LANE2, covenant_spk(0x5a), 144),
+                (fee_coin_of(s, &fee), 1, fee, FEE_COIN, wallet(s), 0xffff_fffd),
+            ],
+            outs,
+            locktime: 0,
+        }
+    }
+
+    /// SIGN_HTLC_TX_MINGLE on `sp`, whose wallet coin is input `j`, with
+    /// the transaction that made the coin when `proven`: Ok when the coin
+    /// signs, else why not.
+    fn coin_signs(s: &mut Signer, sp: &Spend, j: usize, proven: bool) -> Result<(), String> {
+        let asset = sp.ins[j].2;
+        let psbt = if proven { sp.pset_with(&[(j, coin_tx(&asset, FEE_COIN, &wallet(s)).0)]) } else { sp.pset() };
+        mingle(s, sp, j, &psbt).map(|_| ())
+    }
+
+    /// SIGN_HTLC_TX_MINGLE on `psbt`, a PSET of `sp` whose wallet coin is
+    /// input `j`: the PSET it returns when the coin signs, else why not.
+    fn mingle(s: &mut Signer, sp: &Spend, j: usize, psbt: &[u8]) -> Result<Vec<u8>, String> {
+        match s.handle(&req(mingle_msg_coin(sp, psbt, j))) {
+            Outcome::Reply(r) if r[6..].len() > psbt.len() => {
+                assert_eq!(s.refusal.borrow().as_ref(), None);
+                Ok(r[6..].to_vec())
+            }
+            Outcome::Reply(r) => {
+                assert_eq!(&r[6..], psbt, "a refused request gets its PSBT back unsigned");
+                Err(s.refusal.borrow().clone().expect("a refusal says why"))
+            }
+            _ => panic!("no reply"),
+        }
+    }
+
+    /// The settle of a channel of several assets spends every lane's state
+    /// output at once and pays each lane's settlement (balances and HTLCs)
+    /// in that lane's asset, beyond input 0's: its fee coin signs, in
+    /// whichever asset it is, whether or not the device has learnt the
+    /// lanes. So do the fee coins of a lane's kickoff, of the settle of a
+    /// channel of one asset and of a settle-clock channel's settle.
+    #[test]
+    fn a_lanes_settles_fee_coin_signs_across_every_lane() {
+        for known in [true, false] {
+            for fee in [SILV, GOLD, COPR, TIN] {
+                let mut s = sym_tracked(sym_state(true, known));
+                let sp = lanes_settle(&s, fee);
+                assert_eq!(coin_signs(&mut s, &sp, 3, true), Ok(()), "lanes known: {known}, fee in {:02x}", fee[0]);
+            }
+        }
+        // The lanes in another order, inputs and settlements alike: no lane
+        // needs to be input 0.
+        let mut s = sym_tracked(sym_state(true, true));
+        let mut sp = lanes_settle(&s, SILV);
+        sp.ins.swap(0, 2);
+        let mut outs = lane_settlement(&s, TIN, LANE2, 60_000, 0);
+        outs.extend(lane_settlement(&s, COPR, LANE1, 100_000, 30_000));
+        outs.extend(lane_settlement(&s, GOLD, LANE0, 550_000, 50_000));
+        outs.extend(sp.outs.split_off(8));
+        sp.outs = outs;
+        assert_eq!(coin_signs(&mut s, &sp, 3, true), Ok(()));
+
+        // Each lane's kickoff: its funding output alone to KO, in its asset.
+        let w = wallet(&s);
+        let coin = fee_coin_of(&s, &SILV);
+        let fund = covenant_spk(0x44);
+        let kickoff = |asset: [u8; 32], v: u64, vout: u32| Spend {
+            ins: vec![([0x44; 32], vout, asset, v, fund.clone(), 0xffff_fffd), (coin, 1, SILV, FEE_COIN, w.clone(), 0xffff_fffd)],
+            outs: vec![(asset, v, covenant_spk(0x6b)), (SILV, FEE_COIN - 1_000, w.clone()), (SILV, 1_000, Vec::new())],
+            locktime: 0,
+        };
+        for (asset, v, vout) in [(GOLD, LANE0, 0), (COPR, LANE1, 1), (TIN, LANE2, 2)] {
+            assert_eq!(coin_signs(&mut s, &kickoff(asset, v, vout), 1, true), Ok(()), "lane in {:02x}", asset[0]);
+        }
+
+        // A channel of one asset: its settle spends one state output.
+        let mut s = sym_tracked(sym_state(false, false));
+        let mut outs = lane_settlement(&s, GOLD, LANE0, 550_000, 50_000);
+        outs.extend([(SILV, FEE_COIN - 1_000, w.clone()), (SILV, 1_000, Vec::new())]);
+        let sp = Spend {
+            ins: vec![([0xb0; 32], 0, GOLD, LANE0, covenant_spk(0x5a), 144), (coin, 1, SILV, FEE_COIN, w.clone(), 0xffff_fffd)],
+            outs,
+            locktime: 0,
+        };
+        assert_eq!(coin_signs(&mut s, &sp, 1, true), Ok(()));
+
+        // A settle-clock channel: the state's marker stays where it is and
+        // the clock's capacity pays the settlement.
+        let mut st = sym_state(false, false);
+        st.option_sym_clock = true;
+        let mut s = sym_tracked(st);
+        let mut outs = vec![(MARK, 1, covenant_spk(0x5a))];
+        outs.extend(lane_settlement(&s, GOLD, LANE0, 550_000, 50_000));
+        outs.extend([(SILV, FEE_COIN - 1_000, w.clone()), (SILV, 1_000, Vec::new())]);
+        let sp = Spend {
+            ins: vec![
+                ([0xb0; 32], 0, MARK, 1, covenant_spk(0x5a), 0),
+                ([0xb1; 32], 1, GOLD, LANE0, covenant_spk(0x6c), 144),
+                (coin, 1, SILV, FEE_COIN, w, 0xffff_fffd),
+            ],
+            outs,
+            locktime: 0,
+        };
+        assert_eq!(coin_signs(&mut s, &sp, 2, true), Ok(()));
+    }
+
+    /// A settle of several assets passes on what its lanes hold and none of
+    /// the fee coin: an output beside the lanes' settlements, a change
+    /// diverted, an output a lane does not pay, a lane claimed to hold more
+    /// than its funding, a lane spent twice or an input of no lane leave the
+    /// fee coin unsigned.
+    #[test]
+    fn a_lanes_settle_that_diverts_the_fee_coin_is_refused() {
+        let beside = "neither one of this device's own scripts nor one of the outputs the channel's spend passes";
+        let foreign = "not one of this device's own scripts nor the funding output of a channel";
+        for known in [true, false] {
+            for fee in [SILV, GOLD, COPR, TIN] {
+                let mut s = sym_tracked(sym_state(true, known));
+                // An output to someone else after the lanes' settlements,
+                // paid from the coin's change.
+                let mut sp = lanes_settle(&s, fee);
+                sp.outs[8].1 -= 5_000;
+                sp.outs.insert(8, (fee, 5_000, attacker()));
+                let e = coin_signs(&mut s, &sp, 3, true).unwrap_err();
+                assert!(e.contains("SIGN_HTLC_TX_MINGLE refused") && e.contains(beside), "{e}");
+                // The change itself to someone else.
+                let mut sp = lanes_settle(&s, fee);
+                sp.outs[8].2 = attacker();
+                let e = coin_signs(&mut s, &sp, 3, true).unwrap_err();
+                assert!(e.contains(beside), "{e}");
+            }
+            // An output in lane 1's asset after lane 1's settlement, which
+            // lane 1 does not pay: the COPR fee coin would.
+            let mut s = sym_tracked(sym_state(true, known));
+            let mut sp = lanes_settle(&s, COPR);
+            sp.outs[8].1 -= 5_000;
+            sp.outs.insert(6, (COPR, 5_000, attacker()));
+            let e = coin_signs(&mut s, &sp, 3, true).unwrap_err();
+            assert!(e.contains(foreign), "{e}");
+        }
+
+        // Lane 1 claimed to hold 19_000 atoms more than it does, which an
+        // output to someone else among lane 1's takes, so that the COPR fee
+        // coin pays it. A device that knows the lanes refuses the claim; one
+        // that does not finds the coin does not come back.
+        let inflated = |s: &Signer| {
+            let mut sp = lanes_settle(s, COPR);
+            sp.ins[1].3 = LANE1 + 19_000;
+            sp.outs.remove(8);
+            sp.outs.insert(6, (COPR, 19_000, attacker()));
+            sp
+        };
+        let mut s = sym_tracked(sym_state(true, true));
+        let sp = inflated(&s);
+        let e = coin_signs(&mut s, &sp, 3, true).unwrap_err();
+        assert!(e.contains(foreign), "{e}");
+        let mut s = sym_tracked(sym_state(true, false));
+        let e = coin_signs(&mut s, &sp, 3, true).unwrap_err();
+        assert!(e.contains("bring 20000 atoms, of which 1000 come back"), "{e}");
+        // Without the transaction that made it, the coin may be lane 1's.
+        let e = coin_signs(&mut s, &sp, 3, false).unwrap_err();
+        assert!(e.contains("bring 20000 atoms") && e.contains("input 3 carries no previous transaction"), "{e}");
+        // The same on a channel of one asset, with the claim on input 0.
+        let mut s = sym_tracked(sym_state(false, false));
+        let w = wallet(&s);
+        let mut outs = lane_settlement(&s, GOLD, LANE0, 550_000, 50_000);
+        outs.extend([(GOLD, 19_000, attacker()), (GOLD, 1_000, Vec::new())]);
+        let sp = Spend {
+            ins: vec![
+                ([0xb0; 32], 0, GOLD, LANE0 + 19_000, covenant_spk(0x5a), 144),
+                (fee_coin_of(&s, &GOLD), 1, GOLD, FEE_COIN, w, 0xffff_fffd),
+            ],
+            outs,
+            locktime: 0,
+        };
+        let e = coin_signs(&mut s, &sp, 1, true).unwrap_err();
+        assert!(e.contains("bring 20000 atoms, of which 1000 come back"), "{e}");
+
+        // Lane 1 spent twice: a second COPR input claimed as lane 1's state
+        // output, its value to someone else.
+        let mut s = sym_tracked(sym_state(true, true));
+        let mut sp = lanes_settle(&s, SILV);
+        sp.ins.insert(3, ([0xb1; 32], 1, COPR, LANE1, covenant_spk(0x5a), 144));
+        sp.outs.insert(6, (COPR, LANE1, attacker()));
+        let e = coin_signs(&mut s, &sp, 4, true).unwrap_err();
+        assert!(e.contains(foreign), "{e}");
+        // An input of no lane, in the fee coin's asset, whose claimed value
+        // passes on to someone else beside the coin's change.
+        let mut sp = lanes_settle(&s, SILV);
+        sp.ins.insert(3, ([0xb1; 32], 3, SILV, FEE_COIN, covenant_spk(0x5a), 144));
+        sp.outs.insert(8, (SILV, FEE_COIN, attacker()));
+        let e = coin_signs(&mut s, &sp, 4, true).unwrap_err();
+        assert!(e.contains(foreign), "{e}");
+        // Lane 0 claimed in a further lane's asset.
+        let mut sp = lanes_settle(&s, SILV);
+        sp.ins[0].2 = TIN;
+        let e = coin_signs(&mut s, &sp, 3, true).unwrap_err();
+        assert!(e.contains(foreign), "{e}");
+    }
+
+    /// A state output's witness as lightningd finishes it before asking for
+    /// the fee coins' signatures: SETTLE takes no signature, only its leaf
+    /// and control block.
+    fn settle_witness() -> Vec<Vec<u8>> {
+        vec![vec![0x51], [0xc0u8].iter().copied().chain([0x5a; 32]).collect()]
+    }
+
+    /// `sp`, whose channel inputs are all but input `j`, the wallet coin,
+    /// as lightningd sends it ([`Spend::node_pset`]): the channel inputs
+    /// finished, and the coin with the transaction that made it, in `made`
+    /// (the asset the coin truly holds), when `proven`.
+    fn node_pset(s: &Signer, sp: &Spend, j: usize, made: [u8; 32], proven: bool) -> Vec<u8> {
+        let prev = if proven { vec![(j, coin_tx(&made, FEE_COIN, &wallet(s)).0)] } else { Vec::new() };
+        let finished: Vec<_> = (0..sp.ins.len()).filter(|&k| k != j).map(|k| (k, settle_witness())).collect();
+        sp.node_pset(&prev, &finished)
+    }
+
+    /// The partial signature (DER, then the sighash byte) `psbt` holds for
+    /// input `j` under `pubkey`.
+    fn coin_sig(psbt: &[u8], j: usize, pubkey: &[u8; 33]) -> Option<Vec<u8>> {
+        let mut key = vec![0x02];
+        key.extend_from_slice(pubkey);
+        if wire::psbt_input_has_key(psbt, j, &key) != Some(true) {
+            return None;
+        }
+        let mut rec = vec![34u8];
+        rec.extend_from_slice(&key);
+        let at = psbt.windows(rec.len()).position(|w| w == rec.as_slice())? + rec.len();
+        Some(psbt.get(at + 1..at + 1 + *psbt.get(at)? as usize)?.to_vec())
+    }
+
+    /// The settle of a channel of several assets as lightningd sends it
+    /// for its fee coin (`sym_build`), and the settle of a channel of one
+    /// asset whose fee coin is in another: the channel inputs finished, the
+    /// coin with the transaction that made it, which the wallet attaches on
+    /// Elements as on Bitcoin (`wallet_psbt_add_prevtxs`). The coin signs,
+    /// in whichever asset it is, over the transaction lightningd
+    /// broadcasts, and no other input does. Without that transaction, as
+    /// lightningd sent it on Elements before, the coin is worth no more
+    /// than a lane, so for all the device can tell it is in that lane's
+    /// asset and pays that lane's outputs: it stays unsigned.
+    #[test]
+    fn a_settle_as_the_node_sends_it_signs_its_fee_coin() {
+        for known in [true, false] {
+            for fee in [SILV, GOLD, COPR, TIN] {
+                let mut s = sym_tracked(sym_state(true, known));
+                let sp = lanes_settle(&s, fee);
+                let psbt = node_pset(&s, &sp, 3, fee, true);
+                let out = mingle(&mut s, &sp, 3, &psbt)
+                    .unwrap_or_else(|e| panic!("lanes known: {known}, fee in {:02x}: {e}", fee[0]));
+                let (sk, pk, keyhash) = s.wallet_key_for_spk(0, &wallet(&s)).unwrap();
+                let sig = coin_sig(&out, 3, &pk).expect("the coin is signed");
+                assert_eq!(sig.last(), Some(&(SIGHASH_ALL as u8)));
+                let mut v9 = [0x01; 9];
+                v9[1..].copy_from_slice(&FEE_COIN.to_be_bytes());
+                let h = kernel::elements_sighash_sw_v0(&sp.tx_parsed(), 3, &p2pkh_scriptcode(&keyhash), &v9, SIGHASH_ALL);
+                let der = secp256k1::ecdsa::Signature::from_der(&sig[..sig.len() - 1]).unwrap();
+                let key = secp256k1::PublicKey::from_slice(&pk).unwrap();
+                assert!(s.kernel().secp().verify_ecdsa(&Message::from_digest(h), &der, &key).is_ok());
+                assert_eq!(s.kernel().sign_low_r_der_libwally_checked(&h, &sk, &pk).unwrap()[..], sig[..sig.len() - 1]);
+                for k in 0..3 {
+                    assert_eq!(coin_sig(&out, k, &pk), None, "input {k} is the channel's");
+                }
+
+                let mut s = sym_tracked(sym_state(true, known));
+                let psbt = node_pset(&s, &sp, 3, fee, false);
+                let e = mingle(&mut s, &sp, 3, &psbt).unwrap_err();
+                assert!(
+                    e.contains("SIGN_HTLC_TX_MINGLE refused") && e.contains("input 3 carries no previous transaction"),
+                    "{e}"
+                );
+            }
+        }
+
+        // A channel of one asset, GOLD, settled with a SILV fee coin.
+        let mut s = sym_tracked(sym_state(false, false));
+        let w = wallet(&s);
+        let mut outs = lane_settlement(&s, GOLD, LANE0, 550_000, 50_000);
+        outs.extend([(SILV, FEE_COIN - 1_000, w.clone()), (SILV, 1_000, Vec::new())]);
+        let sp = Spend {
+            ins: vec![
+                ([0xb0; 32], 0, GOLD, LANE0, covenant_spk(0x5a), 144),
+                (fee_coin_of(&s, &SILV), 1, SILV, FEE_COIN, w, 0xffff_fffd),
+            ],
+            outs,
+            locktime: 0,
+        };
+        let (proven, bare) = (node_pset(&s, &sp, 1, SILV, true), node_pset(&s, &sp, 1, SILV, false));
+        assert!(mingle(&mut s, &sp, 1, &proven).is_ok());
+        let e = mingle(&mut s, &sp, 1, &bare).unwrap_err();
+        assert!(e.contains("input 1 carries no previous transaction"), "{e}");
+    }
+
+    /// A host that would have the settle's fee coin, truly in COPR (lane
+    /// 1's asset), pay someone else among lane 1's outputs: it claims lane
+    /// 1 holds 19_000 atoms more than it does, takes them with an output of
+    /// its own, keeps no change, and says the coin is GOLD. In the PSET as
+    /// lightningd sends it, whatever it does with the transaction that made
+    /// the coin, the coin stays unsigned. Without that transaction the
+    /// coin may be COPR; with it, the coin is COPR, whatever the
+    /// witness_utxo says; another transaction is not the coin's; and the
+    /// coin's own, for a request that names another amount, is refused.
+    #[test]
+    fn a_host_misstating_a_fee_coins_asset_gets_it_signed_by_no_means() {
+        let s = sym_tracked(sym_state(true, false));
+        let mut sp = lanes_settle(&s, COPR);
+        sp.ins[1].3 = LANE1 + 19_000;
+        sp.outs.remove(8);
+        sp.outs.insert(6, (COPR, 19_000, attacker()));
+        sp.ins[3].2 = GOLD;
+        let fresh = || sym_tracked(sym_state(true, false));
+
+        // No previous transaction: the coin may be COPR (or GOLD).
+        let e = mingle(&mut fresh(), &sp, 3, &node_pset(&s, &sp, 3, COPR, false)).unwrap_err();
+        assert!(e.contains("bring 20000 atoms"), "{e}");
+        assert!(e.contains("input 3 carries no previous transaction"), "{e}");
+        // The coin's own: it is COPR, whatever the witness_utxo says.
+        let e = mingle(&mut fresh(), &sp, 3, &node_pset(&s, &sp, 3, COPR, true)).unwrap_err();
+        assert!(e.contains("bring 20000 atoms, of which 1000 come back"), "{e}");
+        assert!(!e.contains("previous transaction"), "{e}");
+        // A transaction that pays the coin's script GOLD, which is not the
+        // one the outpoint names.
+        let e = mingle(&mut fresh(), &sp, 3, &node_pset(&s, &sp, 3, GOLD, true)).unwrap_err();
+        assert!(e.contains("input 3 carries a previous transaction that is not the one its outpoint names"), "{e}");
+        // The coin's own, for a request that names another amount.
+        let mut more = sp.clone();
+        more.ins[3].3 = FEE_COIN + 5_000;
+        let e = mingle(&mut fresh(), &more, 3, &node_pset(&s, &more, 3, COPR, true)).unwrap_err();
+        assert!(e.contains("pays its outpoint another script or amount than the request names"), "{e}");
+        // A device that knows the lanes refuses the claim on lane 1 first.
+        let mut k = sym_tracked(sym_state(true, true));
+        let e = mingle(&mut k, &sp, 3, &node_pset(&s, &sp, 3, COPR, false)).unwrap_err();
+        assert!(e.contains("not one of this device's own scripts nor the funding output"), "{e}");
     }
 
     #[test]
@@ -10766,6 +11816,35 @@ mod sym_tests {
     /// setup_channel for a channel we opened, of the symmetric type (bits
     /// 12 and 178) or not.
     fn track(s: &mut Signer, symmetric: bool) {
+        let mut ct = vec![0u8; 23];
+        ct[21] = 0x10;
+        if symmetric {
+            ct[0] = 0x04;
+        }
+        assert!(matches!(s.handle(&req(setup_msg(s, &ct, None))), Outcome::Reply(_)));
+        assert_eq!(s.store.get(&PEER, DBID).unwrap().option_sym, symmetric);
+    }
+
+    /// The channel type of several assets: static_remotekey (12), symmetric
+    /// (178) and lanes (184).
+    fn lanes_type() -> Vec<u8> {
+        let mut ct = vec![0u8; 24];
+        ct[22] = 0x10;
+        ct[1] = 0x04;
+        ct[0] = 0x01;
+        ct
+    }
+
+    /// A symmetric channel of several assets.
+    fn track_lanes(s: &mut Signer) {
+        assert!(matches!(s.handle(&req(setup_msg(s, &lanes_type(), None))), Outcome::Reply(_)));
+        let st = s.store.get(&PEER, DBID).unwrap();
+        assert!(st.option_sym && st.is_lanes() && st.option_sym_lanes == Some(true));
+    }
+
+    /// SETUP_CHANNEL for the test channel (we opened it), of channel type
+    /// `ct`, with both dust limits `dust` when given.
+    fn setup_msg(s: &Signer, ct: &[u8], dust: Option<u64>) -> Vec<u8> {
         let mut w = Writer::new(msg::HSMD_SETUP_CHANNEL);
         w.bool(true);
         w.u64(FUNDING);
@@ -10780,15 +11859,15 @@ mod sym_tests {
         }
         w.u16(144);
         w.u16(0);
-        let mut ct = vec![0u8; 23];
-        ct[21] = 0x10;
-        if symmetric {
-            ct[0] = 0x04;
-        }
         w.u16(ct.len() as u16);
-        w.bytes(&ct);
-        assert!(matches!(s.handle(&req(w.into_vec())), Outcome::Reply(_)));
-        assert_eq!(s.store.get(&PEER, DBID).unwrap().option_sym, symmetric);
+        w.bytes(ct);
+        if let Some(dust) = dust {
+            // Our dust limit, the peer's, and the two reserves.
+            for (t, v) in [(1u64, dust), (3, dust), (5, 10_000), (7, 10_000)] {
+                w.tlv_record(t, &v.to_be_bytes());
+            }
+        }
+        w.into_vec()
     }
 
     fn channel(s: &Signer) -> sym::Channel {
@@ -11336,7 +12415,7 @@ mod sym_tests {
     #[test]
     fn lanes_states_are_held_per_lane() {
         let mut s = signer();
-        track(&mut s, true);
+        track_lanes(&mut s);
         // The opening states, ours (even) and the peer's (odd): the
         // baseline, every lane ours.
         let open = lanes_split(&s, FUNDING, LANE, LANE);
@@ -11364,7 +12443,7 @@ mod sym_tests {
         // Both legs, from a channel whose lane 0 the peer holds: signed,
         // on each side once.
         let mut s = signer();
-        track(&mut s, true);
+        track_lanes(&mut s);
         let open = lanes_split(&s, 0, LANE, LANE);
         assert!(matches!(s.handle(&req(lanes_msg(&s, 0, 0, 0, LANE, &open))), Outcome::Reply(_)));
         assert!(matches!(s.handle(&req(lanes_msg(&s, 1, 0, 1, LANE, &open))), Outcome::Reply(_)));
@@ -11430,7 +12509,7 @@ mod sym_tests {
     #[test]
     fn lanes_close_pays_each_lane() {
         let mut s = signer();
-        track(&mut s, true);
+        track_lanes(&mut s);
         let open = lanes_split(&s, 0, LANE, LANE);
         assert!(matches!(s.handle(&req(lanes_msg(&s, 0, 0, 0, LANE, &open))), Outcome::Reply(_)));
         assert!(matches!(s.handle(&req(lanes_msg(&s, 1, 0, 1, LANE, &open))), Outcome::Reply(_)));

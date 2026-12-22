@@ -71,10 +71,24 @@ fn chan(seed: u8) -> ChannelState {
             sig: [seed.wrapping_add(12); 64],
             preimage: Some([seed.wrapping_add(13); 32]),
         }),
+        // And the highest note whose preimage the device holds, kept apart.
+        credit_enforceable: (seed == 10).then_some(seqln_signer::policy::CreditNote {
+            credit: 30_000,
+            payment_hash: [seed.wrapping_add(16); 32],
+            sig: [seed.wrapping_add(17); 64],
+            preimage: Some([seed.wrapping_add(18); 32]),
+        }),
         // A symmetric channel's flag rides the round trip too, and the settle
         // clock's issuer and seed.
         option_sym: seed == 11,
         lanes: Vec::new(),
+        // Whether the channel type names several assets: not recorded, no,
+        // or yes.
+        option_sym_lanes: match seed {
+            11 => Some(false),
+            20 => Some(true),
+            _ => None,
+        },
         option_sym_clock: seed == 11,
         clock_issuer: (seed == 11).then_some(([seed.wrapping_add(14); 32], 1)),
         clock_seed: (seed == 11).then_some(2),
@@ -83,6 +97,8 @@ fn chan(seed: u8) -> ChannelState {
         // The peer's commitment it signed last, a close it signed, and the
         // mark of a channel closed and forgotten ride it too.
         remote_signed: (seed == 20).then_some((seed as u64 + 3, [seed.wrapping_add(15); 32])),
+        // And the latest state of ours it signed on a symmetric channel.
+        local_signed: (seed == 11).then_some((seed as u64 + 4, [seed.wrapping_add(19); 32])),
         close_signed: seed == 20,
         closed: seed == 20,
     }

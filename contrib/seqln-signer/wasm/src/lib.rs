@@ -463,10 +463,12 @@ impl Signer {
             // The notes the node holds reach the device again from the
             // channel's next start (HSMD_CREDIT_NOTE).
             credit: None,
+            credit_enforceable: None,
             // Learned from the next setup_channel, which names the channel
             // type (a symmetric channel's states are refused until then).
             option_sym: false,
             lanes: Vec::new(),
+            option_sym_lanes: None,
             // So is the settle clock; its issuer and seed with the clock's
             // first state.
             option_sym_clock: false,
@@ -474,6 +476,7 @@ impl Signer {
             clock_seed: None,
             broadcast_from: None,
             remote_signed: None,
+            local_signed: None,
             close_signed: false,
             closed: false,
         };

@@ -526,7 +526,11 @@ pub struct Paid {
 /// Hold a settlement to the channel: every output is this side's balance
 /// (P2WPKH of its payment basepoint), the other side's, or the output of
 /// one HTLC of `htlcs` worth its whole atoms, each at most once, and the
-/// outputs add up to the funding. An HTLC with no output was trimmed.
+/// outputs add up to the funding. An HTLC with no output was trimmed: a
+/// settlement leaves out an HTLC whose whole atoms are under the channel's
+/// dust limit (`dust`: the larger of the two sides', as `sym_settlement`
+/// takes it), and only such a one, so a listed HTLC with no output must be
+/// under it. With no dust limit known (`None`) that is not checked.
 #[allow(clippy::too_many_arguments)]
 pub fn check_settlement(
     secp: &Secp256k1<All>,
@@ -537,6 +541,7 @@ pub fn check_settlement(
     their_htlc: &[u8; 33],
     htlcs: &[StateHtlc],
     outs: &[Out],
+    dust: Option<u64>,
 ) -> Result<Paid, String> {
     let ours_spk = taproot::p2wpkh(our_payment);
     let theirs_spk = taproot::p2wpkh(their_payment);
@@ -586,6 +591,16 @@ pub fn check_settlement(
     }
     if total != funding_sats {
         return Err(format!("the settlement pays {total} atoms of a {funding_sats}-atom channel"));
+    }
+    if let Some(dust) = dust {
+        if let Some(h) = (0..htlcs.len()).find(|&h| !used[h] && htlcs[h].amount_msat / 1000 >= dust) {
+            return Err(format!(
+                "the state lists an HTLC of {} msat (payment hash {}) with no output, which is not \
+                 dust: a settlement leaves out an HTLC under {dust} atoms",
+                htlcs[h].amount_msat,
+                hex(&htlcs[h].payment_hash)
+            ));
+        }
     }
     Ok(paid)
 }
@@ -676,41 +691,48 @@ mod tests {
         let htlcs = [StateHtlc { ours: false, amount_msat: 50_000_000, payment_hash: a32(PAYMENT_HASH), cltv_expiry: 500123 }];
         let (op, ap, oh, ah) = (key(&secp, 0x33), key(&secp, 0x44), key(&secp, 0x55), key(&secp, 0x66));
         let outs = settlement(&secp);
-        let paid = check_settlement(&secp, 1_000_000, &op, &ap, &oh, &ah, &htlcs, &outs).unwrap();
+        let paid = check_settlement(&secp, 1_000_000, &op, &ap, &oh, &ah, &htlcs, &outs, None).unwrap();
         assert_eq!(paid, Paid { ours: 650000, theirs: 300000, offered: 0 });
         // Seen from the accepter, the HTLC is its own.
         let mine = [StateHtlc { ours: true, ..htlcs[0] }];
-        let paid = check_settlement(&secp, 1_000_000, &ap, &op, &ah, &oh, &mine, &outs).unwrap();
+        let paid = check_settlement(&secp, 1_000_000, &ap, &op, &ah, &oh, &mine, &outs, None).unwrap();
         assert_eq!(paid, Paid { ours: 300000, theirs: 650000, offered: 50000 });
 
         // Not the funding's value.
-        assert!(check_settlement(&secp, 1_000_001, &op, &ap, &oh, &ah, &htlcs, &outs).is_err());
+        assert!(check_settlement(&secp, 1_000_001, &op, &ap, &oh, &ah, &htlcs, &outs, None).is_err());
         // An output to anyone else.
         let mut bad = outs.clone();
         bad[1].spk = taproot::p2wpkh(&key(&secp, 0x77));
-        assert!(check_settlement(&secp, 1_000_000, &op, &ap, &oh, &ah, &htlcs, &bad).is_err());
+        assert!(check_settlement(&secp, 1_000_000, &op, &ap, &oh, &ah, &htlcs, &bad, None).is_err());
         // The HTLC output for a value the HTLC does not carry.
         let mut bad = outs.clone();
         bad[0].amount -= 1;
         bad[2].amount += 1;
-        assert!(check_settlement(&secp, 1_000_000, &op, &ap, &oh, &ah, &htlcs, &bad).is_err());
+        assert!(check_settlement(&secp, 1_000_000, &op, &ap, &oh, &ah, &htlcs, &bad, None).is_err());
         // The HTLC's leaves swapped between the sides: not this HTLC.
         let swapped = htlc_tree(&secp, &oh, &ah, &a32(PAYMENT_HASH), 500123).unwrap();
         let mut bad = outs.clone();
         bad[0].spk = swapped.script_pubkey();
-        assert!(check_settlement(&secp, 1_000_000, &op, &ap, &oh, &ah, &htlcs, &bad).is_err());
+        assert!(check_settlement(&secp, 1_000_000, &op, &ap, &oh, &ah, &htlcs, &bad, None).is_err());
         // Our balance twice.
         let mut bad = outs.clone();
         bad[1].spk = bad[2].spk.clone();
-        assert!(check_settlement(&secp, 1_000_000, &op, &ap, &oh, &ah, &htlcs, &bad).is_err());
+        assert!(check_settlement(&secp, 1_000_000, &op, &ap, &oh, &ah, &htlcs, &bad, None).is_err());
         // An HTLC with no output (trimmed): its value is the offerer's.
         let trimmed = vec![
             Out { amount: 300000, spk: taproot::p2wpkh(&ap) },
             Out { amount: 700000, spk: taproot::p2wpkh(&op) },
         ];
         let small = [StateHtlc { amount_msat: 500_000, ..mine[0] }];
-        let paid = check_settlement(&secp, 1_000_000, &ap, &op, &ah, &oh, &small, &trimmed).unwrap();
+        let paid = check_settlement(&secp, 1_000_000, &ap, &op, &ah, &oh, &small, &trimmed, None).unwrap();
         assert_eq!(paid, Paid { ours: 300000, theirs: 700000, offered: 0 });
+        // With the dust limit known, only an HTLC under it may lack an
+        // output: 500 atoms is under 546 and not under 500.
+        assert!(check_settlement(&secp, 1_000_000, &ap, &op, &ah, &oh, &small, &trimmed, Some(546)).is_ok());
+        let e = check_settlement(&secp, 1_000_000, &ap, &op, &ah, &oh, &small, &trimmed, Some(500)).unwrap_err();
+        assert!(e.contains("with no output, which is not dust") && e.contains("under 500 atoms"), "{e}");
+        // An HTLC that has its output is never the one in question.
+        assert!(check_settlement(&secp, 1_000_000, &ap, &op, &ah, &oh, &mine, &outs, Some(546)).is_ok());
     }
 
     #[test]
