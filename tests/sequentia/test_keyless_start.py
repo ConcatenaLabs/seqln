@@ -157,7 +157,7 @@ def store_as_version(device, version):
     blob = open(path, 'rb').read()
     payload, mac = blob[:-32], blob[-32:]
     assert hmac.compare_digest(store_mac(payload), mac)
-    assert payload[:4] == b'SQCH' and payload[4] in (6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16), payload[:5]
+    assert payload[:4] == b'SQCH' and payload[4] in (6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17), payload[:5]
     v = payload[4]
     count = struct.unpack('<I', payload[5:9])[0]
     o, entries = 9, []
@@ -182,6 +182,8 @@ def store_as_version(device, version):
             skip(u16() * (8 + 32 + 4))
     for _ in range(count):
         entry = payload[o:o + ENTRY]
+        if v >= 17 and entry[253] == 2:
+            entry = entry[:253] + b'\x01'
         skip(ENTRY)
         v2 = o
         skip(1)                        # opener
@@ -238,6 +240,10 @@ def store_as_version(device, version):
         if v >= 16:                    # signed for broadcast from (16)
             if u8():
                 skip(8)
+        if v >= 17:                    # remote_signed, close_signed, closed (17)
+            if u8():
+                skip(8 + 32)
+            skip(2)
         entries.append(entry)
     old = b'SQCH' + bytes([version]) + struct.pack('<I', count) + b''.join(entries)
     with open(path + '.tmp', 'wb') as f:
