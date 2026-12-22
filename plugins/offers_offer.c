@@ -344,7 +344,7 @@ static struct command_result *maybe_add_path(struct command *cmd,
 							     tal_count(offinfo->fronting_nodes));
 			} else {
 				return find_best_peer(cmd, 1ULL << OPT_ONION_MESSAGES,
-						      NULL, NULL,
+						      NULL, NULL, NULL,
 						      found_best_peer, offinfo);
 			}
 		}
@@ -482,6 +482,8 @@ struct command_result *json_offer(struct command *cmd,
 	struct offer_info *offinfo = tal(cmd, struct offer_info);
 	struct path **paths;
 	bool *proportional, *optional_recurrence;
+	const u8 *asset;
+	struct command_result *err;
 
 	offinfo->offer = offer = tlv_offer_new(offinfo);
 
@@ -513,10 +515,17 @@ struct command_result *json_offer(struct command *cmd,
 			 p_opt("fronting_nodes",
 			       param_pubkey_arr,
 			       &offinfo->fronting_nodes),
+			 p_opt("asset", param_offer_asset, &asset),
 			 p_opt("dev_paths", param_paths, &paths),
 			 NULL))
 		return command_param_failed();
 
+	/* Sequentia: the offer names the asset its invoices are paid in.  It
+	 * is part of what the offer's id covers, so an invoice request
+	 * cannot ask for the same goods in another. */
+	err = offers_asset(cmd, offer, "offer", asset, &offer->offer_asset);
+	if (err)
+		return err;
 
 	/* If they don't specify explicitly, use config (if any) */
 	if (!offinfo->fronting_nodes)
@@ -745,6 +754,8 @@ struct command_result *json_invoicerequest(struct command *cmd,
 	struct tlv_invoice_request *invreq;
 	struct amount_msat *msat;
 	bool *single_use;
+	const u8 *asset;
+	struct command_result *err;
 
 	invreq = tlv_invoice_request_new(cmd);
 
@@ -756,8 +767,17 @@ struct command_result *json_invoicerequest(struct command *cmd,
 		   p_opt("absolute_expiry", param_u64,
 			 &invreq->offer_absolute_expiry),
 		   p_opt_def("single_use", param_bool, &single_use, true),
+		   p_opt("asset", param_offer_asset, &asset),
 		   NULL))
 		return command_param_failed();
+
+	/* Sequentia: with no offer to copy it from, the invoice request
+	 * itself names the asset `invreq_amount` is in: the one this node
+	 * will pay the invoice in. */
+	err = offers_asset(cmd, invreq, "invoice request", asset,
+			   &invreq->offer_asset);
+	if (err)
+		return err;
 
 	/* BOLT #12:
 	 * - otherwise (not responding to an offer):
@@ -820,6 +840,7 @@ struct command_result *json_invoicerequest(struct command *cmd,
 		idata->label = label;
 		return find_best_peer(cmd, 1ULL << OPT_ONION_MESSAGES,
 				      /* FIXME: Strictly speaking, we should specify minimum *outgoing* here! */
+				      NULL,
 				      NULL,
 				      od->fronting_nodes,
 				      found_best_peer_invrequest, idata);

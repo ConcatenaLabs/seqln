@@ -29,6 +29,8 @@ struct offers_data {
 	bool dev_invoice_bpath_scid;
 	/* --dev-invoice-internal-scid */
 	struct short_channel_id *dev_invoice_internal_scid;
+	/* Sequentia: --dev-invoice-asset as an `offer_asset` field, if set */
+	const u8 *dev_invoice_asset;
 	/* Use get_gossmap() to access this! */
 	struct gossmap *global_gossmap_;
 };
@@ -83,18 +85,21 @@ struct chaninfo {
 	u32 feebase, feeppm, cltv;
 };
 
-/* Calls listpeerchannels, then cb with best peer (if any!) which has needed_feature and (if set) the given payment capacity. */
+/* Calls listpeerchannels, then cb with best peer (if any!) which has needed_feature and (if set) the given payment capacity.
+ * Sequentia: with @asset (an `offer_asset` field), only a peer whose channel
+ * to us holds that asset, the only kind a payment in it can arrive over. */
 struct command_result *find_best_peer_(struct command *cmd,
 				       u64 needed_features,
 				       const struct amount_msat *amount,
+				       const u8 *asset,
 				       const struct pubkey *fronting_nodes,
 				       struct command_result *(*cb)(struct command *,
 								    const struct chaninfo *,
 								    void *),
 				       void *arg);
 
-#define find_best_peer(cmd, needed_features, amount, fronting_nodes, cb, arg) \
-	find_best_peer_((cmd), (needed_features), (amount), (fronting_nodes), \
+#define find_best_peer(cmd, needed_features, amount, asset, fronting_nodes, cb, arg) \
+	find_best_peer_((cmd), (needed_features), (amount), (asset), (fronting_nodes), \
 			typesafe_cb_preargs(struct command_result *, void *, \
 					    (cb), (arg),		\
 					    struct command *,		\
@@ -105,4 +110,24 @@ struct command_result *find_best_peer_(struct command *cmd,
 bool we_want_blinded_path(struct plugin *plugin,
 			  const struct pubkey *fronting_nodes,
 			  bool for_payment);
+
+/* Sequentia: parse a 32-byte hex asset id into an `offer_asset` field. */
+struct command_result *param_offer_asset(struct command *cmd,
+					 const char *name,
+					 const char *buffer,
+					 const jsmntok_t *tok,
+					 const u8 **asset);
+
+/* Sequentia: sets *@asset to the `offer_asset` field (allocated off @ctx)
+ * of something this node issues: @named if the caller named an asset, else
+ * the asset of this node's channels when they all hold one.  With channels
+ * in several assets, or none, the caller must name it: none is assumed, so
+ * this returns the failure.  On any other chain there is no such field:
+ * *@asset is NULL, and naming one is refused.  @what is what is being made
+ * ("offer"), for the message. */
+struct command_result *offers_asset(struct command *cmd,
+				    const tal_t *ctx,
+				    const char *what,
+				    const u8 *named,
+				    u8 **asset);
 #endif /* LIGHTNING_PLUGINS_OFFERS_H */

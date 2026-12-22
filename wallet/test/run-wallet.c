@@ -427,6 +427,11 @@ const struct invoice_details *invoice_check_payment(const tal_t *ctx UNNEEDED,
 						    const u8 *asset UNNEEDED,
 						    const char **err UNNEEDED)
 { fprintf(stderr, "invoice_check_payment called!\n"); abort(); }
+/* Generated stub for invoice_selfpay_asset */
+const u8 *invoice_selfpay_asset(const tal_t *ctx UNNEEDED,
+				struct lightningd *ld UNNEEDED,
+				const struct sha256 *payment_hash UNNEEDED)
+{ fprintf(stderr, "invoice_selfpay_asset called!\n"); abort(); }
 /* Generated stub for invoices_find_by_rhash */
 bool invoices_find_by_rhash(struct invoices *invoices UNNEEDED,
 			    u64 *inv_dbid UNNEEDED,

@@ -370,6 +370,7 @@ def createinvoice2py(m):
         "status": str(m.status),  # EnumField in generate_composite
         "amount_msat": amount2msat(m.amount_msat),  # PrimitiveField in generate_composite
         "amount_received_msat": amount2msat(m.amount_received_msat),  # PrimitiveField in generate_composite
+        "asset": hexlify(m.asset),  # PrimitiveField in generate_composite
         "bolt11": m.bolt11,  # PrimitiveField in generate_composite
         "bolt12": m.bolt12,  # PrimitiveField in generate_composite
         "created_index": m.created_index,  # PrimitiveField in generate_composite
@@ -1359,6 +1360,7 @@ def decode2py(m):
         "offer_absolute_expiry": m.offer_absolute_expiry,  # PrimitiveField in generate_composite
         "offer_amount": m.offer_amount,  # PrimitiveField in generate_composite
         "offer_amount_msat": amount2msat(m.offer_amount_msat),  # PrimitiveField in generate_composite
+        "offer_asset": hexlify(m.offer_asset),  # PrimitiveField in generate_composite
         "offer_currency": m.offer_currency,  # PrimitiveField in generate_composite
         "offer_description": m.offer_description,  # PrimitiveField in generate_composite
         "offer_features": hexlify(m.offer_features),  # PrimitiveField in generate_composite
@@ -2018,6 +2020,7 @@ def sendinvoice2py(m):
         "status": str(m.status),  # EnumField in generate_composite
         "amount_msat": amount2msat(m.amount_msat),  # PrimitiveField in generate_composite
         "amount_received_msat": amount2msat(m.amount_received_msat),  # PrimitiveField in generate_composite
+        "asset": hexlify(m.asset),  # PrimitiveField in generate_composite
         "bolt12": m.bolt12,  # PrimitiveField in generate_composite
         "created_index": m.created_index,  # PrimitiveField in generate_composite
         "description": m.description,  # PrimitiveField in generate_composite

@@ -407,6 +407,10 @@ static struct command_result *add_blindedpaths(struct command *cmd,
 	return find_best_peer(cmd,
 			      (1ULL << OPT_ROUTE_BLINDING) | (1ULL << OPT_ONION_MESSAGES),
 			      &amount,
+			      /* Sequentia: through a channel in the
+			       * invoice's asset. */
+			      chainparams->has_anchor_header
+			      ? ir->inv->offer_asset : NULL,
 			      ir->fronting_nodes, found_best_peer, ir);
 }
 
@@ -1104,6 +1108,7 @@ struct command_result *handle_invoice_request(struct command *cmd,
 {
 	struct out_req *req;
 	int bad_feature;
+	const char *asset_err;
 	size_t len = tal_count(invreqbin);
 	const u8 *cursor = invreqbin;
 	struct invreq *ir = tal(cmd, struct invreq);
@@ -1188,6 +1193,15 @@ struct command_result *handle_invoice_request(struct command *cmd,
 				   "Wrong chain %s",
 				   tal_hex(tmpctx, ir->invreq->invreq_chain));
 	}
+
+	/* SEQUENTIA: the invoice is in the asset the request names, which
+	 * is our offer's (the offer's id covers it).  One that names none
+	 * would get an invoice payable in anything: an offer made before
+	 * offers named their asset is answered here, not with an invoice. */
+	asset_err = bolt12_check_asset(tmpctx, chainparams,
+				       ir->invreq->offer_asset);
+	if (asset_err)
+		return fail_invreq(cmd, ir, "%s", asset_err);
 
 	/* BOLT #12:
 	 *

@@ -949,10 +949,11 @@ alone, lanes crossed, assets exchanged, one lane settled alone) forced into a bl
 - `plugins/topology.c`: `getroute` routes in one asset. It is the one in `asset=`, else the asset
   of this node's channels when they all hold one; a node with channels in several assets, or a
   route from another node (`fromid`), must name it.
-- `plugins/pay.c`, `plugins/libplugin-pay.{c,h}`: `pay` routes in the asset the BOLT11 invoice
-  names. `asset=` may repeat it, and a different one is refused ("The invoice is to be paid in
-  asset X, not Y"). A BOLT12 invoice names no asset, so for one of those it is `asset=`, else the
-  asset of this node's channels when they all hold one. A payment in an asset this node has no open
+- `plugins/pay.c`, `plugins/libplugin-pay.{c,h}`: `pay` routes in the asset the invoice names: a
+  BOLT11 invoice in its `a` field, a BOLT12 invoice in its `offer_asset` field (both described
+  below). `asset=` may repeat it, and a different one is refused ("The invoice is to be paid in
+  asset X, not Y"); neither `asset=` nor the asset of this node's channels ever stands in for an
+  invoice that names none. A payment in an asset this node has no open
   channel in (`CHANNELD_NORMAL` or `CHANNELD_AWAITING_SPLICE`) is refused before any HTLC is
   offered, with `PAY_INSUFFICIENT_FUNDS` and a message naming the asset and every channel looked
   at (`payment_asset_unsendable()`). A channel in the asset whose peer is offline, or whose
@@ -993,11 +994,33 @@ alone, lanes crossed, assets exchanged, one lane settled alone) forced into a bl
   with channels in several assets, or none, refuses until the caller names one. An invoice in an
   asset the node holds no channel in (an opening one counts) is refused unless
   `allow_unfunded=true`, since nothing could pay it. Route hints name only channels in the
-  invoice's asset. `createinvoice` records the asset its `a` field names, and the backfilled
-  invoice of an incoming keysend names the asset the HTLC arrived in. `invoice_check_payment()`
-  refuses an HTLC arriving on a channel in any other asset (`incorrect_or_unknown_payment_details`,
-  logged as "paid in asset X, invoice wants Y"). `decode`, `listinvoices` and the `wait*invoice`
-  results show the asset.
+  invoice's asset. `createinvoice` records the asset the invoice names (a BOLT11 invoice's `a`
+  field, a BOLT12 invoice's `offer_asset`), and the backfilled invoice of an incoming keysend
+  names the asset the HTLC arrived in. `invoice_check_payment()` holds every payment to it. On a
+  Sequentia network it refuses an HTLC arriving on a channel in any other asset
+  (`incorrect_or_unknown_payment_details`, logged as "paid in asset X, invoice wants Y"), an HTLC
+  whose asset it is not told, and any payment to an invoice recorded with no asset ("names no
+  asset, so it cannot be paid"), whatever made the invoice: nothing in an HTLC names an asset, so
+  an invoice without one would be settled at par in whatever the payer chose. A payment to the
+  node's own invoice arrives on no channel and is in the invoice's asset
+  (`invoice_selfpay_asset()`). On any other chain an invoice that names no asset takes any, as it
+  did. `decode`, `listinvoices`, `createinvoice`, `sendinvoice` and the `wait*invoice` results show
+  the asset.
+- `wire/bolt12_wire.csv` (kept by `wire/extracted_bolt12_90_sequentia.patch`),
+  `common/bolt12.{c,h}`, `plugins/offers*.c`, `plugins/fetchinvoice.c`, `plugins/pay.c`,
+  `lightningd/invoice.c`: BOLT12 offers, invoice requests and invoices name the asset too, in the
+  field `offer_asset` described below. `offer ... asset=<id>` and `invoicerequest ... asset=<id>`
+  set it; without `asset=` it is the asset of this node's channels when they all hold one, and a
+  node with channels in several assets, or none, refuses until the caller names one, as `invoice`
+  does. The offer's id covers the field, so an invoice request cannot ask for the same offer in
+  another asset. The invoice copies it from the invoice request, `createinvoice` records it,
+  `fetchinvoice` refuses an invoice whose field is not the offer's, and `pay` takes the payment's
+  asset from it. The blinded path of an invoice goes only through a peer whose channel to this
+  node holds the asset. An invoice sent for an invoice request this node published
+  (`sendinvoice` at the other end) is paid with `pay`, not xpay, on a Sequentia network. An offer
+  or invoice made before the field existed names no asset: an invoice request for such an offer
+  is answered with an error instead of an invoice, and such an invoice, if still unpaid in the
+  database, is never paid (a BOLT12 invoice expires within two hours unless it says otherwise).
 - `lightningd/htlc_set.c`: the parts of one payment must arrive in one asset; a part in another
   asset than the first is refused (`incorrect_or_unknown_payment_details`, logged as "in asset X,
   the payment set is in asset Y"), so an invoice that names no asset never adds one asset's atoms
@@ -1030,6 +1053,24 @@ read `lntsqt...`) and one more tagged field, which carries the asset:
   shows its fields with `valid: false` and `warning_network` naming both networks ("the invoice
   is for regtest (lnbcrt), and this node runs sequentia-regtest (lnsqrt)"), and `pay` refuses
   it. Between two Bitcoin networks `decode` reads an invoice as upstream does.
+
+BOLT12 offers, invoice requests and invoices carry the asset in one more TLV field:
+
+- `offer_asset` (type 1000048029, 32 bytes): the id of the asset the invoice is to be paid in, in
+  the order its hex is displayed, as `a` carries it. The type is odd and in the offer's
+  experimental range (1000000000 to 1999999999), clear of the recurrence draft's 1000000024 to
+  1000000029. BOLT 12 has an invoice request copy every field of its offer and an invoice every
+  field of its invoice request, unknown ones included, so the offer's field arrives in the
+  invoice, where the invoice's signature, over the Merkle root of all its fields, covers it. An
+  invoice request made without an offer sets the field itself: the asset its maker will pay in.
+- On a Sequentia network a reader requires it of all three: one without it fails to decode
+  ("offer_asset: missing: on <network> it must name the asset to be paid in"), and so does one
+  whose field is not 32 bytes ("offer_asset: expected 32 bytes"). The network is the node's own;
+  for `decode`, which reads any network's, it is the one the offer's `offer_chains` or the
+  request's `invreq_chain` names. As with `a`, no asset is implied by the field's absence.
+- On any other chain the field is not written and not asked for, and one that is present is
+  carried unread like any unknown odd field, so a Bitcoin or Liquid offer, invoice request or
+  invoice is byte for byte what it was.
 
 Invoice amounts are numeric msat fields read as thousandths of the asset's atoms.
 
@@ -1316,7 +1357,14 @@ registered in, across a restart, and accepted only once the parts it holds reach
 a part short of it failed back with `mpp_timeout` at the hold's timeout (`test_hold_asset.py`), and the asset an invoice names in its
 `a` field: under its signature, required on decode, refused at creation without a channel in it,
 and the only asset its route hints are in (`test_invoice_asset.py`; `common/test/run-bolt11.c`
-covers the field's encoding and its meaning on Bitcoin), an invoice for another network decoded
+covers the field's encoding and its meaning on Bitcoin), the asset a BOLT12 offer names: carried
+into the invoice under its signature and recorded by the payee, asked of the caller when the
+node's channels do not decide it, an invoice paid over a channel in another asset refused by the
+payee, an invoice recorded with no asset never paid, and an invoice request naming the asset
+its maker pays in (`test_bolt12_asset.py`; `common/test/run-bolt12_asset.c` covers the field's
+encoding, the decoders' rule on a Sequentia chain and on every other, and the signature over it;
+`lightningd/test/run-invoice-check_payment.c` covers what a payment's asset is held to on each
+kind of chain), an invoice for another network decoded
 `valid: false` with both networks named, on Bitcoin regtest too (`test_decode_network.py`), and
 route finding in that asset: a payer
 with channels in two assets paying each invoice in its own, to a direct peer as well as over two
@@ -1460,7 +1508,8 @@ Each verified present in the code as of 2026-07-08:
    PSBT outputs (`common/interactivetx.c`, `openingd/dualopend.c`), so a non-policy output there
    aborts the daemon. Asset channels must use the ordinary single-funder `fundchannel`.
 2. **Payment paths other than `pay` and `keysend` are asset-blind.** xpay, askrene and renepay
-   know no asset. Use `pay`, which pays in the asset the invoice names, or `keysend asset=`. A plugin that settles
+   know no asset, and read none from an invoice, BOLT11 or BOLT12: a payment they send in another
+   asset is refused by the payee. Use `pay`, which pays in the asset the invoice names, or `keysend asset=`. A plugin that settles
    HTLCs itself must check the `asset` the `htlc_accepted` hook names, as
    `contrib/holdinvoice-seq` and `contrib/crossasset-seq` do.
 3. **Mainnet chainparams are placeholders.** All-zero genesis, NULL fee asset; the `sequentia`

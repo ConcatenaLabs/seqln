@@ -4867,8 +4867,13 @@ def test_fetchinvoice_autoconnect(node_factory, bitcoind):
     l3.rpc.disconnect(l2.info['id'])
     invreq = l2.rpc.call('invoicerequest', {'amount': '2msat',
                                             'description': 'simple test'})
-    # Ofc l2 can't actually pay it!
-    with pytest.raises(RpcError, match='pay attempt failed: "Failed: There is no connection between source and destination at all"'):
+    # Ofc l2 can't actually pay it!  (On Sequentia it pays such an invoice
+    # with pay, which keeps to the invoice's asset, rather than xpay, and
+    # pay words the failure its own way.)
+    nopay = 'pay attempt failed: "Failed: There is no connection between source and destination at all"'
+    if TEST_NETWORK in SEQUENTIA_NETWORKS:
+        nopay = 'pay attempt failed: "Ran out of routes to try after 1 attempt: see `paystatus`"'
+    with pytest.raises(RpcError, match=nopay):
         l3.rpc.call('sendinvoice', {'invreq': invreq['bolt12'], 'label': 'payme!'})
 
     assert l3.rpc.listpeers(l2.info['id'])['peers'] != []
@@ -6128,13 +6133,18 @@ def test_offer_experimental_fields(node_factory):
     l1, l2 = node_factory.line_graph(2)
 
     # Append experimental type 1000000001, length 1
+    exp_type, exp_hex = 1000000001, 'FE3B9ACA01'
+    # (A Sequentia offer ends with an experimental field of its own, the
+    # asset it is paid in, and a TLV stream ascends: the last type there.)
+    if TEST_NETWORK in SEQUENTIA_NETWORKS:
+        exp_type, exp_hex = 1999999999, 'FE773593FF'
     offer = l1.rpc.offer(amount='2msat', description='test_offer_path_self')['bolt12']
     bolt12tool = os.path.join(os.path.dirname(__file__), "..", "devtools", "bolt12-cli")
     # Returns HRP and hex
     as_hex = subprocess.check_output([bolt12tool, 'decodehex', offer]).decode('UTF-8').split()
-    mangled = subprocess.check_output([bolt12tool, 'encodehex', as_hex[0], as_hex[1] + 'FE3B9ACA01' '01' '00']).decode('UTF-8').strip()
+    mangled = subprocess.check_output([bolt12tool, 'encodehex', as_hex[0], as_hex[1] + exp_hex + '01' '00']).decode('UTF-8').strip()
 
-    assert l1.rpc.decode(mangled)['unknown_offer_tlvs'] == [{'type': 1000000001, 'length': 1, 'value': '00'}]
+    assert l1.rpc.decode(mangled)['unknown_offer_tlvs'] == [{'type': exp_type, 'length': 1, 'value': '00'}]
 
     # This will fail (offer has added field!)
     with pytest.raises(RpcError, match="Unknown offer"):
@@ -6142,7 +6152,7 @@ def test_offer_experimental_fields(node_factory):
 
     # invice request contains the unknown field
     m = re.search(r'invoice_request: "([a-z0-9]*)"', l2.daemon.is_in_log('invoice_request:'))
-    assert l1.rpc.decode(m.group(1))['unknown_invoice_request_tlvs'] == [{'type': 1000000001, 'length': 1, 'value': '00'}]
+    assert l1.rpc.decode(m.group(1))['unknown_invoice_request_tlvs'] == [{'type': exp_type, 'length': 1, 'value': '00'}]
 
 
 def test_fetch_no_description_offer(node_factory):

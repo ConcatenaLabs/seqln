@@ -1406,6 +1406,7 @@
         "CreateinvoiceResponse": {
             "CreateInvoice.amount_msat": 5,
             "CreateInvoice.amount_received_msat": 10,
+            "CreateInvoice.asset": 18,
             "CreateInvoice.bolt11": 2,
             "CreateInvoice.bolt12": 3,
             "CreateInvoice.created_index": 16,
@@ -1622,6 +1623,7 @@
             "Decode.offer_absolute_expiry": 14,
             "Decode.offer_amount": 9,
             "Decode.offer_amount_msat": 10,
+            "Decode.offer_asset": 103,
             "Decode.offer_chains[]": 4,
             "Decode.offer_currency": 6,
             "Decode.offer_description": 11,
@@ -2373,6 +2375,7 @@
         "InvoicerequestRequest": {
             "InvoiceRequest.absolute_expiry": 5,
             "InvoiceRequest.amount": 1,
+            "InvoiceRequest.asset": 7,
             "InvoiceRequest.description": 2,
             "InvoiceRequest.issuer": 3,
             "InvoiceRequest.label": 4,
@@ -3737,6 +3740,7 @@
         "OfferRequest": {
             "Offer.absolute_expiry": 6,
             "Offer.amount": 1,
+            "Offer.asset": 16,
             "Offer.description": 2,
             "Offer.fronting_nodes[]": 15,
             "Offer.issuer": 3,
@@ -4078,6 +4082,7 @@
         "SendinvoiceResponse": {
             "SendInvoice.amount_msat": 6,
             "SendInvoice.amount_received_msat": 11,
+            "SendInvoice.asset": 14,
             "SendInvoice.bolt12": 7,
             "SendInvoice.created_index": 8,
             "SendInvoice.description": 2,
@@ -6505,6 +6510,10 @@
             "added": "pre-v0.10.1",
             "deprecated": null
         },
+        "CreateInvoice.asset": {
+            "added": "v26.06",
+            "deprecated": null
+        },
         "CreateInvoice.bolt11": {
             "added": "pre-v0.10.1",
             "deprecated": null
@@ -7039,6 +7048,10 @@
         },
         "Decode.offer_amount_msat": {
             "added": "v23.05",
+            "deprecated": null
+        },
+        "Decode.offer_asset": {
+            "added": "v26.06",
             "deprecated": null
         },
         "Decode.offer_chains[]": {
@@ -9303,6 +9316,10 @@
         },
         "InvoiceRequest.amount": {
             "added": "v22.11",
+            "deprecated": null
+        },
+        "InvoiceRequest.asset": {
+            "added": "v26.06",
             "deprecated": null
         },
         "InvoiceRequest.bolt12": {
@@ -13141,6 +13158,10 @@
             "added": "pre-v0.10.1",
             "deprecated": null
         },
+        "Offer.asset": {
+            "added": "v26.06",
+            "deprecated": null
+        },
         "Offer.bolt12": {
             "added": "pre-v0.10.1",
             "deprecated": null
@@ -13903,6 +13924,10 @@
         },
         "SendInvoice.amount_received_msat": {
             "added": "pre-v0.10.1",
+            "deprecated": null
+        },
+        "SendInvoice.asset": {
+            "added": "v26.06",
             "deprecated": null
         },
         "SendInvoice.bolt12": {

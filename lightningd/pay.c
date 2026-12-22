@@ -1554,7 +1554,8 @@ static struct command_result *self_payment(struct lightningd *ld,
 
 	/* Now, resolve the invoice */
 	inv = invoice_check_payment(tmpctx, ld, rhash, msat, NULL, payment_secret,
-				    NULL, &err);
+				    invoice_selfpay_asset(tmpctx, ld, rhash),
+				    &err);
 	if (!inv) {
 		struct routing_failure *fail;
 		wallet_payment_set_status(ld->wallet, rhash, partid, groupid,
@@ -2047,7 +2048,8 @@ static struct command_result *json_injectpaymentonion(struct command *cmd,
 		fixme_ignore(command_still_pending(cmd));
 		htlc_set_add(cmd->ld, cmd->ld->log, payload->amt_to_forward, *payload->total_msat,
 			     NULL, payment_hash, payload->payment_secret,
-			     NULL,
+			     invoice_selfpay_asset(tmpctx, cmd->ld,
+						   payment_hash),
 			     selfpay_mpp_fail, selfpay_mpp_succeeded,
 			     selfpay);
 		return command_its_complicated("htlc_set_add may have immediately succeeded or failed");

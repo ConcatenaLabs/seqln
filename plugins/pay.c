@@ -1027,6 +1027,27 @@ static struct command_result *json_pay(struct command *cmd,
 			return command_fail(cmd, JSONRPC2_INVALID_PARAMS,
 					    "Invalid bolt12: %s", b12_fail);
 
+		/* Sequentia: the invoice names the asset it is paid in, in
+		 * the field it copied from the offer, under its signature
+		 * (decoding refused one that names none); `asset=` may
+		 * repeat it, never contradict it. */
+		if (chainparams->has_anchor_header) {
+			const u8 *b12asset = bolt12_asset_tag(tmpctx,
+							      b12->offer_asset);
+			if (!b12asset)
+				return command_fail(cmd, JSONRPC2_INVALID_PARAMS,
+						    "Invalid bolt12: names no"
+						    " asset");
+			if (asset && !memeq(asset, tal_bytelen(asset),
+					    b12asset, 33))
+				return command_fail(cmd, JSONRPC2_INVALID_PARAMS,
+						    "The invoice is to be paid in"
+						    " asset %s, not %s",
+						    fmt_asset_id(tmpctx, b12asset),
+						    fmt_asset_id(tmpctx, asset));
+			p->asset = tal_dup_arr(p, u8, b12asset, 33, 0);
+		}
+
 		/* FIXME: We disable MPP for now */
 		/* p->features = tal_steal(p, b12->features); */
 		p->features = NULL;
@@ -1083,21 +1104,18 @@ static struct command_result *json_pay(struct command *cmd,
 	if (clock_time().ts.tv_sec > invexpiry)
 		return command_fail(cmd, PAY_INVOICE_EXPIRED, "Invoice expired");
 
-	/* Sequentia: route only over channels of the payment's asset.  A
-	 * BOLT11 invoice set it above; a BOLT12 one names none, so it is
-	 * `asset=`, else the asset of this node's channels when they all
-	 * hold one.  Left unset, routes would mix channels of any asset. */
+	/* Sequentia: route only over channels of the payment's asset, which
+	 * the invoice set above, BOLT11 or BOLT12.  It is never this node's
+	 * choice: an amount is in the invoice's asset and no other, so
+	 * neither `asset=` nor the asset of this node's channels stands in
+	 * for an invoice that names none. */
 	if (chainparams->has_anchor_header && chainparams->fee_asset_tag) {
 		const char *why;
 
-		if (!p->asset && asset)
-			p->asset = tal_dup_arr(p, u8, asset, 33, 0);
-		if (!p->asset) {
-			p->asset = payment_default_asset(p, cmd, &why);
-			if (!p->asset)
-				return command_fail(cmd, JSONRPC2_INVALID_PARAMS,
-						    "%s", why);
-		}
+		if (!p->asset)
+			return command_fail(cmd, JSONRPC2_INVALID_PARAMS,
+					    "The invoice names no asset to be"
+					    " paid in");
 		/* Refuse before any HTLC leaves, rather than offer one the
 		 * payee can only refuse. */
 		why = payment_asset_unsendable(tmpctx, cmd, p->asset);

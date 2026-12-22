@@ -651,6 +651,7 @@ message CreateinvoiceResponse {
 	optional string invreq_payer_note = 15;
 	uint64 created_index = 16;
 	optional CreateinvoicePaidOutpoint paid_outpoint = 17;
+	optional bytes asset = 18;
 }
 
 message CreateinvoicePaidOutpoint {
@@ -856,6 +857,7 @@ message InvoicerequestRequest {
 	optional string label = 4;
 	optional uint64 absolute_expiry = 5;
 	optional bool single_use = 6;
+	optional bytes asset = 7;
 }
 
 message InvoicerequestResponse {
@@ -1820,6 +1822,7 @@ message DecodeResponse {
 	optional bytes asset = 100;
 	optional bytes payment_point = 101;
 	optional string warning_network = 102;
+	optional bytes offer_asset = 103;
 }
 
 message DecodeExtra {
@@ -2654,6 +2657,7 @@ message OfferRequest {
 	optional bool proportional_amount = 13;
 	optional bool optional_recurrence = 14;
 	repeated bytes fronting_nodes = 15;
+	optional bytes asset = 16;
 }
 
 message OfferResponse {
@@ -2900,6 +2904,7 @@ message SendinvoiceResponse {
 	optional Amount amount_received_msat = 11;
 	optional uint64 paid_at = 12;
 	optional bytes payment_preimage = 13;
+	optional bytes asset = 14;
 }
 
 message SetchannelRequest {

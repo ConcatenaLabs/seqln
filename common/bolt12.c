@@ -77,6 +77,59 @@ static char *check_features_and_chain(const tal_t *ctx,
 	return NULL;
 }
 
+u8 *bolt12_asset_tag(const tal_t *ctx, const u8 *offer_asset)
+{
+	u8 *tag;
+
+	if (tal_bytelen(offer_asset) != BOLT12_ASSET_LEN)
+		return NULL;
+
+	tag = tal_arr(ctx, u8, 1 + BOLT12_ASSET_LEN);
+	tag[0] = 0x01;
+	for (size_t i = 0; i < BOLT12_ASSET_LEN; i++)
+		tag[1 + i] = offer_asset[BOLT12_ASSET_LEN - 1 - i];
+	return tag;
+}
+
+const char *bolt12_check_asset(const tal_t *ctx,
+			       const struct chainparams *chain,
+			       const u8 *offer_asset)
+{
+	/* Elsewhere it is an unknown odd field, whatever it holds. */
+	if (!chain || !chain->has_anchor_header)
+		return NULL;
+
+	if (!offer_asset)
+		return tal_fmt(ctx, "offer_asset: missing: on %s it must name"
+			       " the asset to be paid in",
+			       chain->network_name);
+	if (tal_bytelen(offer_asset) != BOLT12_ASSET_LEN)
+		return tal_fmt(ctx, "offer_asset: expected %d bytes, got %zu",
+			       BOLT12_ASSET_LEN, tal_bytelen(offer_asset));
+	return NULL;
+}
+
+/* SEQUENTIA: the chain whose rule for `offer_asset` applies: the one the
+ * caller is on, else a Sequentia chain the fields themselves name (chains
+ * NULL means bitcoin, as above). */
+static const struct chainparams *
+asset_rule_chain(const struct chainparams *must_be_chain,
+		 const struct bitcoin_blkid *chains, size_t num_chains)
+{
+	if (must_be_chain)
+		return must_be_chain;
+
+	if (!chains)
+		return NULL;
+
+	for (size_t i = 0; i < num_chains; i++) {
+		const struct chainparams *c = chainparams_by_chainhash(&chains[i]);
+		if (c && c->has_anchor_header)
+			return c;
+	}
+	return NULL;
+}
+
 bool bolt12_check_signature(const struct tlv_field *fields,
 			    const char *messagename,
 			    const char *fieldname,
@@ -217,6 +270,15 @@ struct tlv_offer *offer_decode(const tal_t *ctx,
 				badf->numtype);
 		return tal_free(offer);
 	}
+
+	/* SEQUENTIA: an offer on a Sequentia network names its asset. */
+	*fail = bolt12_check_asset(ctx,
+				   asset_rule_chain(must_be_chain,
+						    offer->offer_chains,
+						    tal_count(offer->offer_chains)),
+				   offer->offer_asset);
+	if (*fail)
+		return tal_free(offer);
 
 	/* BOLT #12:
 	 *
@@ -369,6 +431,14 @@ struct tlv_invoice_request *invrequest_decode(const tal_t *ctx,
 		return tal_free(invrequest);
 	}
 
+	/* SEQUENTIA: so does an invoice request, with an offer or without. */
+	*fail = bolt12_check_asset(ctx,
+				   asset_rule_chain(must_be_chain,
+						    invrequest->invreq_chain, 1),
+				   invrequest->offer_asset);
+	if (*fail)
+		return tal_free(invrequest);
+
 	/* BOLT #12:
 	 *   - if `num_hops` is 0 in any `blinded_path` in `invreq_paths`:
 	 *     - MUST reject the invoice request.
@@ -430,6 +500,15 @@ struct tlv_invoice *invoice_decode_minimal(const tal_t *ctx,
 					 invoice->invoice_features,
 					 BOLT12_INVOICE_FEATURE,
 					 invoice->invreq_chain, 1);
+	if (*fail)
+		return tal_free(invoice);
+
+	/* SEQUENTIA: and so does an invoice, in the field it copied from
+	 * the invoice request: its amount is in that asset and no other. */
+	*fail = bolt12_check_asset(ctx,
+				   asset_rule_chain(must_be_chain,
+						    invoice->invreq_chain, 1),
+				   invoice->offer_asset);
 	if (*fail)
 		return tal_free(invoice);
 

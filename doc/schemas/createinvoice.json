@@ -17,7 +17,7 @@
       "invstring": {
         "type": "string",
         "description": [
-          "The bolt11/bolt12 invoice, but the final signature is ignored. Minimal sanity checks are done. On a Sequentia network a bolt11 invoice must name its asset (the `a` field), and the invoice is recorded as payable only in that asset."
+          "The bolt11/bolt12 invoice, but the final signature is ignored. Minimal sanity checks are done. On a Sequentia network the invoice must name its asset (a bolt11 invoice in its `a` field, a bolt12 invoice in its `offer_asset` field), and the invoice is recorded as payable only in that asset."
         ]
       },
       "label": {
@@ -176,6 +176,13 @@
         "type": "string",
         "description": [
           "The optional *invreq_payer_note* from invoice_request which created this invoice."
+        ]
+      },
+      "asset": {
+        "added": "v26.06",
+        "type": "hex",
+        "description": [
+          "On an asset-aware chain, the 32-byte display id of the asset this invoice is to be paid in, which it names."
         ]
       }
     },

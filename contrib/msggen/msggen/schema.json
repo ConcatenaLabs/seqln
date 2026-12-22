@@ -6637,7 +6637,7 @@
           "invstring": {
             "type": "string",
             "description": [
-              "The bolt11/bolt12 invoice, but the final signature is ignored. Minimal sanity checks are done. On a Sequentia network a bolt11 invoice must name its asset (the `a` field), and the invoice is recorded as payable only in that asset."
+              "The bolt11/bolt12 invoice, but the final signature is ignored. Minimal sanity checks are done. On a Sequentia network the invoice must name its asset (a bolt11 invoice in its `a` field, a bolt12 invoice in its `offer_asset` field), and the invoice is recorded as payable only in that asset."
             ]
           },
           "label": {
@@ -6796,6 +6796,13 @@
             "type": "string",
             "description": [
               "The optional *invreq_payer_note* from invoice_request which created this invoice."
+            ]
+          },
+          "asset": {
+            "added": "v26.06",
+            "type": "hex",
+            "description": [
+              "On an asset-aware chain, the 32-byte display id of the asset this invoice is to be paid in, which it names."
             ]
           }
         },
@@ -8359,6 +8366,13 @@
                     "The pubkey associated with the offer (can be a node id)."
                   ]
                 },
+                "offer_asset": {
+                  "added": "v26.06",
+                  "type": "hex",
+                  "description": [
+                    "On a Sequentia network, the 32-byte display id of the asset an invoice for this offer is to be paid in: the offer's amount is in thousandths of that asset's atoms. An offer on a Sequentia network without it does not decode."
+                  ]
+                },
                 "offer_recurrence": {
                   "type": "object",
                   "description": [
@@ -8745,6 +8759,13 @@
                     "Public key of the offering node (can be a node id)."
                   ]
                 },
+                "offer_asset": {
+                  "added": "v26.06",
+                  "type": "hex",
+                  "description": [
+                    "On a Sequentia network, the 32-byte display id of the asset the invoice is to be paid in: the offer's, or with no offer the asset the payer will pay in. An invoice request on a Sequentia network without it does not decode."
+                  ]
+                },
                 "offer_recurrence": {
                   "type": "object",
                   "description": [
@@ -9079,6 +9100,7 @@
                 "offer_quantity_max": {},
                 "offer_paths": {},
                 "offer_issuer_id": {},
+                "offer_asset": {},
                 "offer_recurrence": {},
                 "invreq_metadata": {},
                 "invreq_payer_id": {},
@@ -9375,6 +9397,13 @@
                   "added": "v24.08",
                   "description": [
                     "Public key of the offering node (can be a node id)."
+                  ]
+                },
+                "offer_asset": {
+                  "added": "v26.06",
+                  "type": "hex",
+                  "description": [
+                    "On a Sequentia network, the 32-byte display id of the asset the invoice is to be paid in, copied from the invoice request under the invoice's signature: the amounts are in thousandths of that asset's atoms. An invoice on a Sequentia network without it does not decode."
                   ]
                 },
                 "offer_recurrence": {
@@ -9904,6 +9933,7 @@
                 "offer_paths": {},
                 "offer_node_id": {},
                 "offer_issuer_id": {},
+                "offer_asset": {},
                 "offer_recurrence": {},
                 "invreq_metadata": {},
                 "invreq_payer_id": {},
@@ -17726,6 +17756,13 @@
               "Indicates that the `invoice_request` is only valid once; we may attempt multiple payments, but as soon as one is successful no more invoices are accepted (i.e. only one person can take the money)."
             ],
             "default": "True"
+          },
+          "asset": {
+            "added": "v26.06",
+            "type": "hex",
+            "description": [
+              "On a Sequentia network, the 32-byte display id of the asset this node will pay the invoice in: *amount* is in thousandths of that asset's atoms. The invoice request carries it in its `offer_asset` field, and an invoice sent for it must name the same asset. The default is the asset of this node's channels when they all hold one; a node with channels in several assets, or none, must name it. On any other network an invoice request names no asset, and this is refused."
+            ]
           }
         }
       },
@@ -29627,6 +29664,13 @@
             ],
             "default": "The `payment-fronting-node` configuration setting"
           },
+          "asset": {
+            "added": "v26.06",
+            "type": "hex",
+            "description": [
+              "On a Sequentia network, the 32-byte display id of the asset invoices for this offer are to be paid in: *amount* is in thousandths of that asset's atoms. The offer carries it in its `offer_asset` field, which each invoice copies under its signature; a payer reads it from there, and an HTLC arriving on a channel in any other asset is refused. The default is the asset of this node's channels when they all hold one; a node with channels in several assets, or none, must name it. On any other network an offer names no asset, and this is refused."
+            ]
+          },
           "dev_paths": {
             "hidden": true
           }
@@ -31010,7 +31054,7 @@
             "added": "v26.06",
             "type": "hex",
             "description": [
-              "On an asset-aware chain, the 32-byte display id of the asset to pay in: only channels in that asset are used, and the invoice amount is read in its atoms. On a Sequentia network a BOLT11 invoice names its asset (its `a` field) and the payment is in that asset: `asset` may repeat it, and a different one is refused. For a BOLT12 invoice, which names none, the default is the asset of this node's channels when they all hold one; a node with channels in several assets must name it. A payment in an asset this node has no open channel in is refused before any HTLC is offered, naming the asset and the channels looked at."
+              "On an asset-aware chain, the 32-byte display id of the asset to pay in: only channels in that asset are used, and the invoice amount is read in its atoms. On a Sequentia network an invoice names its asset (a BOLT11 invoice in its `a` field, a BOLT12 invoice in its `offer_asset` field) and the payment is in that asset: `asset` may repeat it, and a different one is refused. A payment in an asset this node has no open channel in is refused before any HTLC is offered, naming the asset and the channels looked at."
             ]
           }
         }
@@ -33181,6 +33225,13 @@
               "1-based index indicating order this invoice was changed (only present if it has changed since creation)."
             ]
           },
+          "asset": {
+            "added": "v26.06",
+            "type": "hex",
+            "description": [
+              "On an asset-aware chain, the 32-byte display id of the asset this invoice is to be paid in, which it names: on a Sequentia network, the asset the invoice request named."
+            ]
+          },
           "amount_received_msat": {},
           "paid_at": {},
           "pay_index": {},
@@ -33218,6 +33269,7 @@
                 "expires_at": {},
                 "created_index": {},
                 "updated_index": {},
+                "asset": {},
                 "pay_index": {
                   "type": "u64",
                   "description": [

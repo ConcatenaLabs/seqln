@@ -505,6 +505,7 @@ impl From<responses::CreateinvoiceResponse> for pb::CreateinvoiceResponse {
         Self {
             amount_msat: c.amount_msat.map(|f| f.into()), // Rule #2 for type msat?
             amount_received_msat: c.amount_received_msat.map(|f| f.into()), // Rule #2 for type msat?
+            asset: c.asset.map(|v| hex::decode(v).unwrap()), // Rule #2 for type hex?
             bolt11: c.bolt11, // Rule #2 for type string?
             bolt12: c.bolt12, // Rule #2 for type string?
             created_index: c.created_index, // Rule #2 for type u64
@@ -1829,6 +1830,7 @@ impl From<responses::DecodeResponse> for pb::DecodeResponse {
             offer_absolute_expiry: c.offer_absolute_expiry, // Rule #2 for type u64?
             offer_amount: c.offer_amount, // Rule #2 for type u64?
             offer_amount_msat: c.offer_amount_msat.map(|f| f.into()), // Rule #2 for type msat?
+            offer_asset: c.offer_asset.map(|v| hex::decode(v).unwrap()), // Rule #2 for type hex?
             // Field: Decode.offer_chains[]
             offer_chains: c.offer_chains.map(|arr| arr.into_iter().map(|i| <Sha256 as AsRef<[u8]>>::as_ref(&i).to_vec()).collect()).unwrap_or(vec![]), // Rule #3
             offer_currency: c.offer_currency, // Rule #2 for type string?
@@ -2766,6 +2768,7 @@ impl From<responses::SendinvoiceResponse> for pb::SendinvoiceResponse {
         Self {
             amount_msat: c.amount_msat.map(|f| f.into()), // Rule #2 for type msat?
             amount_received_msat: c.amount_received_msat.map(|f| f.into()), // Rule #2 for type msat?
+            asset: c.asset.map(|v| hex::decode(v).unwrap()), // Rule #2 for type hex?
             bolt12: c.bolt12, // Rule #2 for type string?
             created_index: c.created_index, // Rule #2 for type u64
             description: c.description, // Rule #2 for type string
@@ -5708,6 +5711,7 @@ impl From<requests::InvoicerequestRequest> for pb::InvoicerequestRequest {
         Self {
             absolute_expiry: c.absolute_expiry, // Rule #2 for type u64?
             amount: Some(c.amount.into()), // Rule #2 for type msat
+            asset: c.asset.map(|v| hex::decode(v).unwrap()), // Rule #2 for type hex?
             description: c.description, // Rule #2 for type string
             issuer: c.issuer, // Rule #2 for type string?
             label: c.label, // Rule #2 for type string?
@@ -6458,6 +6462,7 @@ impl From<requests::OfferRequest> for pb::OfferRequest {
         Self {
             absolute_expiry: c.absolute_expiry, // Rule #2 for type u64?
             amount: c.amount, // Rule #2 for type string
+            asset: c.asset.map(|v| hex::decode(v).unwrap()), // Rule #2 for type hex?
             description: c.description, // Rule #2 for type string?
             // Field: Offer.fronting_nodes[]
             fronting_nodes: c.fronting_nodes.map(|arr| arr.into_iter().map(|i| i.serialize().to_vec()).collect()).unwrap_or(vec![]), // Rule #3
@@ -7893,6 +7898,7 @@ impl From<pb::InvoicerequestRequest> for requests::InvoicerequestRequest {
         Self {
             absolute_expiry: c.absolute_expiry, // Rule #1 for type u64?
             amount: c.amount.unwrap().into(), // Rule #1 for type msat
+            asset: c.asset.map(|v| hex::encode(v)), // Rule #1 for type hex?
             description: c.description, // Rule #1 for type string
             issuer: c.issuer, // Rule #1 for type string?
             label: c.label, // Rule #1 for type string?
@@ -8592,6 +8598,7 @@ impl From<pb::OfferRequest> for requests::OfferRequest {
         Self {
             absolute_expiry: c.absolute_expiry, // Rule #1 for type u64?
             amount: c.amount, // Rule #1 for type string
+            asset: c.asset.map(|v| hex::encode(v)), // Rule #1 for type hex?
             description: c.description, // Rule #1 for type string?
             fronting_nodes: Some(c.fronting_nodes.into_iter().map(|s| PublicKey::from_slice(&s).unwrap()).collect()), // Rule #4
             issuer: c.issuer, // Rule #1 for type string?
