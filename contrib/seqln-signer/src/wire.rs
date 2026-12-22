@@ -446,15 +446,15 @@ fn parse_elements_tx_span(d: &[u8]) -> Option<(ElementsTx, usize)> {
     p += 1;
 
     let nin = read_compact(d, &mut p)? as usize;
-    let mut inputs = Vec::with_capacity(nin);
+    let mut inputs = Vec::with_capacity(nin.min(1024));
     for _ in 0..nin {
         let txhash: [u8; 32] = d.get(p..p + 32)?.try_into().ok()?;
         p += 32;
         let index = u32::from_le_bytes(d.get(p..p + 4)?.try_into().ok()?);
         p += 4;
         let slen = read_compact(d, &mut p)? as usize; // scriptSig
-        p += slen;
-        let sequence = u32::from_le_bytes(d.get(p..p + 4)?.try_into().ok()?);
+        p = p.checked_add(slen)?;
+        let sequence = u32::from_le_bytes(d.get(p..p.checked_add(4)?)?.try_into().ok()?);
         p += 4;
         let is_issuance = (index & WALLY_TX_ISSUANCE_FLAG) != 0;
         let is_pegin = (index & WALLY_TX_PEGIN_FLAG) != 0;
@@ -483,13 +483,13 @@ fn parse_elements_tx_span(d: &[u8]) -> Option<(ElementsTx, usize)> {
     }
 
     let nout = read_compact(d, &mut p)? as usize;
-    let mut outputs = Vec::with_capacity(nout);
+    let mut outputs = Vec::with_capacity(nout.min(1024));
     for _ in 0..nout {
         let asset = commit_field(d, &mut p, false)?.to_vec();
         let value = commit_field(d, &mut p, true)?.to_vec();
         let nonce = commit_field(d, &mut p, false)?.to_vec();
         let slen = read_compact(d, &mut p)? as usize;
-        let script = d.get(p..p + slen)?.to_vec();
+        let script = d.get(p..p.checked_add(slen)?)?.to_vec();
         p += slen;
         outputs.push(TxOutput {
             asset,
@@ -499,7 +499,7 @@ fn parse_elements_tx_span(d: &[u8]) -> Option<(ElementsTx, usize)> {
         });
     }
 
-    let locktime = u32::from_le_bytes(d.get(p..p + 4)?.try_into().ok()?);
+    let locktime = u32::from_le_bytes(d.get(p..p.checked_add(4)?)?.try_into().ok()?);
     Some((
         ElementsTx {
             version,
@@ -931,22 +931,56 @@ fn psbt_witness_utxo_raw(psbt: &[u8], input_index: usize) -> Option<&[u8]> {
 /// Within one input map, return the raw value bytes of `PSBT_IN_WITNESS_UTXO`
 /// (key `0x01`), or None if absent.
 fn find_witness_utxo_raw<'a>(d: &'a [u8], p: &mut usize) -> Option<&'a [u8]> {
+    find_input_field_raw(d, p, 0x01)
+}
+
+/// Within one input map, return the raw value bytes of the field whose key
+/// is the single byte `keytype`, or None if absent.
+fn find_input_field_raw<'a>(d: &'a [u8], p: &mut usize, keytype: u8) -> Option<&'a [u8]> {
     let mut result = None;
     loop {
         let keylen = read_compact(d, p)? as usize;
         if keylen == 0 {
             break;
         }
-        let key = d.get(*p..*p + keylen)?;
+        let key = d.get(*p..p.checked_add(keylen)?)?;
         *p += keylen;
         let vallen = read_compact(d, p)? as usize;
-        let val = d.get(*p..*p + vallen)?;
+        let val = d.get(*p..p.checked_add(vallen)?)?;
         *p += vallen;
-        if keylen == 1 && key[0] == 0x01 {
+        if keylen == 1 && key[0] == keytype {
             result = Some(val);
         }
     }
     result
+}
+
+/// The raw `PSBT_IN_NON_WITNESS_UTXO` (key `0x00`) of input `input_index`,
+/// when the PSBT carries it: the whole transaction that made the coin the
+/// input spends. Unlike the witness_utxo, which is the sender's word, it can
+/// be held to the outpoint: its hash must be the outpoint's txid
+/// ([`prev_output`]).
+pub fn psbt_input_prev_tx(psbt: &[u8], input_index: usize) -> Option<&[u8]> {
+    if psbt.len() < 5 {
+        return None;
+    }
+    let mut p = 5usize; // skip magic "psbt\xff" / "pset\xff"
+    skip_psbt_map(psbt, &mut p)?; // global map
+    for _ in 0..input_index {
+        skip_psbt_map(psbt, &mut p)?;
+    }
+    find_input_field_raw(psbt, &mut p, 0x00)
+}
+
+/// Output `vout` of the linearized transaction `prev`, if `prev` is the
+/// transaction `txid` (internal byte order): what the outpoint `txid:vout`
+/// holds, on the chain's own word, since a txid commits to every output.
+pub fn prev_output(prev: &[u8], network: Network, txid: &[u8; 32], vout: u32) -> Option<TxOutput> {
+    let (tx, id) = parse_tx_with_txid(prev, network)?;
+    if id != *txid {
+        return None;
+    }
+    tx.outputs.into_iter().nth(vout as usize)
 }
 
 /// Skip one PSBT key-value map (terminated by a zero-length key).

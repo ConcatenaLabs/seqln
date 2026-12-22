@@ -252,18 +252,33 @@ pub struct ChannelState {
     pub option_credit: bool,
     /// The latest note the provider signed this device's side (the highest
     /// credit), checked against the channel's credit key when it arrived
-    /// (HSMD_CREDIT_NOTE). Every commitment must leave the provider's
-    /// output able to pay it, and a mutual close must pay it.
+    /// (HSMD_CREDIT_NOTE), with or without its payment's preimage. Every
+    /// commitment must leave the provider's output able to pay it, and a
+    /// mutual close must pay it.
     pub credit: Option<CreditNote>,
+    /// The highest note whose preimage this device holds: the one it can
+    /// claim on chain, since a note is enforceable only with its preimage.
+    /// It is `credit` itself once that note's preimage is known. Kept apart
+    /// so that a higher note with no preimage, which the provider may never
+    /// release, cannot take its place; only a higher note that carries its
+    /// own preimage does.
+    pub credit_enforceable: Option<CreditNote>,
     /// `option_seq_symmetric`: the channel's commitments are states of the
     /// symmetric type (`crate::sym`), signed by update signatures, and
     /// nothing on it is ever punished.
     pub option_sym: bool,
-    /// `option_seq_symmetric_lanes`: the channel's further lanes, one per
-    /// asset beside its own, each its own output of the funding transaction
-    /// to the same 2-of-2. Learnt from the first request that names them (a
-    /// lane's kickoff, which also gives its output, or a state) and never
-    /// replaced: a later request naming other lanes is refused.
+    /// `option_seq_symmetric_lanes`, as `setup_channel` named the channel's
+    /// type: a channel of several assets, whose every state names each
+    /// lane's settlement (SIGN_SYM_LANES_STATE). `None` for a record that
+    /// has seen no `setup_channel` naming it (a store older than version 18,
+    /// or a channel armed from the node's data): it takes the type from the
+    /// first one, unless it already holds lanes ([`Self::is_lanes`]).
+    pub option_sym_lanes: Option<bool>,
+    /// The channel's further lanes, one per asset beside its own, each its
+    /// own output of the funding transaction to the same 2-of-2. Learnt from
+    /// the first request that names them (a lane's kickoff, which also gives
+    /// its output, or a state) and never replaced: a later request naming
+    /// other lanes is refused.
     pub lanes: Vec<Lane>,
     /// `option_seq_symmetric_clock`: the symmetric type with its settle
     /// clock (`crate::sym::Clock`): KO and every state output hold one atom
@@ -287,8 +302,17 @@ pub struct ChannelState {
     /// device signs that one transaction again (channeld re-sends a
     /// commitment the peer did not acknowledge) and no other: a second
     /// commitment under a number the peer already holds a signature for
-    /// could never be revoked. `None` for a store from before it was kept.
+    /// could never be revoked. On a symmetric channel it is the peer's
+    /// latest state: its commitment number and the message the device
+    /// signed for it (`sym::Channel::upd_msg`), which names the state's
+    /// number and its whole settlement. `None` for a store from before it
+    /// was kept.
     pub remote_signed: Option<(u64, [u8; 32])>,
+    /// The latest of OUR states this device signed on a symmetric channel,
+    /// as `remote_signed` holds the peer's: its commitment number and the
+    /// message signed. Under a number the device signs one state, on either
+    /// side: two states of one number cannot replace each other on chain.
+    pub local_signed: Option<(u64, [u8; 32])>,
     /// The device signed a mutual close of this channel (SIGN_MUTUAL_CLOSE_TX,
     /// or the closing transaction under SIGN_COMMITMENT_TX). With
     /// `broadcast_from`, it is what lets FORGET_CHANNEL retire the channel.
@@ -424,12 +448,16 @@ impl ChannelState {
         }
         self.peer_reached_reserve |= old.peer_reached_reserve;
         self.option_credit |= old.option_credit;
-        if let Some(n) = old.credit {
+        for n in [old.credit, old.credit_enforceable].into_iter().flatten() {
             self.learn_credit(n);
         }
-        // The lanes are learnt once and never replaced.
+        // The lanes are learnt once and never replaced, and so is the type
+        // that says the channel has them.
         if self.lanes.is_empty() {
             self.lanes = old.lanes.clone();
+        }
+        if self.option_sym_lanes.is_none() {
+            self.option_sym_lanes = old.option_sym_lanes;
         }
         // So are the settle clock's issuer and its checked seed.
         if self.clock_issuer.is_none() {
@@ -445,10 +473,12 @@ impl ChannelState {
         };
         // So do the peer's commitment the device signed last, a close it
         // signed, and the channel's end.
-        self.remote_signed = match (self.remote_signed, old.remote_signed) {
+        let later = |a: Option<(u64, [u8; 32])>, b: Option<(u64, [u8; 32])>| match (a, b) {
             (Some(a), Some(b)) => Some(if b.0 > a.0 { b } else { a }),
             (a, b) => a.or(b),
         };
+        self.remote_signed = later(self.remote_signed, old.remote_signed);
+        self.local_signed = later(self.local_signed, old.local_signed);
         self.close_signed |= old.close_signed;
         self.closed |= old.closed;
     }
@@ -468,13 +498,29 @@ impl ChannelState {
             && !self.predates_validation
             && !self.peer_reached_reserve
             && self.credit.is_none()
+            && self.credit_enforceable.is_none()
             && self.lanes.is_empty()
             && self.clock_issuer.is_none()
             && self.clock_seed.is_none()
             && self.broadcast_from.is_none()
             && self.remote_signed.is_none()
+            && self.local_signed.is_none()
             && !self.close_signed
             && !self.closed
+    }
+
+    /// Whether the channel holds several assets: `setup_channel` named the
+    /// type, or the device already holds lanes of it. Once true it stays so
+    /// (the type is fixed at funding and lanes are never dropped), and from
+    /// then on only a state that settles every lane is signed.
+    pub fn is_lanes(&self) -> bool {
+        self.option_sym_lanes == Some(true) || !self.lanes.is_empty()
+    }
+
+    /// Whether the device knows if the channel holds several assets: the
+    /// type was recorded, or lanes were.
+    fn lanes_type_known(&self) -> bool {
+        self.option_sym_lanes.is_some() || !self.lanes.is_empty()
     }
 
     /// The first parameter of a `setup_channel` (`new`) that differs from
@@ -483,10 +529,13 @@ impl ChannelState {
     /// two delays, the peer's keys and the channel type. A record that has
     /// seen no `setup_channel` (armed from the node's data, or from a
     /// version-1 store: its opener is unknown) takes the opener and the
-    /// symmetric type from the first one.
+    /// symmetric type from the first one. Whether the channel holds several
+    /// assets is part of its type: a record that knows (it recorded the
+    /// type, or holds lanes) keeps its answer, so a channel of several
+    /// assets is never set up again as a channel of one.
     pub fn parameter_conflict(&self, new: &ChannelState) -> Option<&'static str> {
         let armed = self.is_outbound.is_none();
-        let checks: [(bool, &'static str); 15] = [
+        let checks: [(bool, &'static str); 16] = [
             (self.funding_txid != new.funding_txid || self.funding_txout != new.funding_txout, "funding outpoint"),
             (self.funding_sats != new.funding_sats, "funding amount"),
             (!armed && self.is_outbound != new.is_outbound, "opener"),
@@ -503,31 +552,62 @@ impl ChannelState {
              "channel type (taproot covenant, credit)"),
             (!armed && self.option_sym != new.option_sym, "channel type (symmetric)"),
             (!armed && self.option_sym_clock != new.option_sym_clock, "channel type (settle clock)"),
+            (self.lanes_type_known() && self.is_lanes() != new.is_lanes(), "channel type (several assets)"),
         ];
         checks.iter().find(|(differs, _)| *differs).map(|(_, what)| *what)
     }
 }
 
 impl ChannelState {
-    /// Keep `n` if it is the latest note: a higher credit than the one held,
-    /// or the one held with its preimage now known. Notes are cumulative, so
-    /// a lower one adds nothing. Returns whether the record changed.
+    /// Take in a note the provider signed (already checked against the
+    /// credit key). Notes are cumulative, so a lower one adds nothing to a
+    /// higher one of its kind, and the device keeps two:
+    ///
+    ///  * `credit`, the highest note: `n` replaces it when it credits more,
+    ///    and gives it its preimage when it is that same note with the
+    ///    preimage now known;
+    ///  * `credit_enforceable`, the highest note with its preimage: `n`
+    ///    replaces it only when it carries a preimage and credits more.
+    ///
+    /// A note with no preimage therefore never displaces one that has its
+    /// own: the first may never become claimable, the second already is.
+    /// Returns whether the record changed.
     pub fn learn_credit(&mut self, n: CreditNote) -> bool {
+        let mut changed = false;
         match &mut self.credit {
-            Some(held) if held.credit > n.credit => false,
+            Some(held) if held.credit > n.credit => {}
             Some(held) if held.credit == n.credit => {
                 if held.preimage.is_none() && n.preimage.is_some() && held.payment_hash == n.payment_hash {
                     held.preimage = n.preimage;
-                    true
-                } else {
-                    false
+                    changed = true;
                 }
             }
             _ => {
                 self.credit = Some(n);
-                true
+                changed = true;
             }
         }
+        // The highest note may have just gained its preimage, or `n` may be
+        // a lower note that has one.
+        for with_preimage in [self.credit, Some(n)].into_iter().flatten().filter(|c| c.preimage.is_some()) {
+            if self.credit_enforceable.map_or(true, |e| with_preimage.credit > e.credit) {
+                self.credit_enforceable = Some(with_preimage);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// The notes to keep a copy of: the highest, and the highest with its
+    /// preimage when that is another note.
+    pub fn credit_notes(&self) -> Vec<CreditNote> {
+        let mut v: Vec<CreditNote> = self.credit.into_iter().collect();
+        if let Some(e) = self.credit_enforceable {
+            if self.credit != Some(e) {
+                v.push(e);
+            }
+        }
+        v
     }
 }
 
@@ -760,11 +840,16 @@ pub const CHSTORE_MAGIC: [u8; 4] = *b"SQCH";
 /// signed a mutual close of the channel (1 byte) and whether the channel is
 /// closed and forgotten (1 byte); and the anchors byte of the fixed part
 /// names the anchor type (0 none, 1 zero-fee HTLC transactions, 2 the
-/// deprecated type), where before it was 1 for either.
+/// deprecated type), where before it was 1 for either. Version 18 adds,
+/// after that, whether the channel type is `option_seq_symmetric_lanes`
+/// (0 not recorded, 1 no, 2 yes), the latest of our symmetric states the
+/// device signed (flag(1), then number(8) and message(32) if set), and the
+/// highest credit note whose preimage it holds (flag(1), then the note as
+/// version 11 encodes one).
 /// Versions 1 to 9 still import (the fields they lack unknown); each channel of a store older
 /// than version 6, written by a device that validated nothing, predates
 /// validation.
-pub const CHSTORE_VERSION: u8 = 17;
+pub const CHSTORE_VERSION: u8 = 18;
 
 /// The first store version a validating device wrote.
 pub const CHSTORE_FIRST_VALIDATING: u8 = 6;
@@ -857,6 +942,39 @@ fn push_ledger(out: &mut Vec<u8>, l: &Ledger) {
     }
 }
 
+/// flag(1) then, when present, credit(8) payment hash(32) signature(64)
+/// preimage flag(1) [preimage(32)].
+fn push_opt_note(out: &mut Vec<u8>, note: &Option<CreditNote>) {
+    match note {
+        None => out.push(0),
+        Some(n) => {
+            out.push(1);
+            out.extend_from_slice(&n.credit.to_le_bytes());
+            out.extend_from_slice(&n.payment_hash);
+            out.extend_from_slice(&n.sig);
+            match n.preimage {
+                None => out.push(0),
+                Some(p) => {
+                    out.push(1);
+                    out.extend_from_slice(&p);
+                }
+            }
+        }
+    }
+}
+
+/// flag(1) then, when present, number(8) and a 32-byte id.
+fn push_opt_signed(out: &mut Vec<u8>, v: Option<(u64, [u8; 32])>) {
+    match v {
+        None => out.push(0),
+        Some((n, id)) => {
+            out.push(1);
+            out.extend_from_slice(&n.to_le_bytes());
+            out.extend_from_slice(&id);
+        }
+    }
+}
+
 /// Encode the whole store (deterministically; no MAC — the dispatcher owns
 /// keying and appends it).
 pub fn encode_channel_store(store: &ChannelStore) -> Vec<u8> {
@@ -912,22 +1030,7 @@ pub fn encode_channel_store(store: &ChannelStore) -> Vec<u8> {
         out.push(st.peer_reached_reserve as u8);
         out.push(st.option_tcov as u8);
         out.push(st.option_credit as u8);
-        match &st.credit {
-            None => out.push(0),
-            Some(n) => {
-                out.push(1);
-                out.extend_from_slice(&n.credit.to_le_bytes());
-                out.extend_from_slice(&n.payment_hash);
-                out.extend_from_slice(&n.sig);
-                match n.preimage {
-                    None => out.push(0),
-                    Some(p) => {
-                        out.push(1);
-                        out.extend_from_slice(&p);
-                    }
-                }
-            }
-        }
+        push_opt_note(&mut out, &st.credit);
         out.push(st.option_sym as u8);
         out.push(st.lanes.len() as u8);
         for l in &st.lanes {
@@ -965,16 +1068,12 @@ pub fn encode_channel_store(store: &ChannelStore) -> Vec<u8> {
                 out.extend_from_slice(&n.to_le_bytes());
             }
         }
-        match st.remote_signed {
-            None => out.push(0),
-            Some((n, txid)) => {
-                out.push(1);
-                out.extend_from_slice(&n.to_le_bytes());
-                out.extend_from_slice(&txid);
-            }
-        }
+        push_opt_signed(&mut out, st.remote_signed);
         out.push(st.close_signed as u8);
         out.push(st.closed as u8);
+        push_opt_bool(&mut out, st.option_sym_lanes);
+        push_opt_signed(&mut out, st.local_signed);
+        push_opt_note(&mut out, &st.credit_enforceable);
     }
     push_ledger(&mut out, &store.ledger);
     out.extend_from_slice(&(store.close_txids.len() as u16).to_le_bytes());
@@ -1026,6 +1125,33 @@ impl<'a> StoreReader<'a> {
     }
     fn u64(&mut self) -> Result<u64, String> {
         Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+    fn opt_note(&mut self) -> Result<Option<CreditNote>, String> {
+        match self.u8()? {
+            0 => Ok(None),
+            1 => {
+                let credit = self.u64()?;
+                let payment_hash = self.take(32)?.try_into().unwrap();
+                let sig = self.take(64)?.try_into().unwrap();
+                let preimage = match self.u8()? {
+                    0 => None,
+                    1 => Some(self.take(32)?.try_into().unwrap()),
+                    v => return Err(format!("bad preimage flag {v} in channel-store blob")),
+                };
+                Ok(Some(CreditNote { credit, payment_hash, sig, preimage }))
+            }
+            v => Err(format!("bad credit-note flag {v} in channel-store blob")),
+        }
+    }
+    fn opt_signed(&mut self, what: &str) -> Result<Option<(u64, [u8; 32])>, String> {
+        match self.u8()? {
+            0 => Ok(None),
+            1 => {
+                let n = self.u64()?;
+                Ok(Some((n, self.take(32)?.try_into().unwrap())))
+            }
+            v => Err(format!("bad {what} flag {v} in channel-store blob")),
+        }
     }
     fn u16(&mut self) -> Result<u16, String> {
         Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
@@ -1153,12 +1279,15 @@ pub fn decode_channel_store(bytes: &[u8]) -> Result<DecodedStore, String> {
             option_credit: false,
             option_sym: false,
             credit: None,
+            credit_enforceable: None,
+            option_sym_lanes: None,
             lanes: Vec::new(),
             option_sym_clock: false,
             clock_issuer: None,
             clock_seed: None,
             broadcast_from: None,
             remote_signed: None,
+            local_signed: None,
             close_signed: false,
             closed: false,
         };
@@ -1232,21 +1361,10 @@ pub fn decode_channel_store(bytes: &[u8]) -> Result<DecodedStore, String> {
                 1 => true,
                 v => return Err(format!("bad credit flag {v} in channel-store blob")),
             };
-            st.credit = match r.u8()? {
-                0 => None,
-                1 => {
-                    let credit = u64::from_le_bytes(r.take(8)?.try_into().unwrap());
-                    let payment_hash = r.take(32)?.try_into().unwrap();
-                    let sig = r.take(64)?.try_into().unwrap();
-                    let preimage = match r.u8()? {
-                        0 => None,
-                        1 => Some(r.take(32)?.try_into().unwrap()),
-                        v => return Err(format!("bad preimage flag {v} in channel-store blob")),
-                    };
-                    Some(CreditNote { credit, payment_hash, sig, preimage })
-                }
-                v => return Err(format!("bad credit-note flag {v} in channel-store blob")),
-            };
+            st.credit = r.opt_note()?;
+            // A store from before the two were kept apart held one note:
+            // it is the enforceable one too when it has its preimage.
+            st.credit_enforceable = st.credit.filter(|n| n.preimage.is_some());
         }
         if version >= 12 {
             st.option_sym = match r.u8()? {
@@ -1301,14 +1419,7 @@ pub fn decode_channel_store(bytes: &[u8]) -> Result<DecodedStore, String> {
             };
         }
         if version >= 17 {
-            st.remote_signed = match r.u8()? {
-                0 => None,
-                1 => {
-                    let n = r.u64()?;
-                    Some((n, r.take(32)?.try_into().unwrap()))
-                }
-                v => return Err(format!("bad signed-commitment flag {v} in channel-store blob")),
-            };
+            st.remote_signed = r.opt_signed("signed-commitment")?;
             let mut flag = |what: &str| match r.u8() {
                 Ok(0) => Ok(false),
                 Ok(1) => Ok(true),
@@ -1317,6 +1428,11 @@ pub fn decode_channel_store(bytes: &[u8]) -> Result<DecodedStore, String> {
             };
             st.close_signed = flag("close-signed")?;
             st.closed = flag("closed")?;
+        }
+        if version >= 18 {
+            st.option_sym_lanes = r.opt_bool()?;
+            st.local_signed = r.opt_signed("signed-state")?;
+            st.credit_enforceable = r.opt_note()?;
         }
         out.push(((node_id, dbid), st));
     }
@@ -1400,6 +1516,19 @@ pub fn channel_type_has_sym_clock(features: &[u8]) -> bool {
         (features[features.len() - 1 - byte_from_end] >> (n % 8)) & 1 == 1
     };
     bit(180) || bit(181)
+}
+
+/// Whether a channel_type names the symmetric type of several assets (bit
+/// 184/185), whose states settle every lane.
+pub fn channel_type_has_sym_lanes(features: &[u8]) -> bool {
+    let bit = |n: usize| -> bool {
+        let byte_from_end = n / 8;
+        if byte_from_end >= features.len() {
+            return false;
+        }
+        (features[features.len() - 1 - byte_from_end] >> (n % 8)) & 1 == 1
+    };
+    bit(184) || bit(185)
 }
 
 /// Whether a channel_type names the symmetric channel type (bit 178/179).

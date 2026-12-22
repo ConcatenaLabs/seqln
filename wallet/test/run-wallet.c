@@ -2087,6 +2087,157 @@ static bool test_payment_crud(struct lightningd *ld, const tal_t *ctx, bool bip8
 	return true;
 }
 
+/* The fee coin of a channel output's spend, which hsmd signs beside outputs
+ * the wallet does not own (SIGN_HTLC_TX_MINGLE), carries the transaction
+ * that made it on Elements too, where psbt_using_utxos() leaves it off:
+ * that is how the signer learns the coin's asset. */
+static bool check_psbt_fee_coin_prevtxs(struct lightningd *ld,
+					const tal_t *ctx, bool bip86)
+{
+	struct wallet *w = create_test_wallet(ld, ctx, bip86);
+	u8 gold[33], silv[33], *spk, *lane_spk, *other_spk, *wire, **wit;
+	struct bitcoin_outpoint spent, lane;
+	struct bitcoin_tx *made;
+	struct bitcoin_txid txid, got;
+	struct utxo *coin, *stray, **coins;
+	struct wally_psbt *psbt, *sent;
+	const struct wally_tx *prev, *before;
+	struct amount_asset held;
+	const u8 *cursor;
+	size_t max;
+
+	CHECK(w);
+	CHECK(chainparams->is_elements);
+	gold[0] = silv[0] = 0x01;
+	memset(gold + 1, 0x60, 32);
+	memset(silv + 1, 0x51, 32);
+	spk = tal_arr(ctx, u8, BITCOIN_SCRIPTPUBKEY_P2WPKH_LEN);
+	spk[0] = OP_0;
+	spk[1] = 20;
+	memset(spk + 2, 0x33, 20);
+	lane_spk = tal_arr(ctx, u8, BITCOIN_SCRIPTPUBKEY_P2WSH_LEN);
+	lane_spk[0] = OP_0;
+	lane_spk[1] = 32;
+	memset(lane_spk + 2, 0x44, 32);
+	other_spk = tal_dup_talarr(ctx, u8, lane_spk);
+	other_spk[2] = 0x55;
+
+	/* The transaction that made the coin, its output 1 in GOLD, as the
+	 * wallet keeps it (broadcast, not yet mined): witness and all. */
+	memset(&spent, 0x11, sizeof(spent));
+	spent.n = 0;
+	made = bitcoin_tx(ctx, chainparams, 1, 2, 0);
+	bitcoin_tx_add_input(made, &spent, BITCOIN_TX_RBF_SEQUENCE, NULL,
+			     AMOUNT_SAT(60000), spk, NULL);
+	bitcoin_tx_set_output_asset(made, silv);
+	bitcoin_tx_add_output(made, other_spk, NULL, AMOUNT_SAT(7));
+	bitcoin_tx_set_output_asset(made, gold);
+	bitcoin_tx_add_output(made, spk, NULL, AMOUNT_SAT(50000));
+	wit = tal_arr(NULL, u8 *, 2);
+	wit[0] = tal_arrz(wit, u8, 71);
+	wit[1] = tal_arrz(wit, u8, 33);
+	bitcoin_tx_input_set_witness(made, 0, take(wit));
+	bitcoin_txid(made, &txid);
+
+	db_begin_transaction(w->db);
+	wallet_transaction_add(w, made->wtx, 0, 0);
+	CHECK_MSG(!wallet_err, wallet_err);
+
+	coin = tal(ctx, struct utxo);
+	memset(coin, 0, sizeof(*coin));
+	coin->outpoint.txid = txid;
+	coin->outpoint.n = 1;
+	coin->amount = AMOUNT_SAT(50000);
+	coin->scriptPubkey = spk;
+	memcpy(coin->asset, gold, sizeof(coin->asset));
+	coins = tal_arr(ctx, struct utxo *, 1);
+	coins[0] = coin;
+
+	/* A lane's settle: the channel's SILV input, then the GOLD fee coin
+	 * as psbt_using_utxos() adds it on Elements, with only its
+	 * witness_utxo; the lane's settlement, the change and the fee. */
+	memset(&lane, 0x66, sizeof(lane));
+	lane.n = 0;
+	psbt = create_psbt(ctx, 0, 0, 0);
+	psbt_append_input(psbt, &lane, 0, NULL, NULL, NULL);
+	psbt_input_set_wit_utxo_asset(psbt, 0, lane_spk, AMOUNT_SAT(90000), silv);
+	psbt_append_input(psbt, &coin->outpoint, BITCOIN_TX_RBF_SEQUENCE,
+			  NULL, NULL, NULL);
+	psbt_input_set_wit_utxo_asset(psbt, 1, spk, coin->amount, gold);
+	psbt_append_output_asset(psbt, lane_spk, AMOUNT_SAT(90000), silv);
+	psbt_append_output_asset(psbt, spk, AMOUNT_SAT(49000), gold);
+	psbt_append_output_asset(psbt, NULL, AMOUNT_SAT(1000), gold);
+	CHECK(!psbt->inputs[1].utxo);
+
+	CHECK(wallet_psbt_add_prevtxs(w, psbt, coins));
+	/* The channel's input is not the wallet's: it gets nothing. */
+	CHECK(!psbt->inputs[0].utxo);
+	prev = psbt->inputs[1].utxo;
+	CHECK(prev);
+	wally_txid(prev, &got);
+	CHECK(bitcoin_txid_eq(&got, &txid));
+	CHECK(prev->num_outputs == 2);
+	CHECK(prev->outputs[1].asset_len == sizeof(gold)
+	      && memeq(prev->outputs[1].asset, prev->outputs[1].asset_len,
+		       gold, sizeof(gold)));
+	held = wally_tx_output_get_amount(&prev->outputs[1]);
+	CHECK(held.value == 50000);
+	/* Signing, finalizing and the fee still go by the witness_utxo. */
+	CHECK(amount_sat_eq(psbt_input_get_amount(psbt, 1), coin->amount));
+
+	/* As SIGN_HTLC_TX_MINGLE carries it to hsmd. */
+	wire = tal_arr(ctx, u8, 0);
+	towire_wally_psbt(&wire, psbt);
+	cursor = wire;
+	max = tal_count(wire);
+	sent = fromwire_wally_psbt(ctx, &cursor, &max);
+	CHECK(sent && cursor && max == 0);
+	CHECK(sent->num_inputs == 2);
+	CHECK(!sent->inputs[0].utxo);
+	CHECK(sent->inputs[1].utxo);
+	CHECK(sent->inputs[1].witness_utxo);
+	wally_txid(sent->inputs[1].utxo, &got);
+	CHECK(bitcoin_txid_eq(&got, &txid));
+	CHECK(memeq(sent->inputs[1].utxo->outputs[1].asset,
+		    sent->inputs[1].utxo->outputs[1].asset_len,
+		    gold, sizeof(gold)));
+	/* Without the witness, which its txid does not cover. */
+	CHECK(!sent->inputs[1].utxo->inputs[0].witness
+	      || sent->inputs[1].utxo->inputs[0].witness->num_items == 0);
+
+	/* A coin that already has one keeps it; one the wallet holds no
+	 * transaction for is reported, and left without. */
+	stray = tal(ctx, struct utxo);
+	memset(stray, 0, sizeof(*stray));
+	memset(&stray->outpoint.txid, 0x22, sizeof(stray->outpoint.txid));
+	stray->amount = AMOUNT_SAT(5000);
+	stray->scriptPubkey = spk;
+	memcpy(stray->asset, gold, sizeof(stray->asset));
+	psbt_append_input(psbt, &stray->outpoint, BITCOIN_TX_RBF_SEQUENCE,
+			  NULL, NULL, NULL);
+	psbt_input_set_wit_utxo_asset(psbt, 2, spk, stray->amount, gold);
+	tal_arr_expand(&coins, stray);
+	before = psbt->inputs[1].utxo;
+	CHECK(!wallet_psbt_add_prevtxs(w, psbt, coins));
+	CHECK(psbt->inputs[1].utxo == before);
+	CHECK(!psbt->inputs[2].utxo);
+
+	db_commit_transaction(w->db);
+	return true;
+}
+
+static bool test_psbt_fee_coin_prevtxs(struct lightningd *ld, const tal_t *ctx,
+				       bool bip86)
+{
+	const struct chainparams *was = chainparams;
+	bool ok;
+
+	chainparams = chainparams_for_network("sequentia-regtest");
+	ok = check_psbt_fee_coin_prevtxs(ld, ctx, bip86);
+	chainparams = was;
+	return ok;
+}
+
 static bool test_wallet_payment_status_enum(void)
 {
 	CHECK(PAYMENT_PENDING == 0);
@@ -2139,6 +2290,7 @@ int main(int argc, const char *argv[])
 			ok &= test_wallet_outputs(ld, tmpctx, bip86);
 			ok &= test_htlc_crud(ld, tmpctx, bip86);
 			ok &= test_payment_crud(ld, tmpctx, bip86);
+			ok &= test_psbt_fee_coin_prevtxs(ld, tmpctx, bip86);
 			ok &= test_wallet_payment_status_enum();
 		}
 	}

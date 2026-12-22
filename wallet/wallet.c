@@ -38,6 +38,7 @@
 #include <wallet/txfilter.h>
 #include <wallet/wallet.h>
 #include <wally_bip32.h>
+#include <wally_psbt.h>
 
 #define SQLITE_MAX_UINT 0x7FFFFFFFFFFFFFFF
 #define DIRECTION_INCOMING 0
@@ -5802,6 +5803,37 @@ struct bitcoin_tx *wallet_transaction_get(const tal_t *ctx, struct wallet *w,
 
 	tal_free(stmt);
 	return tx;
+}
+
+bool wallet_psbt_add_prevtxs(struct wallet *w, struct wally_psbt *psbt,
+			     struct utxo **utxos)
+{
+	bool all = true;
+
+	for (size_t i = 0; i < tal_count(utxos); i++) {
+		const struct bitcoin_outpoint *out = &utxos[i]->outpoint;
+
+		for (size_t j = 0; j < psbt->num_inputs; j++) {
+			struct bitcoin_tx *prev;
+
+			if (!wally_psbt_input_spends(&psbt->inputs[j], out))
+				continue;
+			if (psbt->inputs[j].utxo)
+				break;
+			prev = wallet_transaction_get(tmpctx, w, &out->txid);
+			if (!prev || out->n >= prev->wtx->num_outputs) {
+				log_unusual(w->log, "No transaction in the wallet"
+					    " for coin %s: its input carries"
+					    " no previous transaction",
+					    fmt_bitcoin_outpoint(tmpctx, out));
+				all = false;
+				break;
+			}
+			psbt_input_set_utxo(psbt, j, prev->wtx);
+			break;
+		}
+	}
+	return all;
 }
 
 u32 wallet_transaction_height(struct wallet *w, const struct bitcoin_txid *txid)

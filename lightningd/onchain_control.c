@@ -1229,7 +1229,9 @@ static bool consider_onchain_htlc_tx_rebroadcast(struct channel *channel,
 		return true;
 	}
 
-	/* Now, get HSM to sign off. */
+	/* Now, get HSM to sign off.  It learns each fee coin's asset from
+	 * the transaction that made it. */
+	wallet_psbt_add_prevtxs(ld->wallet, psbt, utxos);
 	hsm_utxos = utxos_to_hsm_utxos(tmpctx, utxos);
 	msg = towire_hsmd_sign_htlc_tx_mingle(NULL,
 					      &channel->peer->id,
@@ -2277,6 +2279,9 @@ sign:
 	tal_wally_end(psbt);
 
 	if (tal_count(coins)) {
+		/* The signer learns each fee coin's asset from the
+		 * transaction that made it. */
+		wallet_psbt_add_prevtxs(ld->wallet, psbt, coins);
 		hsm_utxos = utxos_to_hsm_utxos(tmpctx, coins);
 		msg = towire_hsmd_sign_htlc_tx_mingle(NULL, &channel->peer->id,
 						      channel->dbid, hsm_utxos,
