@@ -101,8 +101,8 @@ pub struct Signer {
     /// by the enforce-mode output-ownership check on the sweep/penalty handlers.
     /// Derived lazily on first use (a pure function of the seed).
     own_sweep_scripts: std::cell::OnceCell<std::collections::HashSet<Vec<u8>>>,
-    /// The channel store changed (setup, forget, arm, a validated or signed
-    /// commitment, a revocation) since the host last asked
+    /// The channel store changed (setup, a channel retired or dropped, arm,
+    /// a validated or signed commitment, a revocation) since the host last asked
     /// (`take_channels_dirty`) — the host's cue to re-persist `export_channels`.
     store_dirty: bool,
     /// The (peer node_id, dbid) of the most recent "no tracked channel"
@@ -175,6 +175,24 @@ fn approval_expired(at: u64, now: u64) -> bool {
 
 /// What one transaction lets leave this device, in atoms per asset.
 type Losses = std::collections::BTreeMap<AssetKey, u64>;
+
+/// A commitment the device validated in full, ours or the peer's.
+#[derive(Clone)]
+struct Checked {
+    /// Its number, read off the transaction.
+    n: u64,
+    txid: [u8; 32],
+    /// What it pays this side.
+    split: Split,
+    /// The peer's main output (0 when trimmed).
+    theirs: u64,
+    /// The value of the HTLCs it lists that have no output.
+    trimmed: u64,
+    /// It is the peer's commitment this device already signed under this
+    /// number, asked for again: signed as it was, nothing checked or
+    /// recorded anew.
+    resend: bool,
+}
 
 /// How a wallet spend's losses are held to the payment limits.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -423,13 +441,18 @@ impl Signer {
             msg::HSMD_NEW_CHANNEL => Outcome::Reply(empty_reply(msg::HSMD_NEW_CHANNEL_REPLY)),
             msg::HSMD_SETUP_CHANNEL => {
                 // M4: record the channel's parameters for later validation, then
-                // return the identical constant reply (bytes unchanged).
-                self.record_setup_channel(req);
-                Outcome::Reply(empty_reply(msg::HSMD_SETUP_CHANNEL_REPLY))
+                // return the identical constant reply (bytes unchanged). A
+                // frame that would replace a channel the device already
+                // tracks, or set up again one it closed, is refused.
+                match self.record_setup_channel(req) {
+                    Ok(()) => Outcome::Reply(empty_reply(msg::HSMD_SETUP_CHANNEL_REPLY)),
+                    Err(reason) => Outcome::Reject(format!("SETUP_CHANNEL refused: {reason}")),
+                }
             }
             msg::HSMD_FORGET_CHANNEL => {
-                // Drop the channel from the store (and so from the next
-                // persisted blob) — a forgotten channel must not linger.
+                // The node no longer tracks the channel. The device keeps
+                // what it learned about it (`forget_channel`); the reply is
+                // libhsmd's either way, since lightningd takes no other.
                 self.forget_channel(req);
                 Outcome::Reply(empty_reply(msg::HSMD_FORGET_CHANNEL_REPLY))
             }
@@ -670,30 +693,126 @@ impl Signer {
         v
     }
 
-    fn record_setup_channel(&mut self, req: &Request) {
-        // Best-effort: a parse failure leaves the channel untracked, and in
-        // enforce mode its commitment signs are then refused (the safe default).
-        if let Some(mut st) = parse_setup_channel(&req.hsmd_msg) {
-            // channeld re-sends setup_channel at every start and the proxy
-            // replays it after every reconnect: keep what this device has
-            // learned about the channel since (ChannelState::merge_from).
-            if let Some(old) = self.store.get(&req.node_id, req.dbid) {
-                st.merge_from(old);
+    /// SETUP_CHANNEL (31): the channel's parameters, from the host. They are
+    /// fixed when the channel is funded, and everything the device signs for
+    /// the channel is checked against them, so the first frame for a channel
+    /// records them and no later one changes them:
+    ///
+    ///  * for a channel the device closed and the node forgot
+    ///    ([`ChannelState::closed`]), every frame is refused: the same keys
+    ///    are never set up as a channel again;
+    ///  * for a channel it has learned something about (a commitment signed
+    ///    or validated, a secret revealed), a frame naming the same
+    ///    parameters is a re-send (the proxy replays `setup_channel` to a
+    ///    device after every reconnect) and changes nothing, and one naming
+    ///    another funding output or amount, opener, delay, key or channel
+    ///    type is refused. Were it taken, a host could move the funding
+    ///    amount, the keys or the opener under commitments the device already
+    ///    tracks, and every balance and number it holds for the channel
+    ///    would be read against parameters it was not recorded under;
+    ///  * for a channel it has learned nothing about yet
+    ///    ([`ChannelState::untouched`]), the frame replaces the record: there
+    ///    is nothing a new one could contradict.
+    ///
+    /// In permissive mode nothing is refused, but the record is protected
+    /// the same way. A frame that does not parse leaves the channel
+    /// untracked, as before, and in enforce mode its commitment signatures
+    /// are then refused (the safe default).
+    fn record_setup_channel(&mut self, req: &Request) -> Result<(), String> {
+        let Some(mut st) = parse_setup_channel(&req.hsmd_msg) else {
+            return Ok(());
+        };
+        if let Some(old) = self.store.get(&req.node_id, req.dbid) {
+            let refusal = if old.closed {
+                Some(format!(
+                    "channel {} of peer {} was closed and forgotten: this device keeps its \
+                     record and sets up no channel under the same keys again",
+                    req.dbid,
+                    hexbytes(&req.node_id[..4])
+                ))
+            } else if old.untouched() {
+                None
+            } else {
+                old.parameter_conflict(&st).map(|what| {
+                    format!(
+                        "it names another {what} than channel {} of peer {}, which this device \
+                         already tracks: a channel's parameters are fixed when it is funded",
+                        req.dbid,
+                        hexbytes(&req.node_id[..4])
+                    )
+                })
+            };
+            if let Some(reason) = refusal {
+                // The record stays as it is, whatever the policy.
+                return if self.policy.is_enforce() { Err(reason) } else { Ok(()) };
             }
-            self.store.insert(req.node_id, req.dbid, st);
-            self.store_dirty = true;
+            // What this device has learned about the channel since stays
+            // (ChannelState::merge_from).
+            st.merge_from(old);
+            if *old == st {
+                // A re-send: nothing to record.
+                return Ok(());
+            }
         }
+        self.store.insert(req.node_id, req.dbid, st);
+        self.store_dirty = true;
+        Ok(())
     }
 
-    /// Drop a channel on FORGET_CHANNEL. The peer id + dbid are in the MESSAGE
-    /// (this arrives on lightningd's main fd, not a per-channel client fd).
+    /// FORGET_CHANNEL (34): the node deleted the channel. The peer id + dbid
+    /// are in the MESSAGE (this arrives on lightningd's main fd, not a
+    /// per-channel client fd).
+    ///
+    /// The record holds what keeps the channel's funds safe: which
+    /// commitments of ours are revoked, which is signed for broadcast, the
+    /// balance every commitment is held to. Dropping it on the host's word
+    /// would let the host set the channel up again as new, with the first
+    /// commitment on each side taken as an unchecked baseline and no
+    /// commitment known to be revoked. So the device never drops what it
+    /// has learned:
+    ///
+    ///  * a channel it learned nothing about (an open abandoned before any
+    ///    commitment: [`ChannelState::untouched`]) is dropped, which loses
+    ///    nothing;
+    ///  * a channel it signed a close of (a mutual close, or a commitment
+    ///    of ours for broadcast), or one that predates validation and so
+    ///    takes no step anyway, is retired: the record stays, marked
+    ///    [`ChannelState::closed`], and from then on the device takes no
+    ///    commitment step and no `setup_channel` for it;
+    ///  * any other channel is live as far as the device knows (the node
+    ///    also forgets one its peer closed, or whose funding never
+    ///    confirmed), and its record stays as it is. A host that asks to
+    ///    forget a live channel gains nothing: every later request is held
+    ///    to the same record.
+    ///
+    /// The reply is the same in each case. lightningd sends this request
+    /// when it deletes a channel for any reason and stops on any other
+    /// answer, and no honest node asks anything more of a channel it
+    /// deleted, so declining shows only in what the device keeps.
     fn forget_channel(&mut self, req: &Request) {
         let mut r = wire::Reader::new(&req.hsmd_msg);
         let _ = r.u16();
-        if let (Some(node_id), Some(dbid)) = (r.arr33(), r.u64()) {
-            if self.store.remove(&node_id, dbid) {
-                self.store_dirty = true;
-            }
+        let (Some(node_id), Some(dbid)) = (r.arr33(), r.u64()) else {
+            return;
+        };
+        let Some(st) = self.store.get_mut(&node_id, dbid) else {
+            return;
+        };
+        if st.closed {
+            return;
+        }
+        if st.untouched() {
+            self.store.remove(&node_id, dbid);
+            self.store_dirty = true;
+        } else if st.close_signed || st.broadcast_from.is_some() || st.predates_validation {
+            st.closed = true;
+            self.store_dirty = true;
+        } else {
+            eprintln!(
+                "seqln-signer: FORGET_CHANNEL: keeping the record of channel {dbid} of peer {}: \
+                 this device signed no close of it",
+                hexbytes(&node_id[..4])
+            );
         }
     }
 
@@ -723,6 +842,30 @@ impl Signer {
                 hexbytes(&peer_id[..4])
             )
         })
+    }
+
+    /// In enforce mode, the refusal for a commitment step on a channel that
+    /// takes none: one the device closed and the node forgot
+    /// ([`ChannelState::closed`]), or one that predates validation
+    /// ([`Self::predating`]). It signs no commitment of either side for
+    /// such a channel, no HTLC transaction of the peer's, no revocation, no
+    /// close and no state, and counts no funding output as its own. What a
+    /// close already paid this wallet is spent as before: those signatures
+    /// need no channel record.
+    fn no_step(&self, peer_id: &[u8; 33], dbid: u64) -> Option<String> {
+        if !self.policy.is_enforce() {
+            return None;
+        }
+        let st = self.store.get(peer_id, dbid)?;
+        if st.closed {
+            return Some(format!(
+                "channel {} of peer {} was closed and forgotten: this device keeps its record \
+                 and signs nothing more for it",
+                dbid,
+                hexbytes(&peer_id[..4])
+            ));
+        }
+        self.predating(peer_id, dbid)
     }
 
     /// The channels that predate validation: (peer node_id, dbid, funding
@@ -863,7 +1006,7 @@ impl Signer {
     /// from M2b on accept.
     fn sign_commitment_tx_checked(&mut self, req: &Request) -> Outcome {
         if let Some((peer, dbid, ..)) = parse_own_commitment(&req.hsmd_msg) {
-            if let Some(reason) = self.predating(&peer, dbid) {
+            if let Some(reason) = self.no_step(&peer, dbid) {
                 return Outcome::Reject(format!("SIGN_COMMITMENT_TX refused: {reason}"));
             }
         }
@@ -888,10 +1031,14 @@ impl Signer {
                 }
             }
             // lightningd signs a completed mutual close with this message
-            // too: what it pays this wallet is a close output.
-            if let Some((_, _, bt, _, _)) = parse_own_commitment(&req.hsmd_msg) {
-                if !policy::is_commitment_shaped(&bt.tx) && self.store.record_close(bt.txid) {
-                    self.store_dirty = true;
+            // too: what it pays this wallet is a close output, and the
+            // channel is one this device signed a close of.
+            if let Some((peer, dbid, bt, _, _)) = parse_own_commitment(&req.hsmd_msg) {
+                if !policy::is_commitment_shaped(&bt.tx) {
+                    if self.store.record_close(bt.txid) {
+                        self.store_dirty = true;
+                    }
+                    self.note_close_signed(&peer, dbid);
                 }
             }
         }
@@ -900,7 +1047,7 @@ impl Signer {
 
     /// SIGN_MUTUAL_CLOSE_TX (21): closingd's signature on a closing proposal.
     fn sign_mutual_close_tx_checked(&mut self, req: &Request) -> Outcome {
-        if let Some(reason) = self.predating(&req.node_id, req.dbid) {
+        if let Some(reason) = self.no_step(&req.node_id, req.dbid) {
             return Outcome::Reject(format!("SIGN_MUTUAL_CLOSE_TX refused: {reason}"));
         }
         if self.policy.is_enforce() {
@@ -931,8 +1078,21 @@ impl Signer {
                     self.store_dirty = true;
                 }
             }
+            self.note_close_signed(&req.node_id, req.dbid);
         }
         opt(reply)
+    }
+
+    /// The device signed a mutual close of the channel: record it in the
+    /// channel's own record, where FORGET_CHANNEL reads it
+    /// ([`ChannelState::close_signed`]).
+    fn note_close_signed(&mut self, peer: &[u8; 33], dbid: u64) {
+        if let Some(st) = self.store.get_mut(peer, dbid) {
+            if !st.close_signed {
+                st.close_signed = true;
+                self.store_dirty = true;
+            }
+        }
     }
 
     /// REVOKE_COMMITMENT_TX (40): reveal the secret of OUR commitment n. Once
@@ -955,7 +1115,7 @@ impl Signer {
             (Some(_), Some(n)) => n,
             _ => return Outcome::Sentinel,
         };
-        if let Some(reason) = self.predating(&req.node_id, req.dbid) {
+        if let Some(reason) = self.no_step(&req.node_id, req.dbid) {
             return Outcome::Reject(format!("REVOKE_COMMITMENT_TX refused: {reason}"));
         }
         if self.policy.is_enforce() {
@@ -1004,64 +1164,86 @@ impl Signer {
     /// SIGN_REMOTE_COMMITMENT_TX (19): the PEER's commitment (the pure-LN
     /// fundee's theft vector). Full validation, then sign, and record what it
     /// pays this side (in permissive mode too, when it validates).
+    ///
+    /// The commitment's number is the one its transaction carries
+    /// ([`Self::check_remote_commitment`]). A commitment numbered above the
+    /// latest the device signed is the next step and is held to the tracked
+    /// balance; the latest one is signed again only as the very transaction
+    /// it was, with nothing checked or recorded anew; anything else is
+    /// refused.
     fn sign_remote_commitment_tx_checked(&mut self, req: &Request) -> Outcome {
-        if let Some(reason) = self.predating(&req.node_id, req.dbid) {
-            return Outcome::Reject(format!("SIGN_REMOTE_COMMITMENT_TX refused: {reason}"));
+        const WHAT: &str = "SIGN_REMOTE_COMMITMENT_TX refused";
+        if let Some(reason) = self.no_step(&req.node_id, req.dbid) {
+            return Outcome::Reject(format!("{WHAT}: {reason}"));
         }
         let checked = self.check_remote_commitment(req);
-        let split = checked.clone().map(|(n, sp, _, _)| (n, sp));
-        let plan = match (&checked, parse_remote_commitment(&req.hsmd_msg)) {
-            (Ok((n, sp, _, trimmed)), Some((bt, _, _, htlcs, _))) => {
-                Some(self.payment_plan(&req.node_id, req.dbid, false, *n, &bt, &htlcs, sp, *trimmed))
+        let parsed = parse_remote_commitment(&req.hsmd_msg);
+        let plan = match (&checked, &parsed) {
+            (Ok(c), Some((bt, _, _, htlcs, _))) if !c.resend => {
+                Some(self.payment_plan(&req.node_id, req.dbid, false, c.n, bt, htlcs, &c.split, c.trimmed))
             }
             _ => None,
         };
         if self.policy.is_enforce() {
-            if let Err(reason) = &split {
-                return Outcome::Reject(format!("SIGN_REMOTE_COMMITMENT_TX refused: {reason}"));
-            }
-            if let (Ok((_, _, theirs, _)), Some(st)) = (&checked, self.store.get(&req.node_id, req.dbid)) {
-                if let Err(reason) = policy::check_peer_reserve(st, *theirs) {
-                    return Outcome::Reject(format!("SIGN_REMOTE_COMMITMENT_TX refused: {reason}"));
-                }
-            }
-            if let (Ok((_, sp)), Some((bt, ..)), Some(st)) = (
-                &split,
-                parse_remote_commitment(&req.hsmd_msg),
-                self.store.get(&req.node_id, req.dbid),
-            ) {
-                if let Err(reason) = self.paid_fee_within_limit(st, &bt.tx, sp.fee, "the commitment's fee") {
-                    return Outcome::Reject(format!("SIGN_REMOTE_COMMITMENT_TX refused: {reason}"));
-                }
-            }
-            if let Some(p) = &plan {
-                let check = match p {
-                    Ok(p) => self.check_plan(p),
-                    Err(e) => Err(e.clone()),
-                };
-                if let Err(reason) = check {
-                    return Outcome::Reject(format!("SIGN_REMOTE_COMMITMENT_TX refused: {reason}"));
-                }
+            let step = match (&checked, &parsed) {
+                (Ok(c), _) if c.resend => Ok(()),
+                (Ok(c), Some((bt, ..))) => self.check_commitment_step(req, c, &bt.tx, plan.as_ref()),
+                (Ok(_), None) => Err("malformed request".to_string()),
+                (Err(reason), _) => Err(reason.clone()),
+            };
+            if let Err(reason) = step {
+                return Outcome::Reject(format!("{WHAT}: {reason}"));
             }
         }
         let reply = self.h_sign_remote_commitment_tx(req);
-        if let (Some(_), Ok((n, sp))) = (&reply, split) {
-            if let Some(st) = self.store.get_mut(&req.node_id, req.dbid) {
-                if st.remote_split.map_or(true, |(m, _)| n >= m) {
-                    st.remote_split = Some((n, sp));
-                    self.store_dirty = true;
-                }
-                if let Ok((_, _, theirs, _)) = checked {
-                    if policy::note_peer_balance(st, theirs) {
+        if let (Some(_), Ok(c)) = (&reply, checked) {
+            if !c.resend {
+                if let Some(st) = self.store.get_mut(&req.node_id, req.dbid) {
+                    if st.remote_split.map_or(true, |(m, _)| c.n >= m) {
+                        st.remote_split = Some((c.n, c.split));
+                        self.store_dirty = true;
+                    }
+                    if st.remote_signed.map_or(true, |(m, _)| c.n >= m) {
+                        st.remote_signed = Some((c.n, c.txid));
+                        self.store_dirty = true;
+                    }
+                    if policy::note_peer_balance(st, c.theirs) {
                         self.store_dirty = true;
                     }
                 }
-            }
-            if let Some(Ok(p)) = plan {
-                self.apply_plan(&req.node_id, req.dbid, p);
+                if let Some(Ok(p)) = plan {
+                    self.apply_plan(&req.node_id, req.dbid, p);
+                }
             }
         }
         opt(reply)
+    }
+
+    /// What a commitment the device checked in full must still pass before
+    /// it is signed (the peer's) or counted as validated (ours): the peer
+    /// keeps its reserve, the fee this side pays is within the payment
+    /// limit, and what it leaves this side is the balance the device tracks
+    /// (`plan`).
+    fn check_commitment_step(
+        &self,
+        req: &Request,
+        c: &Checked,
+        tx: &kernel::ElementsTx,
+        plan: Option<&Result<Plan, String>>,
+    ) -> Result<(), String> {
+        let st = self
+            .store
+            .get(&req.node_id, req.dbid)
+            .ok_or_else(|| self.untracked(&req.node_id, req.dbid))?;
+        policy::check_peer_reserve(st, c.theirs)?;
+        self.paid_fee_within_limit(st, tx, c.split.fee, "the commitment's fee")?;
+        match plan {
+            Some(Ok(p)) => self.check_plan(p),
+            Some(Err(e)) => Err(e.clone()),
+            // Every commitment the device checked has a plan: without one
+            // nothing would hold it to the balance.
+            None => Err("malformed request".to_string()),
+        }
     }
 
     /// VALIDATE_COMMITMENT_TX (35): OUR own local commitment (carries the HTLC
@@ -1069,64 +1251,42 @@ impl Signer {
     /// and record the commitment's number, its txid (the one transaction
     /// SIGN_COMMITMENT_TX may sign for it) and what it pays this side.
     fn validate_commitment_tx_checked(&mut self, req: &Request) -> Outcome {
-        if let Some(reason) = self.predating(&req.node_id, req.dbid) {
-            return Outcome::Reject(format!("VALIDATE_COMMITMENT_TX refused: {reason}"));
+        const WHAT: &str = "VALIDATE_COMMITMENT_TX refused";
+        if let Some(reason) = self.no_step(&req.node_id, req.dbid) {
+            return Outcome::Reject(format!("{WHAT}: {reason}"));
         }
         let checked = self.check_local_commitment(req);
-        let split = checked.clone().map(|(n, sp, _, _)| (n, sp));
-        let plan = match (&checked, parse_local_commitment(&req.hsmd_msg)) {
-            (Ok((n, sp, _, trimmed)), Some((bt, htlcs, _))) => {
-                Some(self.payment_plan(&req.node_id, req.dbid, true, *n, &bt, &htlcs, sp, *trimmed))
+        let parsed = parse_local_commitment(&req.hsmd_msg);
+        let plan = match (&checked, &parsed) {
+            (Ok(c), Some((bt, htlcs, _))) => {
+                Some(self.payment_plan(&req.node_id, req.dbid, true, c.n, bt, htlcs, &c.split, c.trimmed))
             }
             _ => None,
         };
         if self.policy.is_enforce() {
-            if let Err(reason) = &split {
-                return Outcome::Reject(format!("VALIDATE_COMMITMENT_TX refused: {reason}"));
-            }
-            if let (Ok((_, _, theirs, _)), Some(st)) = (&checked, self.store.get(&req.node_id, req.dbid)) {
-                if let Err(reason) = policy::check_peer_reserve(st, *theirs) {
-                    return Outcome::Reject(format!("VALIDATE_COMMITMENT_TX refused: {reason}"));
-                }
-            }
-            if let (Ok((_, sp)), Some((bt, ..)), Some(st)) = (
-                &split,
-                parse_local_commitment(&req.hsmd_msg),
-                self.store.get(&req.node_id, req.dbid),
-            ) {
-                if let Err(reason) = self.paid_fee_within_limit(st, &bt.tx, sp.fee, "the commitment's fee") {
-                    return Outcome::Reject(format!("VALIDATE_COMMITMENT_TX refused: {reason}"));
-                }
-            }
-            if let Some(p) = &plan {
-                let check = match p {
-                    Ok(p) => self.check_plan(p),
-                    Err(e) => Err(e.clone()),
-                };
-                if let Err(reason) = check {
-                    return Outcome::Reject(format!("VALIDATE_COMMITMENT_TX refused: {reason}"));
-                }
+            let step = match (&checked, &parsed) {
+                (Ok(c), Some((bt, ..))) => self.check_commitment_step(req, c, &bt.tx, plan.as_ref()),
+                (Ok(_), None) => Err("malformed request".to_string()),
+                (Err(reason), _) => Err(reason.clone()),
+            };
+            if let Err(reason) = step {
+                return Outcome::Reject(format!("{WHAT}: {reason}"));
             }
         }
         let reply = self.h_validate_commitment_tx(req);
         if reply.is_some() {
-            if let (Some((bt, _, n)), Some(st)) = (
-                parse_local_commitment(&req.hsmd_msg),
-                self.store.get_mut(&req.node_id, req.dbid),
-            ) {
+            if let (Some((bt, _, n)), Some(st)) = (parsed, self.store.get_mut(&req.node_id, req.dbid)) {
                 if st.validated_through.map_or(true, |v| n > v) {
                     st.validated_through = Some(n);
                     self.store_dirty = true;
                 }
-                if let Ok((_, sp)) = split {
+                if let Ok(c) = &checked {
                     if st.local_split.map_or(true, |(m, _)| n >= m) {
-                        st.local_split = Some((n, sp));
+                        st.local_split = Some((n, c.split));
                         self.store_dirty = true;
                     }
-                    if let Ok((_, _, theirs, _)) = checked {
-                        if policy::note_peer_balance(st, theirs) {
-                            self.store_dirty = true;
-                        }
+                    if policy::note_peer_balance(st, c.theirs) {
+                        self.store_dirty = true;
                     }
                     if st.record_validated(n, bt.txid) {
                         self.store_dirty = true;
@@ -1279,7 +1439,7 @@ impl Signer {
         if st.is_outbound == Some(true) {
             value = value.saturating_sub(trimmed);
         }
-        Ok(st.pay.plan(local, n, asset, value, offered, htlcs.len()))
+        st.pay.plan(local, n, asset, value, offered, htlcs.len())
     }
 
     /// Every HTLC the commitment newly offers carries an approved payment
@@ -1319,7 +1479,23 @@ impl Signer {
 
     /// Full validation of a peer commitment (`side = REMOTE`): its number,
     /// what it pays this side and the peer's main output.
-    fn check_remote_commitment(&self, req: &Request) -> Result<(u64, Split, u64, u64), String> {
+    ///
+    /// The number is read off the transaction (BOLT 3 obscures it into the
+    /// locktime and sequence) and the request must name the same one: taken
+    /// from the request alone, a host could pass a new commitment under an
+    /// old number, where nothing held it to the balance. Against the latest
+    /// commitment of the peer's the device signed:
+    ///
+    ///  * an earlier number is refused. Every signature on a peer commitment
+    ///    is one the peer can broadcast, and one with no later commitment to
+    ///    hold it to could pay the peer the whole channel;
+    ///  * the same number is signed again only for the transaction the
+    ///    device signed under it (channeld re-sends a commitment its peer
+    ///    did not acknowledge, byte for byte). Any other transaction under
+    ///    that number is refused: the peer would hold two commitments of one
+    ///    number, and revoking one leaves the other unpunishable;
+    ///  * a later number is the channel's next step.
+    fn check_remote_commitment(&self, req: &Request) -> Result<Checked, String> {
         let st = self
             .store
             .get(&req.node_id, req.dbid)
@@ -1330,7 +1506,8 @@ impl Signer {
         if remote_funding != st.remote_funding {
             return Err("remote_funding_key differs from setup_channel".to_string());
         }
-        policy::validate_commitment(
+        let n = policy::bound_commitment_number(self.kernel(), &req.node_id, req.dbid, st, &bt.tx, commit_num)?;
+        let v = policy::validate_commitment(
             self.kernel(),
             &req.node_id,
             req.dbid,
@@ -1339,8 +1516,52 @@ impl Signer {
             &remote_per_commit,
             &htlcs,
             &bt.tx,
-        )
-        .map(|v| (commit_num, v.split, v.theirs, v.trimmed))
+        )?;
+        let latest = [
+            st.remote_signed.map(|(m, _)| m),
+            st.remote_split.map(|(m, _)| m),
+            st.pay.remote.as_ref().map(|t| t.n),
+        ]
+        .into_iter()
+        .flatten()
+        .max();
+        let mut resend = false;
+        match latest {
+            Some(m) if n < m => {
+                return Err(format!(
+                    "commitment {n} of the peer's comes before commitment {m}, the latest this \
+                     device signed: it signs no earlier one again"
+                ));
+            }
+            Some(m) if n == m => match st.remote_signed {
+                Some((k, txid)) if k == n && txid == bt.txid => resend = true,
+                Some((k, txid)) if k == n => {
+                    return Err(format!(
+                        "this device already signed commitment {n} of the peer's as transaction \
+                         {}; {} is another, and it signs one transaction for each number",
+                        display_txid(&txid),
+                        display_txid(&bt.txid)
+                    ));
+                }
+                _ => {
+                    return Err(format!(
+                        "this device signed commitment {n} of the peer's before it kept the \
+                         transaction it signs under each number, so it cannot tell this one is \
+                         the same: it signs the peer's next commitment, {}, and no other",
+                        n.saturating_add(1)
+                    ));
+                }
+            },
+            _ => {}
+        }
+        Ok(Checked {
+            n,
+            txid: bt.txid,
+            split: v.split,
+            theirs: v.theirs,
+            trimmed: v.trimmed,
+            resend,
+        })
     }
 
     /// Full validation of our local commitment (`side = LOCAL`); the point is
@@ -1348,8 +1569,11 @@ impl Signer {
     /// The peer's signature on it must verify against the channel's remote
     /// funding key: a commitment counts as validated, for the revocation
     /// counters and for the balance a close is held to, only when the peer
-    /// has committed to it, never on the host's word alone.
-    fn check_local_commitment(&self, req: &Request) -> Result<(u64, Split, u64, u64), String> {
+    /// has committed to it, never on the host's word alone. Its number is
+    /// the one the transaction carries, which the request must name, and one
+    /// at or below the highest this device revoked is refused: its secret is
+    /// out, and it is never a commitment the node may hold again.
+    fn check_local_commitment(&self, req: &Request) -> Result<Checked, String> {
         let st = self
             .store
             .get(&req.node_id, req.dbid)
@@ -1363,9 +1587,15 @@ impl Signer {
                 "the peer's signature on commitment {commit_num} does not verify"
             ));
         }
+        let n = policy::bound_commitment_number(self.kernel(), &req.node_id, req.dbid, st, &bt.tx, commit_num)?;
+        if let Some(r) = st.revoked_through {
+            if n <= r {
+                return Err(format!("commitment {n} is revoked (secrets revealed through {r})"));
+            }
+        }
         let s = self.kernel().channel_secrets(&req.node_id, req.dbid);
-        let point = self.kernel().per_commit_point_at(&s.shaseed, commit_num);
-        policy::validate_commitment(
+        let point = self.kernel().per_commit_point_at(&s.shaseed, n);
+        let v = policy::validate_commitment(
             self.kernel(),
             &req.node_id,
             req.dbid,
@@ -1374,8 +1604,15 @@ impl Signer {
             &point,
             &htlcs,
             &bt.tx,
-        )
-        .map(|v| (commit_num, v.split, v.theirs, v.trimmed))
+        )?;
+        Ok(Checked {
+            n,
+            txid: bt.txid,
+            split: v.split,
+            theirs: v.theirs,
+            trimmed: v.trimmed,
+            resend: false,
+        })
     }
 
     /// Whether `sig` is the peer's signature, by the channel's remote funding
@@ -1828,7 +2065,7 @@ impl Signer {
         let wscript = r.u16_prefixed()?;
         let remote_per_commit = r.arr33()?;
         let anchor = r.bool()?;
-        if let Some(reason) = self.predating(&req.node_id, req.dbid) {
+        if let Some(reason) = self.no_step(&req.node_id, req.dbid) {
             self.refuse(format!("SIGN_REMOTE_HTLC_TX refused: {reason}"));
             return None;
         }
@@ -2126,7 +2363,7 @@ impl Signer {
     /// output 0, which must be this channel's KO, in the funding's asset and
     /// for its whole value; a fee input and its change join at broadcast.
     fn sign_sym_kickoff_checked(&mut self, req: &Request) -> Outcome {
-        if let Some(reason) = self.predating(&req.node_id, req.dbid) {
+        if let Some(reason) = self.no_step(&req.node_id, req.dbid) {
             return Outcome::Reject(format!("SIGN_SYM_KICKOFF refused: {reason}"));
         }
         if self.policy.is_enforce() {
@@ -2264,7 +2501,7 @@ impl Signer {
     /// a mutual close is held to, once the peer's signature on it verifies.
     fn sign_sym_state_checked(&mut self, req: &Request, clock: bool) -> Outcome {
         let name = if clock { "SIGN_SYM_CLOCK_STATE" } else { "SIGN_SYM_STATE" };
-        if let Some(reason) = self.predating(&req.node_id, req.dbid) {
+        if let Some(reason) = self.no_step(&req.node_id, req.dbid) {
             return Outcome::Reject(format!("{name} refused: {reason}"));
         }
         let checked = self.check_sym_state(req, clock);
@@ -2381,6 +2618,7 @@ impl Signer {
         if sym::state_num(q.commit_num, owner_opened) != Some(q.num) {
             return Err(format!("state {} is not the number of commitment {}", q.num, q.commit_num));
         }
+        policy::check_listed_htlcs(&q.htlcs)?;
         let secp = self.kernel().secp();
         let bp = self.kernel().channel_basepoints(&req.node_id, req.dbid);
         let htlcs: Vec<sym::StateHtlc> = q
@@ -2435,7 +2673,7 @@ impl Signer {
         if clock && value > 0 && st.clock_seed.is_none() {
             return Err("its funding is not checked yet: no state may pay this side".to_string());
         }
-        let plan = st.pay.plan(local, q.commit_num, asset, value, offered, htlcs.len());
+        let plan = st.pay.plan(local, q.commit_num, asset, value, offered, htlcs.len())?;
         Ok(SymChecked {
             local,
             commit_num: q.commit_num,
@@ -2617,7 +2855,7 @@ impl Signer {
     /// payment or swap of ours to account for it is refused.
     fn sign_sym_lanes_state_checked(&mut self, req: &Request) -> Outcome {
         const WHAT: &str = "SIGN_SYM_LANES_STATE refused";
-        if let Some(reason) = self.predating(&req.node_id, req.dbid) {
+        if let Some(reason) = self.no_step(&req.node_id, req.dbid) {
             return Outcome::Reject(format!("{WHAT}: {reason}"));
         }
         let checked = self.check_sym_lanes_state(req);
@@ -2819,6 +3057,7 @@ impl Signer {
         if q.htlc_lanes.len() != b.htlcs.len() || q.htlc_lanes.iter().any(|&l| l as usize >= lane_assets.len()) {
             return Err("an HTLC names no lane of the channel".to_string());
         }
+        policy::check_listed_htlcs(&b.htlcs)?;
         // Each output's lane: by its asset, lane 0's when it names none.
         let mut out_lane = Vec::with_capacity(b.outs.len());
         for i in 0..b.outs.len() {
@@ -2871,7 +3110,11 @@ impl Signer {
                 st.lanes.get(l - 1).map(|x| x.pay.clone()).unwrap_or_default()
             };
             let value = paid.ours.saturating_add(paid.offered);
-            plans.push(track.plan(local, b.commit_num, key, value, offered, htlcs.len()));
+            plans.push(
+                track
+                    .plan(local, b.commit_num, key, value, offered, htlcs.len())
+                    .map_err(|e| format!("lane {l}: {e}"))?,
+            );
         }
         let ch = self.sym_channel(&req.node_id, req.dbid, st, &b.asset)?;
         let (program, rest) =
@@ -2962,7 +3205,7 @@ impl Signer {
     /// it owes this side (`policy::validate_lanes_close`).
     fn sign_mutual_close_lanes_checked(&mut self, req: &Request) -> Outcome {
         const WHAT: &str = "SIGN_MUTUAL_CLOSE_LANES_TX refused";
-        if let Some(reason) = self.predating(&req.node_id, req.dbid) {
+        if let Some(reason) = self.no_step(&req.node_id, req.dbid) {
             return Outcome::Reject(format!("{WHAT}: {reason}"));
         }
         let mut r = wire::Reader::new(&req.hsmd_msg);
@@ -3004,6 +3247,7 @@ impl Signer {
         if self.store.record_close(bt.txid) {
             self.store_dirty = true;
         }
+        self.note_close_signed(&req.node_id, req.dbid);
         Outcome::Reply(w.into_vec())
     }
 
@@ -3824,6 +4068,9 @@ impl Signer {
             }
             let check = (|| {
                 let ch = format!("channel {dbid} of peer {}", hexbytes(&peer[..4]));
+                if st.closed {
+                    return Err(format!("{ch} was closed and forgotten"));
+                }
                 if st.predates_validation {
                     return Err(format!("{ch} predates validation"));
                 }
@@ -4405,6 +4652,9 @@ fn parse_setup_channel(m: &[u8]) -> Option<ChannelState> {
         clock_issuer: None,
         clock_seed: None,
         broadcast_from: None,
+        remote_signed: None,
+        close_signed: false,
+        closed: false,
     })
 }
 
@@ -5572,13 +5822,15 @@ mod close_and_revocation_tests {
         w.into_vec()
     }
 
-    /// Our commitment number `n`, obscured into (locktime, sequence) as BOLT 3
-    /// has it for this channel, opened by us.
+    /// Commitment number `n`, of either side's commitment, obscured into
+    /// (locktime, sequence) as BOLT 3 has it for the tracked channel: the
+    /// opener's payment basepoint first.
     fn obscured(s: &Signer, n: u64) -> (u32, u32) {
         use bitcoin::hashes::{sha256, Hash};
         let ours = s.kernel().channel_basepoints(&PEER, DBID)[1];
-        let mut pre = ours.to_vec();
-        pre.extend_from_slice(&point(s, 2));
+        let (opener, accepter) = if st(s).is_outbound == Some(false) { (point(s, 2), ours) } else { (ours, point(s, 2)) };
+        let mut pre = opener.to_vec();
+        pre.extend_from_slice(&accepter);
         let h = sha256::Hash::hash(&pre).to_byte_array();
         let mut f = 0u64;
         for b in &h[26..32] {
@@ -5800,8 +6052,35 @@ mod close_and_revocation_tests {
         assert!(s.store.record_close([0x99; 32]));
         assert!(!s.store.record_close([0x99; 32]));
         s.store.ledger.mark_charged_txid([0x77; 32]);
-        let v16 = policy::encode_channel_store(&s.store);
-        assert_eq!(v16[4], 16);
+        let v17 = policy::encode_channel_store(&s.store);
+        assert_eq!(v17[4], 17);
+        // A version-16 payload: the same, without the entry's record of the
+        // peer's commitment it signed last (a flag, its number and txid) and
+        // its close-signed and closed flags (the 43 bytes before the ledger,
+        // the close record and the charged txids).
+        let l = &s.store.ledger;
+        let tail = (2 + 32 * l.charged_txids.len()) + (2 + 32)
+            + (2 + 40 * l.approvals.len() + 2 + 49 * l.spends.len());
+        let at17 = v17.len() - tail - 43;
+        assert_eq!(v17[at17], 1);
+        assert_eq!(&v17[at17 + 1..at17 + 9], &0u64.to_le_bytes());
+        assert_eq!(v17[at17 + 9..at17 + 41], st(&s).remote_signed.unwrap().1);
+        assert_eq!(&v17[at17 + 41..at17 + 43], &[0, 0]);
+        let mut v16 = [&v17[..at17], &v17[at17 + 43..]].concat();
+        v16[4] = 16;
+        let (back, _, _) = policy::decode_channel_store(&v16).unwrap();
+        assert_eq!((back[0].1.remote_signed, back[0].1.close_signed, back[0].1.closed), (None, false, false));
+        assert_eq!(back[0].1.pay, st(&s).pay);
+        // The three round-trip.
+        let mut marked = ChannelStore::new();
+        let mut m = st(&s).clone();
+        m.remote_signed = Some((7, [0x31; 32]));
+        m.close_signed = true;
+        m.closed = true;
+        marked.insert(PEER, DBID, m);
+        let (back, _, _) = policy::decode_channel_store(&policy::encode_channel_store(&marked)).unwrap();
+        assert_eq!((back[0].1.remote_signed, back[0].1.close_signed, back[0].1.closed),
+                   (Some((7, [0x31; 32])), true, true));
         // A version-15 payload: the same, without the entry's broadcast flag
         // (the byte before the ledger, the close record and the charged
         // txids; nothing signed for broadcast).
@@ -6060,7 +6339,8 @@ mod close_and_revocation_tests {
         let their_spk = policy::expected_htlc_tx_to_local(
             s.kernel(), &PEER, DBID, &st0, Side::Remote, &pp).unwrap();
         let our_spk = s.kernel().p2wpkh_scriptpubkey(&s.kernel().channel_basepoints(&PEER, DBID)[1]);
-        let tx = elements_tx(FUNDING_TXID, 0x2000_0000, 0x8000_0000,
+        let (locktime, sequence) = obscured(s, n);
+        let tx = elements_tx(FUNDING_TXID, locktime, sequence,
                              &[(their_spk, to_local), (our_spk, to_remote), (Vec::new(), fee)]);
         let psbt = funding_psbt();
         let mut w = Writer::new(msg::HSMD_SIGN_REMOTE_COMMITMENT_TX);
@@ -6409,9 +6689,12 @@ mod close_and_revocation_tests {
         // A commitment of ours giving us less does not lower the figure.
         assert!(matches!(validate(&mut s, 0, 650_000, 349_000, 1_000), Outcome::Reply(_)));
         assert!(sign_close(&mut s, &c(650_000, 349_500, 500)).unwrap_err().contains("below its balance 700000"));
-        // An older commitment does not replace a newer record.
+        // An older commitment is not signed: it would leave this side
+        // nothing, with no later commitment to hold it to.
         assert!(matches!(sign_remote(&mut s, 3, 0, 999_000, 1_000), Outcome::Reply(_)));
-        assert!(matches!(sign_remote(&mut s, 2, 999_000, 0, 1_000), Outcome::Reply(_)));
+        let o = sign_remote(&mut s, 2, 999_000, 0, 1_000);
+        assert!(matches!(&o, Outcome::Reject(r) if r.contains("commitment 2 of the peer's comes before \
+            commitment 3, the latest this device signed")), "{}", outcome(&o));
         assert_eq!(st(&s).remote_split, Some((3, Split { ours: 999_000, fee: 1_000, anchors: 0 })));
     }
 
@@ -6663,7 +6946,7 @@ mod close_and_revocation_tests {
         } else {
             s.kernel().p2wpkh_scriptpubkey(&s.kernel().channel_basepoints(&PEER, DBID)[1])
         };
-        let (lt, sq) = if local { obscured(s, n) } else { (0x2000_0000, 0x8000_0000) };
+        let (lt, sq) = obscured(s, n);
         let mut outs = Vec::new();
         if to_local > 0 {
             outs.push((local_spk, to_local));
@@ -7480,10 +7763,11 @@ mod close_and_revocation_tests {
         }
         println!("after INIT 4..4: GET_PER_COMMITMENT_POINT(0..7) carry no secret");
         assert_eq!(st(&s).revoked_through, Some(0));
-        // Commitment 1 is still the one the device signs for broadcast, and
-        // its secret is still refused.
+        // Commitment 1 is still the one the device would sign for broadcast
+        // (asking for that signature would make it the close, never to be
+        // revoked), and its secret is still refused.
         let c1 = local_commitment(&s, 1, 300_000, 699_000, 1_000);
-        assert_eq!(verdict(&s.handle(&req(sign_commitment_msg(&s, &c1, 1)))), "SIGNED");
+        assert_eq!(s.check_own_commitment(&sign_commitment_msg(&s, &c1, 1)), Ok(Some(1)));
         assert!(verdict(&revoke(&mut s, 1)).starts_with("REFUSED"));
         // Once commitment 2 is validated, the revocation of 1 gives its secret.
         assert!(matches!(validate(&mut s, 2, 300_000, 699_000, 1_000), Outcome::Reply(_)));
@@ -7526,13 +7810,13 @@ mod close_and_revocation_tests {
         for n in 0..2 {
             assert!(matches!(validate(&mut s, n, 300_000, 699_000, 1_000), Outcome::Reply(_)));
         }
-        let v15 = policy::encode_channel_store(&s.store);
-        // Version 16 less its record of charged txids (none, two bytes) is
-        // version 15 without it; less the entry's eleven flags, its lane
+        let v17 = policy::encode_channel_store(&s.store);
+        // Version 17 less its record of charged txids (none, two bytes) is
+        // version 15 without it; less the entry's fourteen flags, its lane
         // count and the close record, version 6.
-        assert_eq!(&v15[v15.len() - 2..], &[0, 0]);
-        let full = &v15[..v15.len() - 2];
-        let mut payload = [&full[..full.len() - 2 - 4 - 12], &full[full.len() - 2 - 4..full.len() - 2]].concat();
+        assert_eq!(&v17[v17.len() - 2..], &[0, 0]);
+        let full = &v17[..v17.len() - 2];
+        let mut payload = [&full[..full.len() - 2 - 4 - 15], &full[full.len() - 2 - 4..full.len() - 2]].concat();
         payload[4] = 6;
         let mac = s.chstore_mac(&payload);
         payload.extend_from_slice(&mac);
@@ -7542,6 +7826,788 @@ mod close_and_revocation_tests {
         assert!(d.predating_channels().is_empty());
         assert!(matches!(validate(&mut d, 2, 300_000, 699_000, 1_000), Outcome::Reply(_)));
         assert!(matches!(revoke(&mut d, 0), Outcome::Reply(_)));
+    }
+
+    // ---- A commitment's number is its transaction's; no older one signs ----
+
+    /// The peer's commitment numbered `tx_n` at the per-commitment point
+    /// `point(s, k)`: its to_local, our to_remote and the fee, an output of
+    /// zero left out.
+    fn peer_commitment(s: &Signer, tx_n: u64, k: u8, to_local: u64, to_remote: u64, fee: u64) -> Vec<u8> {
+        let st0 = st(s).clone();
+        let their_spk = policy::expected_htlc_tx_to_local(
+            s.kernel(), &PEER, DBID, &st0, Side::Remote, &point(s, k)).unwrap();
+        let our_spk = s.kernel().p2wpkh_scriptpubkey(&s.kernel().channel_basepoints(&PEER, DBID)[1]);
+        let (locktime, sequence) = obscured(s, tx_n);
+        let mut outs = Vec::new();
+        if to_local > 0 {
+            outs.push((their_spk, to_local));
+        }
+        if to_remote > 0 {
+            outs.push((our_spk, to_remote));
+        }
+        outs.push((Vec::new(), fee));
+        elements_tx(FUNDING_TXID, locktime, sequence, &outs)
+    }
+
+    /// SIGN_REMOTE_COMMITMENT_TX for `tx` at the point `point(s, k)`, the
+    /// request naming commitment `claimed` and listing `htlcs`.
+    fn sign_remote_msg(s: &Signer, tx: &[u8], k: u8, claimed: u64, htlcs: &[Htlc]) -> Vec<u8> {
+        let psbt = funding_psbt();
+        let mut w = Writer::new(msg::HSMD_SIGN_REMOTE_COMMITMENT_TX);
+        w.u32(tx.len() as u32);
+        w.bytes(tx);
+        w.u32(psbt.len() as u32);
+        w.bytes(&psbt);
+        w.bytes(&point(s, 5));
+        w.bytes(&point(s, k));
+        w.bool(true);
+        w.u64(claimed);
+        put_htlcs(&mut w, htlcs);
+        w.u32(7500);
+        w.into_vec()
+    }
+
+    fn refusal(o: &Outcome) -> &str {
+        match o {
+            Outcome::Reject(r) => r.as_str(),
+            o => panic!("not refused: {}", outcome(o)),
+        }
+    }
+
+    /// The host named a peer commitment's number in the request, and a
+    /// number below the latest passed as a re-send with no balance check:
+    /// with the peer's commitment 3 signed, a new transaction paying the
+    /// peer the whole channel, at a per-commitment point never used (so
+    /// never revocable), was signed under `commit_num = 0`. The number is
+    /// read off the transaction now and the request must agree; an earlier
+    /// number is refused, and the latest is signed again only as the
+    /// transaction it was.
+    #[test]
+    fn stale_commit_num_does_not_skip_the_balance_check() {
+        // The peer opened: 300,000 atoms are ours, on the peer's commitment
+        // our to_remote.
+        let mut s = paying_signer(false, 10_000, 300_000, 699_000);
+        let mut third = Vec::new();
+        for n in 1..=3 {
+            match sign_remote(&mut s, n, 699_000, 300_000, 1_000) {
+                Outcome::Reply(r) => third = r,
+                o => panic!("honest commitment {n}: {}", outcome(&o)),
+            }
+        }
+        let signed3 = st(&s).remote_signed.expect("recorded");
+        assert_eq!(signed3.0, 3);
+        let before = policy::encode_channel_store(&s.store);
+        s.take_channels_dirty();
+        // The theft: everything to the peer's to_local, nothing to us, at a
+        // fresh point. It is the next commitment (4), named as 0.
+        let theft = |s: &Signer, tx_n: u64| peer_commitment(s, tx_n, 0x21, 999_000, 0, 1_000);
+        let o = s.handle(&req(sign_remote_msg(&s, &theft(&s, 4), 0x21, 0, &[])));
+        println!("peer commitment 4 paying us nothing, named 0: {}", outcome(&o));
+        assert_eq!(refusal(&o), "SIGN_REMOTE_COMMITMENT_TX refused: the request names commitment 0, \
+            but the transaction is commitment 4");
+        // Numbered 0, 1 or 2 in the transaction itself, and named so.
+        for n in 0..3 {
+            let o = s.handle(&req(sign_remote_msg(&s, &theft(&s, n), 0x21, n, &[])));
+            println!("peer commitment {n} paying us nothing, with 3 signed: {}", outcome(&o));
+            assert_eq!(refusal(&o), format!("SIGN_REMOTE_COMMITMENT_TX refused: commitment {n} of the \
+                peer's comes before commitment 3, the latest this device signed: it signs no earlier \
+                one again"));
+            // The honest split under an old number is no re-send either.
+            let old = peer_commitment(&s, n, 9, 699_000, 300_000, 1_000);
+            assert!(refusal(&s.handle(&req(sign_remote_msg(&s, &old, 9, n, &[])))).contains("comes before commitment 3"));
+        }
+        // Numbered 3, the latest: another transaction than the one signed.
+        // The theft, the honest split at another point, and a split one
+        // atom off at the point it signed.
+        for (tx, k) in [(theft(&s, 3), 0x21), (peer_commitment(&s, 3, 0x21, 699_000, 300_000, 1_000), 0x21),
+                        (peer_commitment(&s, 3, 9, 699_001, 299_999, 1_000), 9)] {
+            let o = s.handle(&req(sign_remote_msg(&s, &tx, k, 3, &[])));
+            println!("another peer commitment 3: {}", outcome(&o));
+            assert!(refusal(&o).starts_with("SIGN_REMOTE_COMMITMENT_TX refused: this device already \
+                signed commitment 3 of the peer's as transaction "), "{}", outcome(&o));
+            assert!(refusal(&o).ends_with("is another, and it signs one transaction for each number"));
+        }
+        // Nothing moved, nothing was charged.
+        assert_eq!(policy::encode_channel_store(&s.store), before);
+        assert!(!s.take_channels_dirty());
+        assert_eq!(spent(&s), 0);
+        // The very transaction it signed as 3 signs again, byte for byte
+        // (channeld re-sends it after a reconnect), and records nothing.
+        match sign_remote(&mut s, 3, 699_000, 300_000, 1_000) {
+            Outcome::Reply(r) => assert_eq!(r, third),
+            o => panic!("the commitment it signed, asked again: {}", outcome(&o)),
+        }
+        assert_eq!(policy::encode_channel_store(&s.store), before);
+        assert!(!s.take_channels_dirty());
+        // As the next commitment, the theft meets the balance check.
+        let o = s.handle(&req(sign_remote_msg(&s, &theft(&s, 4), 0x21, 4, &[])));
+        println!("peer commitment 4 paying us nothing, named 4: {}", outcome(&o));
+        assert!(refusal(&o).starts_with("SIGN_REMOTE_COMMITMENT_TX refused: it leaves this wallet 0 \
+            atoms of the channel, 299998 fewer than it tracks: 300000 by commitment 3"), "{}", outcome(&o));
+        // The honest one signs, and its txid is what the record holds.
+        assert!(matches!(sign_remote(&mut s, 4, 699_000, 300_000, 1_000), Outcome::Reply(_)));
+        let signed4 = st(&s).remote_signed.unwrap();
+        assert_eq!(signed4.0, 4);
+        assert_eq!(signed4.1, bitcoin_tx(&peer_commitment(&s, 4, 9, 699_000, 300_000, 1_000)).txid);
+        assert_ne!(signed4.1, signed3.1);
+        // A restarted device holds the same record: the commitment it signed
+        // signs again, another under its number does not.
+        let blob = s.export_channels();
+        let mut t = signer(Policy::Enforce);
+        t.set_limits(s.limits.clone());
+        assert_eq!(t.import_channels(&blob), Ok(1));
+        assert_eq!(st(&t).remote_signed, Some(signed4));
+        assert!(matches!(sign_remote(&mut t, 4, 699_000, 300_000, 1_000), Outcome::Reply(_)));
+        let o = t.handle(&req(sign_remote_msg(&t, &theft(&t, 4), 0x21, 4, &[])));
+        assert!(refusal(&o).contains("already signed commitment 4 of the peer's as transaction"));
+        let o = t.handle(&req(sign_remote_msg(&t, &theft(&t, 0), 0x21, 0, &[])));
+        assert!(refusal(&o).contains("commitment 0 of the peer's comes before commitment 4"));
+        // A store from before the txid was kept: the device cannot tell a
+        // transaction under the latest number is the one it signed, so it
+        // signs none there, and the next number as ever.
+        t.store.get_mut(&PEER, DBID).unwrap().remote_signed = None;
+        let o = sign_remote(&mut t, 4, 699_000, 300_000, 1_000);
+        println!("commitment 4 again, its txid not on record: {}", outcome(&o));
+        assert!(refusal(&o).contains("before it kept the transaction it signs under each number"));
+        assert!(matches!(sign_remote(&mut t, 5, 699_000, 300_000, 1_000), Outcome::Reply(_)));
+        assert_eq!(st(&t).remote_signed.map(|r| r.0), Some(5));
+    }
+
+    /// The same for a commitment of ours: its number is the transaction's,
+    /// and one below the latest validated is not validated again, so it
+    /// never becomes a commitment the host may have signed for broadcast.
+    #[test]
+    fn older_commitment_of_ours_is_not_validated() {
+        let mut s = signer(Policy::Enforce);
+        track(&mut s, true, &[]);
+        for n in 0..=3 {
+            assert!(matches!(validate(&mut s, n, 600_000, 399_000, 1_000), Outcome::Reply(_)));
+        }
+        assert!(matches!(revoke(&mut s, 0), Outcome::Reply(_)));
+        assert!(matches!(revoke(&mut s, 1), Outcome::Reply(_)));
+        let recorded = st(&s).validated.clone();
+        assert_eq!(recorded.iter().map(|v| v.0).collect::<Vec<_>>(), vec![2, 3]);
+        // Commitment 2 is not revoked. Another commitment 2, signed by the
+        // peer, paying the peer all but one atom.
+        let theft = local_commitment(&s, 2, 1, 998_999, 1_000);
+        let sig = funding_sig(&s, &theft, &PEER_FUNDING_SECRET);
+        let o = s.handle(&req(validate_msg(&theft, 2, &sig)));
+        println!("another commitment 2 of ours, paying us 1, with 3 validated: {}", outcome(&o));
+        assert_eq!(refusal(&o), "VALIDATE_COMMITMENT_TX refused: commitment 2 comes before commitment \
+            3, the latest of ours this device tracks: it holds each commitment to the balance of the \
+            one before it, and an earlier one is never signed again");
+        assert_eq!(st(&s).validated, recorded);
+        let o = s.handle(&req(sign_commitment_msg(&s, &theft, 2)));
+        assert!(refusal(&o).contains("is not one this device validated"), "{}", outcome(&o));
+        // Named 4, the next number: the transaction still says 2.
+        let o = s.handle(&req(validate_msg(&theft, 4, &sig)));
+        assert_eq!(refusal(&o), "VALIDATE_COMMITMENT_TX refused: the request names commitment 4, but \
+            the transaction is commitment 2");
+        // Numbered 4 in the transaction: held to the balance.
+        let next = local_commitment(&s, 4, 1, 998_999, 1_000);
+        let o = s.handle(&req(validate_msg(&next, 4, &funding_sig(&s, &next, &PEER_FUNDING_SECRET))));
+        assert!(refusal(&o).contains("it leaves this wallet 1001 atoms of the channel"), "{}", outcome(&o));
+        // A revoked number is refused by name.
+        let revoked = local_commitment(&s, 1, 600_000, 399_000, 1_000);
+        let o = s.handle(&req(validate_msg(&revoked, 1, &funding_sig(&s, &revoked, &PEER_FUNDING_SECRET))));
+        assert_eq!(refusal(&o), "VALIDATE_COMMITMENT_TX refused: commitment 1 is revoked (secrets \
+            revealed through 1)");
+        assert_eq!(st(&s).validated, recorded);
+        // The latest one validates again as it is (the peer re-sends it).
+        assert!(matches!(validate(&mut s, 3, 600_000, 399_000, 1_000), Outcome::Reply(_)));
+        assert_eq!(st(&s).validated, recorded);
+    }
+
+    // ---- Rounding is charged, and counts only HTLCs a channel can carry ----
+
+    /// The rounding allowance was an atom for each HTLC the request listed,
+    /// a `u16` the host chose, and a shortfall within it was signed and
+    /// charged to nothing: 65,535 HTLCs of 0 msat, offered by the peer and
+    /// so needing no approval, let our output fall by 65,537 atoms a
+    /// request, again and again. Such a list is refused; what rounding a
+    /// real list allows is charged to the payment limit, which ends it.
+    #[test]
+    fn htlc_list_cannot_ratchet_the_balance_down() {
+        // The peer opened; 300,000 atoms are ours; the limit is 1,000 a day.
+        let mut s = paying_signer(false, 1_000, 300_000, 699_000);
+        let lowered = |s: &Signer, n: u64, by: u64| peer_commitment(s, n, 9, 699_000 + by, 300_000 - by, 1_000);
+        // 65,535 HTLCs the peer offers, of no value, our output 65,537 lower.
+        let phantom: Vec<Htlc> = (0..65_535).map(|_| htlc(1, 0, 0xEE)).collect();
+        let o = s.handle(&req(sign_remote_msg(&s, &lowered(&s, 1, 65_537), 9, 1, &phantom)));
+        println!("65,535 HTLCs of 0 msat, our output 65,537 lower: {}", outcome(&o));
+        assert_eq!(refusal(&o), "SIGN_REMOTE_COMMITMENT_TX refused: it lists 65535 HTLCs offered by \
+            the peer, more than the 483 a side may have in flight");
+        // One more than a side may carry, and as many HTLCs of ours.
+        let over: Vec<Htlc> = (0..484).map(|_| htlc(1, 1, 0xEE)).collect();
+        let o = s.handle(&req(sign_remote_msg(&s, &lowered(&s, 1, 486), 9, 1, &over)));
+        assert!(refusal(&o).contains("it lists 484 HTLCs offered by the peer"), "{}", outcome(&o));
+        let ours: Vec<Htlc> = (0..484).map(|_| htlc(0, 1, 0xEE)).collect();
+        let o = s.handle(&req(sign_remote_msg(&s, &lowered(&s, 1, 0), 9, 1, &ours)));
+        assert!(refusal(&o).contains("it lists 484 HTLCs offered by this side"), "{}", outcome(&o));
+        // An HTLC of no value is no HTLC, and neither is one of no side.
+        let zero: Vec<Htlc> = (0..483).map(|_| htlc(1, 0, 0xEE)).collect();
+        let o = s.handle(&req(sign_remote_msg(&s, &lowered(&s, 1, 485), 9, 1, &zero)));
+        assert!(refusal(&o).contains("it lists an HTLC of no value (payment hash eeee"), "{}", outcome(&o));
+        let o = s.handle(&req(sign_remote_msg(&s, &lowered(&s, 1, 0), 9, 1, &[htlc(2, 1_000, 0xEE)])));
+        assert!(refusal(&o).contains("offered by neither side"), "{}", outcome(&o));
+        assert_eq!((spent(&s), st(&s).remote_signed.map(|r| r.0)), (0, Some(0)));
+        // The most a list can be: 483 HTLCs of the peer's, each under an
+        // atom (they have no output). Rounding allows 485 atoms, and every
+        // one of them is charged.
+        let most: Vec<Htlc> = (0..483).map(|_| htlc(1, 1, 0xEE)).collect();
+        let o = s.handle(&req(sign_remote_msg(&s, &lowered(&s, 1, 486), 9, 1, &most)));
+        assert!(refusal(&o).contains("it leaves this wallet 299514 atoms of the channel, 1 fewer"), "{}", outcome(&o));
+        let o = s.handle(&req(sign_remote_msg(&s, &lowered(&s, 1, 485), 9, 1, &most)));
+        assert!(matches!(o, Outcome::Reply(_)), "{}", outcome(&o));
+        assert_eq!(spent(&s), 485_000);
+        // Asked again under the same number, 485 lower still: refused, the
+        // number has its transaction.
+        let o = s.handle(&req(sign_remote_msg(&s, &lowered(&s, 1, 970), 9, 1, &most)));
+        assert!(refusal(&o).contains("already signed commitment 1 of the peer's"), "{}", outcome(&o));
+        // Under the next numbers: charged again, until the limit is met.
+        let o = s.handle(&req(sign_remote_msg(&s, &lowered(&s, 2, 970), 9, 2, &most)));
+        assert!(matches!(o, Outcome::Reply(_)), "{}", outcome(&o));
+        assert_eq!(spent(&s), 970_000);
+        let o = s.handle(&req(sign_remote_msg(&s, &lowered(&s, 3, 1_455), 9, 3, &most)));
+        println!("a third 485 atoms of rounding, 970 of 1,000 spent: {}", outcome(&o));
+        assert!(refusal(&o).contains("paying 485000 more msat of asset") &&
+                refusal(&o).contains("would pass its limit of 1000000 msat per 86400 s (970000 msat already spent)"),
+                "{}", outcome(&o));
+        assert_eq!(st(&s).pay.remote.as_ref().map(|t| (t.n, t.value, t.lost)), Some((2, 299_030, 970)));
+
+        // A commitment of ours may come again under its number with other
+        // contents (the peer signs it afresh). Each time it is short, it is
+        // charged: two atoms of rounding five times over meet a limit of 10.
+        let mut s = paying_signer(false, 10, 300_000, 699_000);
+        for i in 1..=5u64 {
+            let o = validate_with(&mut s, 1, 300_000 - 2 * i, 699_000 + 2 * i, 1_000, &[]);
+            assert!(matches!(o, Outcome::Reply(_)), "step {i}: {}", outcome(&o));
+            assert_eq!(spent(&s), 2_000 * i);
+        }
+        let o = validate_with(&mut s, 1, 299_988, 699_012, 1_000, &[]);
+        println!("our commitment 1 a sixth time, two atoms lower again: {}", outcome(&o));
+        assert!(refusal(&o).contains("would pass its limit of 10000 msat"), "{}", outcome(&o));
+        assert_eq!(st(&s).pay.local.as_ref().map(|t| (t.value, t.lost)), Some((299_990, 10)));
+    }
+
+    /// An HTLC listed with no output is left out as dust, or it is not there
+    /// at all: its value is in the commitment's fee, and it is under the
+    /// dust limit of the commitment's owner plus an HTLC transaction's fee.
+    /// Listing one of any value, with no output, cost nothing before.
+    #[test]
+    fn htlc_without_an_output_is_dust() {
+        let with_limits = |our_dust: u64, peer_dust: u64| {
+            let mut s = signer(Policy::Enforce);
+            s.set_now(1_000);
+            track_with_limits(&mut s, false, [our_dust, peer_dust, 10_000, 10_000]);
+            assert!(matches!(validate(&mut s, 0, 300_000, 699_000, 1_000), Outcome::Reply(_)));
+            assert!(matches!(sign_remote(&mut s, 0, 699_000, 300_000, 1_000), Outcome::Reply(_)));
+            s
+        };
+        let mut s = with_limits(5_460, 5_460);
+        // 50,000 atoms the peer is said to offer, with no output and no
+        // balance moved: nowhere in the transaction.
+        let big = htlc(1, 50_000_000, 0xB1);
+        let o = sign_remote_trimmed(&mut s, 1, 699_000, 300_000, 1_000, &[], &[big]);
+        println!("an HTLC of 50,000 atoms listed, nowhere in the transaction: {}", outcome(&o));
+        assert_eq!(refusal(&o), "SIGN_REMOTE_COMMITMENT_TX refused: it lists 1 HTLCs with no output, \
+            50000 atoms in all, but its fee is 1000: an HTLC left out as dust is in the fee");
+        // The same with its value in the fee: 50,000 atoms is not dust.
+        let o = sign_remote_trimmed(&mut s, 1, 649_000, 300_000, 51_000, &[], &[big]);
+        println!("the same, its value in the fee: {}", outcome(&o));
+        assert_eq!(refusal(&o), "SIGN_REMOTE_COMMITMENT_TX refused: it lists an HTLC of 50000000 msat \
+            (payment hash b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1) with no \
+            output, which is not dust: this commitment leaves out an HTLC under 6460 atoms (5460 of \
+            dust limit, and its fee of 1000 for the most an HTLC transaction would cost)");
+        // With its output it is an HTLC like any other.
+        assert!(matches!(sign_remote_with(&mut s, 1, 649_000, 300_000, 1_000, &[big]), Outcome::Reply(_)));
+        // 5,000 atoms is dust here, and is left out.
+        let dust = htlc(1, 5_000_000, 0xB2);
+        assert!(matches!(sign_remote_trimmed(&mut s, 2, 694_000, 300_000, 6_000, &[], &[dust]), Outcome::Reply(_)));
+        // The line is the dust limit and the commitment's own fee: 6,460
+        // atoms here is not under it, a millisatoshi less is.
+        let at = htlc(1, 6_460_000, 0xB3);
+        let o = sign_remote_trimmed(&mut s, 3, 692_540, 300_000, 7_460, &[], &[at]);
+        assert!(refusal(&o).contains("which is not dust: this commitment leaves out an HTLC under 6460 atoms"),
+                "{}", outcome(&o));
+        let under = htlc(1, 6_459_999, 0xB3);
+        let o = sign_remote_trimmed(&mut s, 3, 692_540, 300_000, 7_460, &[], &[under]);
+        assert!(matches!(o, Outcome::Reply(_)), "{}", outcome(&o));
+        assert_eq!(spent(&s), 0);
+        // Each commitment is held to its owner's limit: with ours at 1,000
+        // and the peer's at 5,460, 5,000 atoms is dust on the peer's
+        // commitment and not on ours.
+        let mut s = with_limits(1_000, 5_460);
+        assert!(matches!(sign_remote_trimmed(&mut s, 1, 694_000, 300_000, 6_000, &[], &[dust]), Outcome::Reply(_)));
+        let o = validate_trimmed(&mut s, 1, 300_000, 694_000, 6_000, &[], &[dust]);
+        println!("5,000 atoms left out of our commitment, our dust limit 1,000: {}", outcome(&o));
+        assert!(refusal(&o).contains("VALIDATE_COMMITMENT_TX refused: it lists an HTLC of 5000000 msat") &&
+                refusal(&o).contains("leaves out an HTLC under 2000 atoms (1000 of dust limit"), "{}", outcome(&o));
+        assert!(matches!(validate_with(&mut s, 1, 300_000, 694_000, 1_000, &[dust]), Outcome::Reply(_)));
+    }
+
+    // ---- FORGET_CHANNEL keeps the record; SETUP_CHANNEL does not replace it ----
+
+    fn forget(s: &mut Signer) -> Outcome {
+        let mut w = Writer::new(msg::HSMD_FORGET_CHANNEL);
+        w.bytes(&PEER);
+        w.u64(DBID);
+        let o = s.handle(&main_req(w.into_vec()));
+        // lightningd takes no other answer.
+        assert!(matches!(&o, Outcome::Reply(r) if *r == empty_reply(msg::HSMD_FORGET_CHANNEL_REPLY)),
+                "FORGET_CHANNEL answered {}", outcome(&o));
+        assert!(s.take_refusal().is_none());
+        o
+    }
+
+    /// What `setup_channel` names, to vary one parameter at a time.
+    #[derive(Clone)]
+    struct Setup {
+        outbound: bool,
+        funding: u64,
+        txid: [u8; 32],
+        txout: u16,
+        local_delay: u16,
+        remote_delay: u16,
+        /// The secrets of the peer's revocation, payment, HTLC and delayed
+        /// basepoints and its funding key.
+        keys: [u8; 5],
+        channel_type: Vec<u8>,
+    }
+
+    impl Setup {
+        /// The channel `setup_msg` names.
+        fn of(outbound: bool) -> Setup {
+            Setup {
+                outbound,
+                funding: FUNDING,
+                txid: FUNDING_TXID,
+                txout: 0,
+                local_delay: 144,
+                remote_delay: 144,
+                keys: [1, 2, 3, 4, 5],
+                channel_type: vec![0x10, 0x00],
+            }
+        }
+
+        fn msg(&self, s: &Signer) -> Vec<u8> {
+            let mut w = Writer::new(msg::HSMD_SETUP_CHANNEL);
+            w.bool(self.outbound);
+            w.u64(self.funding);
+            w.u64(0);
+            w.bytes(&self.txid);
+            w.u16(self.txout);
+            w.u16(self.local_delay);
+            w.u16(0);
+            w.bool(false);
+            for k in self.keys {
+                w.bytes(&point(s, k));
+            }
+            w.u16(self.remote_delay);
+            w.u16(0);
+            w.u16(self.channel_type.len() as u16);
+            w.bytes(&self.channel_type);
+            w.into_vec()
+        }
+
+        fn send(&self, s: &mut Signer) -> Outcome {
+            let m = self.msg(s);
+            s.handle(&req(m))
+        }
+    }
+
+    /// FORGET_CHANNEL dropped the channel's record, and the `setup_channel`
+    /// after it made a new one, whose first commitment on each side is the
+    /// baseline, held to nothing: the peer's commitment paying it the whole
+    /// channel was signed. The record is kept, so the same sequence leaves
+    /// the device where it was.
+    #[test]
+    fn forget_and_setup_do_not_rebase_a_live_channel() {
+        // We opened: 600,000 atoms and the 1,000 fee are ours.
+        let mut s = paying_signer(true, 10_000, 600_000, 399_000);
+        assert!(matches!(validate(&mut s, 1, 600_000, 399_000, 1_000), Outcome::Reply(_)));
+        assert!(matches!(sign_remote(&mut s, 1, 399_000, 600_000, 1_000), Outcome::Reply(_)));
+        let theft = |s: &Signer, n: u64| sign_remote_msg(s, &peer_commitment(s, n, 0x21, 999_000, 0, 1_000), 0x21, n, &[]);
+        // What the sequence gave before: on a device with no record of the
+        // channel, that commitment is the baseline, and is signed.
+        let mut blank = signer(Policy::Enforce);
+        track(&mut blank, true, &[]);
+        assert!(matches!(blank.handle(&req(theft(&blank, 0))), Outcome::Reply(_)));
+
+        let before = policy::encode_channel_store(&s.store);
+        s.take_channels_dirty();
+        // 1. FORGET_CHANNEL: answered as ever, and the record is all there.
+        forget(&mut s);
+        assert!(s.has_channel(&PEER, DBID));
+        assert!(!st(&s).closed);
+        assert_eq!(policy::encode_channel_store(&s.store), before);
+        assert!(!s.take_channels_dirty());
+        // 2. SETUP_CHANNEL with the same parameters: a re-send.
+        assert!(matches!(Setup::of(true).send(&mut s), Outcome::Reply(_)));
+        assert_eq!(policy::encode_channel_store(&s.store), before);
+        // 3. The peer's commitment paying it everything: under any number,
+        //    refused.
+        for (n, why) in [(0, "comes before commitment 1, the latest this device signed"),
+                         (1, "already signed commitment 1 of the peer's as transaction"),
+                         (2, "it leaves this wallet 1000 atoms of the channel, 599998 fewer than it tracks")] {
+            let o = s.handle(&req(theft(&s, n)));
+            println!("forget, setup, then peer commitment {n} paying us nothing: {}", outcome(&o));
+            assert!(refusal(&o).starts_with("SIGN_REMOTE_COMMITMENT_TX refused: ") && refusal(&o).contains(why),
+                    "{}", outcome(&o));
+        }
+        assert_eq!(policy::encode_channel_store(&s.store), before);
+        assert_eq!(spent(&s), 0);
+        // The channel is still the one it was: its next commitments sign.
+        assert!(matches!(sign_remote(&mut s, 2, 399_000, 600_000, 1_000), Outcome::Reply(_)));
+        assert!(matches!(validate(&mut s, 2, 600_000, 399_000, 1_000), Outcome::Reply(_)));
+        // Forgotten again and again, and across a restart, the same.
+        forget(&mut s);
+        forget(&mut s);
+        let mut t = signer(Policy::Enforce);
+        t.set_limits(s.limits.clone());
+        assert_eq!(t.import_channels(&s.export_channels()), Ok(1));
+        forget(&mut t);
+        assert!(matches!(Setup::of(true).send(&mut t), Outcome::Reply(_)));
+        assert!(refusal(&t.handle(&req(theft(&t, 3)))).contains("it leaves this wallet 1000 atoms"));
+        // Permissive mode signs what it is asked, and still keeps the record.
+        t.set_policy(Policy::Permissive);
+        forget(&mut t);
+        assert_eq!(st(&t).remote_signed.map(|r| r.0), Some(2));
+    }
+
+    /// After FORGET_CHANNEL and `setup_channel` the device knew of no
+    /// revocation: it validated an old commitment of ours again, on the
+    /// signature the peer gave when it was current, and signed it for
+    /// broadcast, for the peer to take whole. The revocations are kept.
+    #[test]
+    fn forget_and_setup_do_not_revive_a_revoked_commitment() {
+        let mut s = signer(Policy::Enforce);
+        track(&mut s, true, &[]);
+        // Commitment 0 gave us 900,000; by commitment 2 we have paid most
+        // of it away, and 0 and 1 are revoked. The host kept commitment 0
+        // and the peer's signature on it.
+        let old = local_commitment(&s, 0, 900_000, 99_000, 1_000);
+        let old_sig = funding_sig(&s, &old, &PEER_FUNDING_SECRET);
+        assert!(matches!(s.handle(&req(validate_msg(&old, 0, &old_sig))), Outcome::Reply(_)));
+        s.store.get_mut(&PEER, DBID).unwrap().pay = Default::default();
+        for n in 1..=2 {
+            assert!(matches!(validate(&mut s, n, 100_000, 899_000, 1_000), Outcome::Reply(_)));
+        }
+        assert!(matches!(revoke(&mut s, 0), Outcome::Reply(_)));
+        assert!(matches!(revoke(&mut s, 1), Outcome::Reply(_)));
+        // What the sequence gave before: a device with no record validates
+        // the old commitment and signs it for broadcast.
+        let mut blank = signer(Policy::Enforce);
+        track(&mut blank, true, &[]);
+        assert!(matches!(blank.handle(&req(validate_msg(&old, 0, &old_sig))), Outcome::Reply(_)));
+        assert!(matches!(blank.handle(&req(sign_commitment_msg(&blank, &old, 0))), Outcome::Reply(_)));
+
+        let before = policy::encode_channel_store(&s.store);
+        // 1. Forget, 2. set up again.
+        forget(&mut s);
+        assert!(matches!(Setup::of(true).send(&mut s), Outcome::Reply(_)));
+        assert_eq!(st(&s).revoked_through, Some(1));
+        // 3. Validate the revoked commitment on the peer's old signature.
+        let o = s.handle(&req(validate_msg(&old, 0, &old_sig)));
+        println!("forget, setup, then VALIDATE of revoked commitment 0: {}", outcome(&o));
+        assert_eq!(refusal(&o), "VALIDATE_COMMITMENT_TX refused: commitment 0 is revoked (secrets \
+            revealed through 1)");
+        // 4. Sign it for broadcast, under its number or the current one.
+        for claimed in [0, 2] {
+            let o = s.handle(&req(sign_commitment_msg(&s, &old, claimed)));
+            println!("forget, setup, then SIGN_COMMITMENT_TX of revoked commitment 0 (named {claimed}): {}",
+                     outcome(&o));
+            assert_eq!(refusal(&o), "SIGN_COMMITMENT_TX refused: commitment 0 is revoked (secrets \
+                revealed through 1)");
+        }
+        assert_eq!(policy::encode_channel_store(&s.store), before);
+        assert_eq!(st(&s).validated.iter().map(|v| v.0).collect::<Vec<_>>(), vec![2]);
+        assert_eq!(st(&s).broadcast_from, None);
+        // The current commitment is the one it signs.
+        let current = local_commitment(&s, 2, 100_000, 899_000, 1_000);
+        assert!(matches!(s.handle(&req(sign_commitment_msg(&s, &current, 2))), Outcome::Reply(_)));
+    }
+
+    /// A channel the device signed a close of is retired when the node
+    /// forgets it: the record stays, with its funding output, revocations,
+    /// balance and broadcast mark, marked closed, and the device takes no
+    /// commitment step and no `setup_channel` for it from then on, across
+    /// restarts. Both sequences above fail against it at the first step.
+    #[test]
+    fn forgotten_closed_channel_is_kept_and_takes_no_step() {
+        for unilateral in [false, true] {
+            let mut s = paying_signer(true, 10_000, 600_000, 399_000);
+            for n in 1..=2 {
+                assert!(matches!(validate(&mut s, n, 600_000, 399_000, 1_000), Outcome::Reply(_)));
+                assert!(matches!(sign_remote(&mut s, n, 399_000, 600_000, 1_000), Outcome::Reply(_)));
+            }
+            assert!(matches!(revoke(&mut s, 0), Outcome::Reply(_)));
+            assert!(matches!(revoke(&mut s, 1), Outcome::Reply(_)));
+            let ours = s.wallet_sweep_script(4, false);
+            let closing = close(FUNDING_TXID, &[(ours.clone(), 600_500), (peer_script(), 399_000), (Vec::new(), 500)]);
+            let current = local_commitment(&s, 2, 600_000, 399_000, 1_000);
+            // The channel's funding output counts as one this device funds.
+            let secrets = s.kernel().channel_secrets(&PEER, DBID);
+            let funding_out = kernel::TxOutput {
+                asset: [&[0x01u8][..], &[0x55; 32]].concat(),
+                value: [&[0x01u8][..], &FUNDING.to_be_bytes()].concat(),
+                nonce: vec![0x00],
+                script: policy::p2wsh_spk(&s.kernel().funding_wscript(&s.kernel().pubkey_of(&secrets.funding), &point(&s, 5))),
+            };
+            assert!(matches!(s.funding_output(&FUNDING_TXID, 0, &funding_out, kernel::Network::Elements), Some(Ok(_))));
+            // The close: a mutual one, or our commitment signed for broadcast.
+            if unilateral {
+                assert!(matches!(s.handle(&req(sign_commitment_msg(&s, &current, 2))), Outcome::Reply(_)));
+                assert_eq!((st(&s).broadcast_from, st(&s).close_signed), (Some(2), false));
+            } else {
+                assert_eq!(sign_close(&mut s, &closing), Ok(()));
+                assert_eq!((st(&s).broadcast_from, st(&s).close_signed), (None, true));
+            }
+            let live = st(&s).clone();
+            s.take_channels_dirty();
+            forget(&mut s);
+            assert!(s.take_channels_dirty());
+            // The record: all of it, and closed.
+            let kept = st(&s).clone();
+            assert!(kept.closed);
+            assert_eq!((kept.funding_txid, kept.funding_txout, kept.funding_sats), (FUNDING_TXID, 0, FUNDING));
+            assert_eq!((kept.revoked_through, kept.validated_through), (Some(1), Some(2)));
+            assert_eq!((kept.broadcast_from, kept.close_signed), (live.broadcast_from, live.close_signed));
+            assert_eq!((kept.validated.clone(), kept.pay.clone()), (live.validated.clone(), live.pay.clone()));
+            assert_eq!((kept.local_split, kept.remote_split, kept.remote_signed),
+                       (live.local_split, live.remote_split, live.remote_signed));
+            assert!(!kept.predates_validation);
+            // It no longer counts among the channels a payment must fit.
+            assert!(s.store.assets().is_empty());
+            // Forgetting it again changes nothing.
+            forget(&mut s);
+            assert!(!s.take_channels_dirty());
+
+            let closed = "was closed and forgotten";
+            let check = |s: &mut Signer| {
+                let before = policy::encode_channel_store(&s.store);
+                // SETUP_CHANNEL: the same parameters, or others.
+                let o = Setup::of(true).send(s);
+                println!("SETUP_CHANNEL for a closed channel: {}", outcome(&o));
+                assert_eq!(refusal(&o), format!("SETUP_CHANNEL refused: channel {DBID} of peer 02020202 \
+                    {closed}: this device keeps its record and sets up no channel under the same keys again"));
+                let mut other = Setup::of(true);
+                other.txid = [0x45; 32];
+                assert!(refusal(&other.send(s)).contains(closed));
+                // The peer's commitment as a new baseline.
+                for n in [0, 2, 3] {
+                    let o = s.handle(&req(sign_remote_msg(s, &peer_commitment(s, n, 0x21, 999_000, 0, 1_000), 0x21, n, &[])));
+                    assert!(refusal(&o).starts_with("SIGN_REMOTE_COMMITMENT_TX refused: channel") &&
+                            refusal(&o).contains(closed), "{}", outcome(&o));
+                }
+                // The honest next commitments, the peer's and ours.
+                assert!(refusal(&sign_remote(s, 3, 399_000, 600_000, 1_000)).contains(closed));
+                assert!(refusal(&validate(s, 3, 600_000, 399_000, 1_000)).contains(closed));
+                // A revoked commitment of ours, validated and signed
+                // again; and the unrevoked one for broadcast.
+                let old = local_commitment(s, 0, 600_000, 399_000, 1_000);
+                let o = s.handle(&req(validate_msg(&old, 0, &funding_sig(s, &old, &PEER_FUNDING_SECRET))));
+                assert!(refusal(&o).starts_with("VALIDATE_COMMITMENT_TX refused: channel") && refusal(&o).contains(closed));
+                for tx in [&old, &current] {
+                    let o = s.handle(&req(sign_commitment_msg(s, tx, 2)));
+                    assert!(refusal(&o).starts_with("SIGN_COMMITMENT_TX refused: channel") && refusal(&o).contains(closed));
+                }
+                // No secret, no close, no HTLC transaction of the peer's.
+                assert!(refusal(&revoke(s, 2)).contains(closed));
+                assert!(refusal(&revoke(s, 0)).contains(closed));
+                assert!(refusal(&s.handle(&req(mutual_close_msg(s, &closing)))).contains(closed));
+                assert!(refusal(&s.handle(&req(sign_commitment_msg(s, &closing, 7)))).contains(closed));
+                let psbt = funding_psbt();
+                let mut w = Writer::new(msg::HSMD_SIGN_REMOTE_HTLC_TX);
+                w.u32(current.len() as u32);
+                w.bytes(&current);
+                w.u32(psbt.len() as u32);
+                w.bytes(&psbt);
+                w.u16(1);
+                w.bytes(&[0x51]);
+                w.bytes(&point(s, 9));
+                w.bool(false);
+                let o = s.handle(&req(w.into_vec()));
+                assert!(refusal(&o).starts_with("SIGN_REMOTE_HTLC_TX refused: channel") && refusal(&o).contains(closed));
+                // Its funding output is no longer one the device pays into.
+                match s.funding_output(&FUNDING_TXID, 0, &funding_out, kernel::Network::Elements) {
+                    Some(Err(e)) => assert!(e.contains(closed), "{e}"),
+                    _ => panic!("a closed channel's funding output still counts"),
+                }
+                // Nor can the host arm it afresh from the node's data.
+                assert_eq!(s.arm_channel(PEER, DBID, live.clone()), Ok(false));
+                assert_eq!(policy::encode_channel_store(&s.store), before);
+            };
+            check(&mut s);
+            // A restarted device holds the same record.
+            let mut t = signer(Policy::Enforce);
+            t.set_limits(s.limits.clone());
+            assert_eq!(t.import_channels(&s.export_channels()), Ok(1));
+            assert!(st(&t).closed);
+            check(&mut t);
+            // A snapshot's mark spreads to a record already there.
+            let mut u = signer(Policy::Enforce);
+            u.store.insert(PEER, DBID, live.clone());
+            assert_eq!(u.import_channels(&s.export_channels()), Ok(0));
+            assert!(st(&u).closed);
+        }
+    }
+
+    /// The node also forgets channels the device signed no close of: an open
+    /// abandoned before any commitment, whose record holds nothing and is
+    /// dropped; and a channel its peer closed or whose funding never
+    /// confirmed, which the device keeps as it is, since it cannot tell it
+    /// from a live one. A channel that predates validation takes no step
+    /// anyway, and is retired.
+    #[test]
+    fn forget_drops_only_a_record_that_holds_nothing() {
+        // No such channel: answered, nothing to do.
+        let mut s = signer(Policy::Enforce);
+        forget(&mut s);
+        assert!(!s.take_channels_dirty());
+        // Set up and nothing more: dropped, and the keys are free for
+        // another `setup_channel`, with other parameters too.
+        track(&mut s, true, &peer_script());
+        assert!(st(&s).untouched());
+        s.take_channels_dirty();
+        forget(&mut s);
+        assert!(!s.has_channel(&PEER, DBID));
+        assert!(s.take_channels_dirty());
+        let mut other = Setup::of(false);
+        other.txid = [0x45; 32];
+        other.funding = 2 * FUNDING;
+        assert!(matches!(other.send(&mut s), Outcome::Reply(_)));
+        assert_eq!((st(&s).funding_txid, st(&s).funding_sats, st(&s).is_outbound), ([0x45; 32], 2 * FUNDING, Some(false)));
+        // An untouched record is replaced by a later `setup_channel`, too.
+        assert!(matches!(Setup::of(true).send(&mut s), Outcome::Reply(_)));
+        assert_eq!((st(&s).funding_txid, st(&s).is_outbound), (FUNDING_TXID, Some(true)));
+
+        // Each thing the device can learn makes the record one it keeps.
+        let touched: [fn(&mut ChannelState); 6] = [
+            |st| st.revoked_through = Some(0),
+            |st| st.validated_through = Some(0),
+            |st| st.remote_signed = Some((0, [7; 32])),
+            |st| st.remote_split = Some((0, Split::default())),
+            |st| st.pay.asset = Some(AssetKey::Btc),
+            |st| st.clock_issuer = Some(([7; 32], 0)),
+        ];
+        for touch in touched {
+            let mut s = signer(Policy::Enforce);
+            track(&mut s, true, &[]);
+            touch(s.store.get_mut(&PEER, DBID).unwrap());
+            assert!(!st(&s).untouched());
+            forget(&mut s);
+            assert!(s.has_channel(&PEER, DBID) && !st(&s).closed);
+        }
+
+        // The first commitments exchanged, then the open abandoned (or the
+        // peer closed the channel): no close of ours, so the record stays,
+        // live, and the channel goes on if the node comes back to it.
+        let mut s = paying_signer(false, 10_000, 300_000, 699_000);
+        let before = policy::encode_channel_store(&s.store);
+        s.take_channels_dirty();
+        forget(&mut s);
+        assert_eq!(policy::encode_channel_store(&s.store), before);
+        assert!(!s.take_channels_dirty());
+        assert!(matches!(sign_remote(&mut s, 1, 699_000, 300_000, 1_000), Outcome::Reply(_)));
+        assert!(matches!(validate(&mut s, 1, 300_000, 699_000, 1_000), Outcome::Reply(_)));
+
+        // A channel that predates validation: retired, and no longer among
+        // those the wallet is told about.
+        let mut s = paying_signer(false, 10_000, 300_000, 699_000);
+        s.store.get_mut(&PEER, DBID).unwrap().predates_validation = true;
+        assert_eq!(s.predating_channels().len(), 1);
+        forget(&mut s);
+        assert!(st(&s).closed && st(&s).predates_validation);
+        assert!(s.predating_channels().is_empty());
+        assert!(refusal(&Setup::of(false).send(&mut s)).contains("was closed and forgotten"));
+        assert!(refusal(&revoke(&mut s, 0)).contains("was closed and forgotten"));
+    }
+
+    /// `setup_channel` for a channel the device already tracks replaced its
+    /// parameters and kept what the device had learned under the old ones:
+    /// with the funding amount raised, the fee this side pays as opener
+    /// reads larger by as much, and a commitment giving the peer that much
+    /// more left the tracked balance where it was. A frame naming other
+    /// parameters is refused; the same ones are a re-send.
+    #[test]
+    fn setup_channel_does_not_replace_a_tracked_channels_parameters() {
+        let mut s = paying_signer(true, 10_000_000, 600_000, 399_000);
+        let recorded = policy::encode_channel_store(&s.store);
+        // The re-send the proxy makes after every reconnect.
+        s.take_channels_dirty();
+        assert!(matches!(Setup::of(true).send(&mut s), Outcome::Reply(_)));
+        assert_eq!(policy::encode_channel_store(&s.store), recorded);
+        // The funding amount raised by 500,000.
+        let mut raised = Setup::of(true);
+        raised.funding = FUNDING + 500_000;
+        let o = raised.send(&mut s);
+        println!("SETUP_CHANNEL raising a tracked channel's funding amount: {}", outcome(&o));
+        assert_eq!(refusal(&o), format!("SETUP_CHANNEL refused: it names another funding amount than \
+            channel {DBID} of peer 02020202, which this device already tracks: a channel's parameters \
+            are fixed when it is funded"));
+        assert_eq!(st(&s).funding_sats, FUNDING);
+        // So the commitment it was for is held to the real amount: 500,000
+        // of ours to the peer is 500,000 missing.
+        let o = sign_remote(&mut s, 1, 899_000, 100_000, 1_000);
+        assert!(refusal(&o).contains("it leaves this wallet 101000 atoms of the channel, 499998 fewer than it tracks"),
+                "{}", outcome(&o));
+        // Each parameter, one at a time.
+        let variants: Vec<(&str, Box<dyn Fn(&mut Setup)>)> = vec![
+            ("funding outpoint", Box::new(|p| p.txid = [0x45; 32])),
+            ("funding outpoint", Box::new(|p| p.txout = 1)),
+            ("funding amount", Box::new(|p| p.funding = FUNDING - 1)),
+            ("opener", Box::new(|p| p.outbound = false)),
+            ("local to_self_delay", Box::new(|p| p.local_delay = 1)),
+            ("remote to_self_delay", Box::new(|p| p.remote_delay = 2016)),
+            ("remote revocation basepoint", Box::new(|p| p.keys[0] = 0x31)),
+            ("remote payment basepoint", Box::new(|p| p.keys[1] = 0x31)),
+            ("remote HTLC basepoint", Box::new(|p| p.keys[2] = 0x31)),
+            ("remote delayed-payment basepoint", Box::new(|p| p.keys[3] = 0x31)),
+            ("remote funding key", Box::new(|p| p.keys[4] = 0x31)),
+            ("channel type (static_remotekey)", Box::new(|p| p.channel_type = vec![0x00, 0x00])),
+            ("channel type (anchors)", Box::new(|p| p.channel_type = vec![0x40, 0x10, 0x00])),
+            // Bits 172 (taproot covenant), 178 (symmetric) and 180 (settle
+            // clock), beside static_remotekey's 12.
+            ("channel type (taproot covenant, credit)",
+             Box::new(|p| p.channel_type = [&[0x10u8][..], &[0u8; 19][..], &[0x10, 0x00][..]].concat())),
+            ("channel type (symmetric)",
+             Box::new(|p| p.channel_type = [&[0x04u8][..], &[0u8; 20][..], &[0x10, 0x00][..]].concat())),
+            ("channel type (settle clock)",
+             Box::new(|p| p.channel_type = [&[0x10u8][..], &[0u8; 20][..], &[0x10, 0x00][..]].concat())),
+        ];
+        for (what, change) in &variants {
+            let mut p = Setup::of(true);
+            change(&mut p);
+            let o = p.send(&mut s);
+            assert!(refusal(&o).starts_with(&format!("SETUP_CHANNEL refused: it names another {what} than channel")),
+                    "{what}: {}", outcome(&o));
+            assert_eq!(policy::encode_channel_store(&s.store), recorded, "{what}");
+        }
+        assert!(!s.take_channels_dirty());
+        // In permissive mode the frame is answered, and the record stays.
+        s.set_policy(Policy::Permissive);
+        assert!(matches!(raised.send(&mut s), Outcome::Reply(_)));
+        assert_eq!(policy::encode_channel_store(&s.store), recorded);
+        s.set_policy(Policy::Enforce);
+        // The channel goes on under the parameters it was funded with.
+        assert!(matches!(sign_remote(&mut s, 1, 399_000, 600_000, 1_000), Outcome::Reply(_)));
+
+        // A record armed from the node's data has seen no `setup_channel`:
+        // its opener is unknown, and it takes it from the first one, with
+        // what it had learned.
+        let mut a = signer(Policy::Enforce);
+        track(&mut a, true, &[]);
+        let mut armed = st(&a).clone();
+        armed.is_outbound = None;
+        let mut a = signer(Policy::Enforce);
+        assert_eq!(a.arm_channel(PEER, DBID, armed), Ok(true));
+        assert!(matches!(revoke(&mut a, 0), Outcome::Reply(_)));
+        assert!(matches!(Setup::of(true).send(&mut a), Outcome::Reply(_)));
+        assert_eq!((st(&a).is_outbound, st(&a).revoked_through), (Some(true), Some(0)));
+        // From then on the opener is fixed like the rest.
+        assert!(refusal(&Setup::of(false).send(&mut a)).contains("it names another opener"));
     }
 }
 
@@ -8595,6 +9661,9 @@ mod close_output_spend_tests {
             clock_issuer: None,
             clock_seed: None,
             broadcast_from: None,
+            remote_signed: None,
+            close_signed: false,
+            closed: false,
             credit: None,
         }
     }
@@ -8680,6 +9749,9 @@ mod tcov_tests {
             clock_issuer: None,
             clock_seed: None,
             broadcast_from: None,
+            remote_signed: None,
+            close_signed: false,
+            closed: false,
             credit: None,
         }
     }

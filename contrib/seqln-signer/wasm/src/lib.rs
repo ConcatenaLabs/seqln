@@ -471,6 +471,9 @@ impl Signer {
             clock_issuer: None,
             clock_seed: None,
             broadcast_from: None,
+            remote_signed: None,
+            close_signed: false,
+            closed: false,
         };
         self.inner
             .arm_channel(arr33(node_id, "node_id")?, dbid, st)

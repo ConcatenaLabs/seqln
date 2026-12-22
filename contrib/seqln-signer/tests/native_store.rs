@@ -155,6 +155,9 @@ fn channel(k: &Kernel) -> ChannelState {
         clock_issuer: None,
         clock_seed: None,
         broadcast_from: None,
+        remote_signed: None,
+        close_signed: false,
+        closed: false,
     }
 }
 

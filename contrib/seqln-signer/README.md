@@ -76,11 +76,38 @@ What enforce mode checks:
   commitments that value moves only with HTLCs: it falls by the HTLCs this side offered that the
   new commitment settles, and by nothing else; a fee change moves none of it. A commitment that
   leaves this side less, beyond an atom of rounding per HTLC, is refused ("it leaves this wallet
-  … atoms of the channel, … fewer than it tracks"), whatever the payment limit would allow. In
-  permissive mode the shortfall is signed and charged to the limit instead. When this side opened the channel, and
+  … atoms of the channel, … fewer than it tracks"), whatever the payment limit would allow. What
+  rounding does let through is charged to the payment limit, every atom of it, so a shortfall is
+  never free and a host repeating one meets the limit. In
+  permissive mode the shortfall is signed and charged to the limit instead. The list of HTLCs is
+  the host's word, and each entry counts for an atom of rounding, so it is held to what a channel
+  can carry: at most 483 HTLCs offered by each side (BOLT 2's ceiling; `setup_channel` does not
+  carry the number the two nodes negotiated), none of zero value, and one listed with no output
+  must be dust there: together such HTLCs are at most the commitment's fee, where their value is,
+  and each is under the dust limit of the commitment's owner plus what is left of that fee (the
+  commitment's own base fee, which is never below an HTLC transaction's at the same feerate, so
+  the host's word for a feerate is not needed). A channel whose limits the node did not send is
+  held to the first of those two only. When this side opened the channel, and
   so pays the commitment's fee, that fee is at most the payment limit of the channel's asset: a
   host that also ran the peer could otherwise raise the feerate (`update_fee`, which the opener
   sends) until our balance was the fee, and on Sequentia a fee goes to the block proposer.
+- **The number of every commitment**, ours and the peer's: it is read off the transaction (BOLT 3
+  obscures it into the locktime and sequence), and the request must name the same one ("the
+  request names commitment … but the transaction is commitment …"). Taken from the request, a new
+  commitment could be passed under an old number. A commitment numbered below the latest on its
+  side is refused: nothing would hold it to the balance, and a node never needs one again. The
+  latest of the peer's commitments is signed again only as the very transaction the device signed
+  under that number (channeld re-sends a commitment its peer did not acknowledge, byte for byte;
+  the store keeps its txid from version 17), with nothing checked or recorded anew: a second
+  transaction under a number the peer holds a signature for could never be revoked. A commitment
+  of ours may come again under its number with other contents, held to the balance like any other,
+  and one numbered at or below the highest the device revoked is refused. A channel whose latest
+  peer commitment was signed by a device from before version 17 has no txid on record: that
+  commitment is not signed again, and the next one is. So when a node must re-send that
+  commitment (its peer never acknowledged it), or builds with other contents a commitment the
+  device already signed (after a crash between the device's signature and the node's own record
+  of it), the device refuses and the channel steps no further: it is closed unilaterally, on the
+  commitment of ours the device validated.
 - **Broadcasting a commitment of ours** (`SIGN_COMMITMENT_TX`, the signature that lets the host
   put it on chain): the device signs only a transaction whose txid is one of our commitments it
   validated and has not revoked. That request carries no HTLC list, so the device could not
@@ -140,6 +167,27 @@ What enforce mode checks:
   not taken from the request. A device with no record of the channel's commitments (a channel
   armed from the node's own data after the store was lost) reveals only commitment 0 until it has
   validated a later commitment.
+- **A channel's record is kept, and its parameters are fixed**: the record is what tells a
+  revoked commitment from the current one and holds every commitment to the balance, so the
+  device never drops it on the host's word. On `FORGET_CHANNEL` (lightningd sends it whenever it
+  deletes a channel) it drops only a record that holds nothing, an open abandoned before any
+  commitment. A channel it signed a close of (a mutual close, or a commitment of ours for
+  broadcast), or one that predates validation, is retired: the record stays, marked closed, and
+  the device takes no further commitment step for it (no commitment of either side, no HTLC
+  transaction of the peer's, no revocation, no close, no funding output) and no `setup_channel`
+  ("channel … was closed and forgotten"). Any other channel is live as far as the device knows,
+  as the node also forgets a channel its peer closed or whose funding never confirmed, and its
+  record stays as it is: a host that has a live channel forgotten and set up again finds the
+  device where it was. The reply is libhsmd's in every case, because lightningd stops on any
+  other; declining shows only in what the device keeps. What a close paid this wallet is spent as
+  before (those signatures need no record). `setup_channel` for a channel the device has
+  learned something about is a re-send when it names the same parameters (the proxy replays it
+  after every reconnect) and is refused when it names another funding output or amount, opener,
+  delay, key or channel type ("it names another … than channel …, which this device already
+  tracks"); only a record that holds nothing is replaced. A node rebuilt from an empty database
+  numbers its channels from the start again, and so asks for keys the device already holds a
+  record under: restore the node's database, or start the device afresh as the store's section
+  below describes.
 - **Channels from a device that validated nothing**: every channel in a store older than version
   6 (the version the first validating device wrote) predates validation. The device does not know
   such a channel's state before it, and does not take the host's word for it: it signs no
@@ -327,7 +375,9 @@ to take whole, until the channel closes.
 
 The channel store (each channel's parameters, dust limits and reserves, revocation counters,
 recorded balance, whether the peer has reached its reserve, the unrevoked commitments it validated,
-its payment tracking, whether it predates validation and the latest credit note it holds, the
+the number and txid of the peer's commitment it signed last, its payment tracking, whether it
+predates validation, whether the device signed a close of it and whether it is closed and
+forgotten, and the latest credit note it holds, the
 approvals and charges against the payment limits, and the txids of the mutual closes the device
 signed) carries no secret and is authenticated by a MAC keyed from the seed. The native signer keeps it in
 `seqln-signer-channels` in its working directory (or the path in `SEQLN_SIGNER_STORE`): it
@@ -374,7 +424,7 @@ any channel.
 | `src/bin/ecdh_latency.rs` | ECDH hot-path latency probe (in-process vs transport round-trip). |
 | `src/bin/emit_elements_vector.rs` | Emits an Elements v2 PSET `sign_withdrawal` vector for the conformance harness's `SEQLN_WITHDRAWAL_VECTOR` mode. |
 | `tests/tamper.rs` | Enforce-mode theft-rejection test (skips without a captured corpus). |
-| `tests/chstore.rs` | Channel-store persistence contract (`export_channels`/`import_channels` round-trip, MAC refusal, merge semantics). The store carries each channel's opener, upfront shutdown scripts (and the local one's wallet index), dust limits and reserves, revocation counters, recorded balance and unrevoked validated commitments, and imports an older store without them. |
+| `tests/chstore.rs` | Channel-store persistence contract (`export_channels`/`import_channels` round-trip, MAC refusal, merge semantics). The store carries each channel's opener, upfront shutdown scripts (and the local one's wallet index), dust limits and reserves, revocation counters, recorded balance, unrevoked validated commitments, the peer's commitment signed last and the closed mark, and imports an older store without them. |
 | `tests/native_store.rs` | The native binary keeps its store across a restart: a new process refuses a revoked commitment and a close below the recorded balance, which a signer with an empty store signs (the commitment once it has validated it itself). It refuses to start with its store missing, failing its MAC or written by a newer signer, and starts again once the store is back. With the store unwritable it refuses every request, a re-sent revocation included, until a write succeeds. |
 | `wasm/` | `wasm-bindgen` build of the same library for browsers/Node, plus SDK, relay, tests, demo page. |
 | `wasm/test/version_floor.mjs` | The WASM build refuses an INIT below version 6, first or later, and returns no secret with a commitment point. |

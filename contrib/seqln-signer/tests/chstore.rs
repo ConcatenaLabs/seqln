@@ -76,6 +76,11 @@ fn chan(seed: u8) -> ChannelState {
         clock_seed: (seed == 11).then_some(2),
         // And the commitment it signed for broadcast.
         broadcast_from: (seed == 11).then_some(seed as u64 * 7 + 1),
+        // The peer's commitment it signed last, a close it signed, and the
+        // mark of a channel closed and forgotten ride it too.
+        remote_signed: (seed == 20).then_some((seed as u64 + 3, [seed.wrapping_add(15); 32])),
+        close_signed: seed == 20,
+        closed: seed == 20,
     }
 }
 

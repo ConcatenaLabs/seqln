@@ -20,8 +20,14 @@
 //!    HTLCs it offered that the new one settles. The request lists every HTLC
 //!    the commitment carries, including those trimmed as dust (whose value is
 //!    in the fee), so an honest step moves the balance only by HTLCs; one
-//!    that leaves this side less is refused ([`BalanceCheck`]). In permissive
-//!    mode the shortfall is charged to the allowance instead.
+//!    that leaves this side less is refused ([`BalanceCheck`]). Rounding to
+//!    whole atoms may leave it an atom short per HTLC: that much is signed,
+//!    and every atom of it is charged to the allowance, so no shortfall is
+//!    ever free and repeating one runs into the limit. In permissive mode a
+//!    larger shortfall is signed and recorded as lost too.
+//!  * A commitment numbered below the latest the device tracks on its side
+//!    is refused: there is nothing to hold it to, and the node never needs
+//!    one signed or validated again.
 //!
 //! The limit is an amount per asset over a sliding period; Bitcoin is an
 //! asset like any other. By default it is one value in the reference unit,
@@ -631,6 +637,13 @@ pub struct PayTrack {
 /// 483 in flight).
 pub const MAX_OFFERED: usize = 966;
 
+/// The most HTLCs one side may have in flight (BOLT 2: `max_accepted_htlcs`
+/// is at most 483). `setup_channel` does not carry the number the two nodes
+/// negotiated, so the device holds a commitment to this ceiling: at most
+/// this many HTLCs offered by each side. A request listing more is refused
+/// before anything it lists counts for rounding.
+pub const MAX_HTLCS_PER_SIDE: usize = 483;
+
 /// Count of `x` in a sorted multiset.
 fn count(set: &[Offered], x: &Offered) -> usize {
     set.iter().filter(|y| *y == x).count()
@@ -666,8 +679,8 @@ pub struct Plan {
     pub charge_msat: u64,
     pub track: PayTrack,
     /// The balance check of this commitment against the latest one on its
-    /// side: `None` with no earlier one to hold it to (the baseline, or a
-    /// re-sent older commitment), else what it is held to.
+    /// side: `None` only with no earlier one to hold it to (the first the
+    /// device sees on that side), else what it is held to.
     pub balance: Option<BalanceCheck>,
 }
 
@@ -687,6 +700,9 @@ pub struct BalanceCheck {
     pub value: u64,
     /// The atoms it is short by, beyond rounding (0: it matches).
     pub short: u64,
+    /// Every atom it is short by, rounding included: all of it is charged
+    /// to the asset's allowance once the commitment is signed.
+    pub gap: u64,
 }
 
 impl BalanceCheck {
@@ -716,7 +732,14 @@ impl PayTrack {
     ///
     /// `listed` is the number of HTLCs the commitment carries, offered and
     /// received, trimmed or not: each moves a value rounded down to whole
-    /// atoms, which the balance check allows for.
+    /// atoms, which the balance check allows for. The allowance is no free
+    /// pass: whatever the commitment is short by, within rounding or beyond
+    /// it, is added to the side's `lost` and charged.
+    ///
+    /// A commitment numbered below the latest on its side is an error: the
+    /// device has no commitment to hold it to, so it would pass with any
+    /// balance, and no honest node asks for one again (a commitment is
+    /// re-sent under its own number, never an earlier one).
     pub fn plan(
         &self,
         local: bool,
@@ -725,7 +748,7 @@ impl PayTrack {
         value: u64,
         mut offered: Vec<Offered>,
         listed: usize,
-    ) -> Plan {
+    ) -> Result<Plan, String> {
         offered.sort();
         offered.truncate(MAX_OFFERED);
         let (this, other) = if local { (&self.local, &self.remote) } else { (&self.remote, &self.local) };
@@ -738,13 +761,16 @@ impl PayTrack {
         let new_msat = new_offered.iter().fold(0u64, |t, h| t.saturating_add(h.amount_msat));
         let mut track = self.clone();
         track.asset = Some(asset);
-        match this {
-            // An older commitment than the latest on this side (a re-send):
-            // its new HTLCs are checked and charged, the record stays.
-            Some(t) if n < t.n => {
-                return Plan { asset, new_offered, charge_msat: new_msat, track, balance: None };
+        if let Some(t) = this {
+            if n < t.n {
+                return Err(format!(
+                    "commitment {n} comes before commitment {}, the latest of {} this device \
+                     tracks: it holds each commitment to the balance of the one before it, and \
+                     an earlier one is never signed again",
+                    t.n,
+                    if local { "ours" } else { "the peer's" }
+                ));
             }
-            _ => {}
         }
         let (lost, balance) = match this {
             None => (0, None),
@@ -754,16 +780,18 @@ impl PayTrack {
                 // Rounding each amount down to whole atoms moves a value by
                 // at most an atom per HTLC the two commitments carry, and an
                 // atom for each side's main output.
-                let tolerance = 2 + listed as u64 + t.offered.len() as u64 + removed.len() as u64;
-                let step = t.value.saturating_sub(value).saturating_sub(removed_atoms).saturating_sub(tolerance);
+                let listed = listed.min(2 * MAX_HTLCS_PER_SIDE) as u64;
+                let tolerance = 2 + listed + t.offered.len() as u64 + removed.len() as u64;
+                let gap = t.value.saturating_sub(value).saturating_sub(removed_atoms);
                 (
-                    t.lost.saturating_add(step),
+                    t.lost.saturating_add(gap),
                     Some(BalanceCheck {
                         prev_n: t.n,
                         prev_value: t.value,
                         removed_atoms,
                         value,
-                        short: step,
+                        short: gap.saturating_sub(tolerance),
+                        gap,
                     }),
                 )
             }
@@ -778,13 +806,13 @@ impl PayTrack {
         } else {
             track.remote = Some(side);
         }
-        Plan {
+        Ok(Plan {
             asset,
             new_offered,
             charge_msat: new_msat.saturating_add(lost_charge.saturating_mul(1000)),
             track,
             balance,
-        }
+        })
     }
 }
 
@@ -948,42 +976,135 @@ mod tests {
         let a = AssetKey::Asset([7; 32]);
         let t = PayTrack::default();
         // Commitment 0, ours, as the baseline.
-        let p = t.plan(true, 0, a, 600_000, vec![], 0);
+        let p = t.plan(true, 0, a, 600_000, vec![], 0).unwrap();
         assert_eq!((p.new_offered.len(), p.charge_msat), (0, 0));
         let t = p.track;
-        let p = t.plan(false, 0, a, 600_000, vec![], 0);
+        let p = t.plan(false, 0, a, 600_000, vec![], 0).unwrap();
         let t = p.track;
         // We offer 100,000 atoms: on the peer's commitment first, then ours.
-        let p = t.plan(false, 1, a, 600_000, vec![h(1, 100_000_000)], 0);
+        let p = t.plan(false, 1, a, 600_000, vec![h(1, 100_000_000)], 0).unwrap();
         assert_eq!((p.new_offered.len(), p.charge_msat), (1, 100_000_000));
         let t = p.track;
-        let p = t.plan(true, 1, a, 600_000, vec![h(1, 100_000_000)], 0);
+        let p = t.plan(true, 1, a, 600_000, vec![h(1, 100_000_000)], 0).unwrap();
         assert_eq!((p.new_offered.len(), p.charge_msat), (0, 0));
         let t = p.track;
         // It is fulfilled: gone from both, our value down by it; no charge.
-        let p = t.plan(true, 2, a, 500_000, vec![], 0);
+        let p = t.plan(true, 2, a, 500_000, vec![], 0).unwrap();
         assert_eq!(p.charge_msat, 0);
         let t = p.track;
-        let p = t.plan(false, 2, a, 500_000, vec![], 0);
+        let p = t.plan(false, 2, a, 500_000, vec![], 0).unwrap();
         assert_eq!(p.charge_msat, 0);
         let t = p.track;
-        // 5,000 atoms leave with no listed HTLC (a trimmed one): charged
-        // once, though both sides show it.
-        let p = t.plan(true, 3, a, 495_000, vec![], 0);
-        assert_eq!(p.charge_msat, (5_000 - 2) * 1000);
+        // 5,000 atoms leave with no listed HTLC (a trimmed one): every atom
+        // of it is charged, once, though both sides show it.
+        let p = t.plan(true, 3, a, 495_000, vec![], 0).unwrap();
+        assert_eq!(p.charge_msat, 5_000 * 1000);
         let b = p.balance.unwrap();
-        assert_eq!((b.prev_n, b.prev_value, b.removed_atoms, b.value, b.short), (2, 500_000, 0, 495_000, 4_998));
+        assert_eq!((b.prev_n, b.prev_value, b.removed_atoms, b.value, b.short, b.gap),
+                   (2, 500_000, 0, 495_000, 4_998, 5_000));
         assert!(b.refusal().unwrap().starts_with("it leaves this wallet 495000 atoms of the channel, 4998 fewer"));
         let t = p.track;
-        let p = t.plan(false, 3, a, 495_000, vec![], 0);
+        let p = t.plan(false, 3, a, 495_000, vec![], 0).unwrap();
         assert_eq!(p.charge_msat, 0);
         let t = p.track;
         // An HTLC offered again after it resolved is a new one.
-        let p = t.plan(false, 4, a, 495_000, vec![h(1, 100_000_000)], 0);
+        let p = t.plan(false, 4, a, 495_000, vec![h(1, 100_000_000)], 0).unwrap();
         assert_eq!(p.new_offered.len(), 1);
-        // An older commitment does not move the record.
-        let p2 = p.track.plan(false, 2, a, 1, vec![], 0);
-        assert_eq!(p2.track.remote.as_ref().unwrap().n, 4);
+    }
+
+    /// A commitment numbered below the latest on its side has nothing to be
+    /// held to. It passed unchecked as a re-send, whatever it left this
+    /// side: with the peer's commitment 4 tracked at 495,000 atoms, one
+    /// numbered 2 that leaves this side a single atom was planned with no
+    /// balance check and no charge. It is refused, on either side, and so is
+    /// every number below the latest; the latest itself and the next one are
+    /// held to the tracked balance.
+    #[test]
+    fn older_commitment_is_refused_not_passed_unchecked() {
+        let a = AssetKey::Asset([7; 32]);
+        let mut t = PayTrack::default();
+        for n in 0..=4 {
+            t = t.plan(true, n, a, 495_000, vec![], 0).unwrap().track;
+            t = t.plan(false, n, a, 495_000, vec![], 0).unwrap().track;
+        }
+        for local in [false, true] {
+            for n in 0..4 {
+                // The whole balance gone, and the honest split alike.
+                for value in [1, 495_000] {
+                    let e = t.plan(local, n, a, value, vec![], 0).unwrap_err();
+                    assert!(e.contains(&format!("commitment {n} comes before commitment 4")), "{e}");
+                    assert!(e.contains(if local { "of ours" } else { "of the peer's" }), "{e}");
+                }
+            }
+            // The same number and the next are held to the balance.
+            for n in [4, 5] {
+                let p = t.plan(local, n, a, 1, vec![], 0).unwrap();
+                let b = p.balance.expect("held to the tracked balance");
+                assert_eq!((b.prev_n, b.prev_value, b.gap), (4, 495_000, 494_999));
+                assert!(b.refusal().is_some());
+                assert!(t.plan(local, n, a, 495_000, vec![], 0).unwrap().balance.unwrap().refusal().is_none());
+            }
+        }
+    }
+
+    /// A shortfall within the rounding allowance was signed and charged to
+    /// nothing, and the lower value became what the next commitment was held
+    /// to: asked again and again, each request took the allowance once more.
+    /// Every atom a commitment is short by is charged now, so the same walk
+    /// meets the payment limit; and the allowance counts at most the HTLCs a
+    /// channel can carry, whatever number the request states.
+    #[test]
+    fn every_shortfall_is_charged_so_rounding_cannot_ratchet() {
+        let a = AssetKey::Asset([7; 32]);
+        let mut limits = Limits::default();
+        limits.per_asset.insert(a, Some(1_000));
+        let mut ledger = Ledger::default();
+        let mut t = PayTrack::default();
+        t = t.plan(true, 0, a, 600_000, vec![], 0).unwrap().track;
+        t = t.plan(false, 0, a, 600_000, vec![], 0).unwrap().track;
+        // With nothing listed the allowance is two atoms. Two atoms short:
+        // signed, and both charged.
+        let p = t.plan(false, 1, a, 599_998, vec![], 0).unwrap();
+        let b = p.balance.unwrap();
+        assert_eq!((b.short, b.gap), (0, 2));
+        assert!(b.refusal().is_none());
+        assert_eq!(p.charge_msat, 2_000);
+        // Three short is over the allowance: refused.
+        let over = t.plan(false, 1, a, 599_997, vec![], 0).unwrap();
+        assert_eq!(over.balance.unwrap().short, 1);
+        assert!(over.balance.unwrap().refusal().is_some());
+        // The walk: each step two atoms lower. All of it reaches the ledger,
+        // and the limit of 1,000 atoms stops it after 500 steps.
+        let (mut n, mut value, mut steps) = (1u64, 600_000u64, 0u64);
+        loop {
+            let p = t.plan(false, n, a, value - 2, vec![], 0).unwrap();
+            assert!(p.balance.unwrap().refusal().is_none());
+            if ledger.check_spend(&limits, &a, p.charge_msat, 0).is_err() {
+                break;
+            }
+            ledger.charge(a, p.charge_msat, 0);
+            t = p.track;
+            n += 1;
+            value -= 2;
+            steps += 1;
+            assert!(steps <= 500, "the walk never met the limit");
+        }
+        assert_eq!(steps, 500);
+        assert_eq!(600_000 - value, 1_000);
+        assert_eq!(ledger.spent_msat(&a, 0, DEFAULT_PERIOD_SECS), 1_000 * 1000);
+        assert_eq!(t.remote.as_ref().unwrap().lost, 1_000);
+        // The loss shows on our commitment too, and is charged once.
+        let p = t.plan(true, 1, a, value, vec![], 0).unwrap();
+        assert_eq!((p.balance.unwrap().gap, p.charge_msat), (1_000, 0));
+        // A request stating 65,535 HTLCs: the allowance counts no more than
+        // a channel can carry, 483 from each side.
+        let t0 = PayTrack::default().plan(false, 0, a, 600_000, vec![], 0).unwrap().track;
+        let most = 2 + 2 * MAX_HTLCS_PER_SIDE as u64;
+        let p = t0.plan(false, 1, a, 600_000 - most, vec![], 65_535).unwrap();
+        assert_eq!((p.balance.unwrap().short, p.charge_msat), (0, most * 1000));
+        let p = t0.plan(false, 1, a, 600_000 - 65_537, vec![], 65_535).unwrap();
+        assert_eq!(p.balance.unwrap().short, 65_537 - most);
+        assert!(p.balance.unwrap().refusal().is_some());
     }
 }
 
