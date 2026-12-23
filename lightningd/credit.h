@@ -15,14 +15,24 @@
  * payment for the holder arrives) and sends each to the holder's node in
  * the custom peer message SEQ_CREDIT_NOTE_MSG, again whenever the channel
  * reconnects.  The holder's node checks a note against the channel's credit
- * key, keeps it, and hands its latest to channeld (which tells the signer,
- * and refuses an update that leaves the provider's balance unable to pay it)
- * and to onchaind (which claims it once a commitment is on chain). */
+ * key and against what the provider's balance can pay, keeps it, and hands its
+ * latest to channeld (which tells the signer, and refuses an update that
+ * leaves the provider's balance unable to pay it) and every one it can
+ * enforce to onchaind (which claims the highest that the provider's output
+ * can pay once a commitment is on chain).
+ *
+ * A note is worth what the provider's output can pay: CLAIM takes it out of
+ * that output, so one for more can never be claimed, whoever signed it.  It
+ * is refused when it arrives, and wherever the highest note is acted on
+ * (channeld's floor, the close, the claim) one that cannot be paid gives way
+ * to the highest that can: no note the provider signs takes back the credit
+ * of an earlier one. */
 #include "config.h"
 #include <bitcoin/preimage.h>
 #include <bitcoin/signature.h>
 #include <ccan/crypto/sha256/sha256.h>
 #include <ccan/short_types/short_types.h>
+#include <common/amount.h>
 
 struct channel;
 struct lightningd;
@@ -53,17 +63,24 @@ bool channel_has_credit(const struct channel *channel);
 struct credit_note *channel_credit_latest(const tal_t *ctx,
 					  struct channel *channel);
 
-/* What a mutual close of @channel moves from the provider's side to the
- * holder's: the latest note's credit (for the holder, the highest it can
- * enforce; for the provider, the highest it issued).  0 if none. */
-u64 channel_credit_owed(struct channel *channel);
+/* What a mutual close of @channel moves from the provider's side, which
+ * holds @provider_side, to the holder's: the credit of the highest note
+ * (for the holder, that it can enforce; for the provider, that it issued)
+ * which that side can pay.  0 if none. */
+u64 channel_credit_owed(struct channel *channel,
+			struct amount_sat provider_side);
 
 /* channeld for @channel was just started: the provider sends its latest
  * note to the holder, the holder hands its latest to channeld. */
 void credit_channel_started(struct channel *channel);
 
-/* onchaind for @channel was just started: hand it the latest note. */
+/* onchaind for @channel was just started: hand it every note we can
+ * enforce. */
 void credit_onchaind_started(struct channel *channel);
+
+/* channeld's channeld_credit_note_unpayable: the provider's output cannot
+ * pay the note we handed it.  It gets the next one below. */
+void credit_channeld_unpayable(struct channel *channel, const u8 *msg);
 
 /* A SEQ_CREDIT_NOTE_MSG from @peer_id.  Returns false if @msg is not one. */
 bool credit_handle_peer_msg(struct lightningd *ld,

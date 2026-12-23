@@ -205,8 +205,13 @@ What enforce mode checks:
   on a credit channel it opened it signs no commitment. When the node tells it of a note
   (`HSMD_CREDIT_NOTE`), it checks the note names this channel (BOLT 2's id from the funding
   outpoint), carries the signature of the channel's credit key (the provider's funding key,
-  tweaked), and, when a preimage comes with it, that the preimage opens the note's payment hash;
-  in enforce mode it refuses one that fails. It keeps the latest (the highest credit, its
+  tweaked), and, when a preimage comes with it, that the preimage opens the note's payment hash.
+  It also holds the note to what can pay it: CLAIM takes a note's credit out of the provider's
+  output and leaves the rest there, so a note for as much as that output holds, or more, can
+  never be claimed, and kept as the highest it would stand in for the notes that can. The credit
+  must be less than the provider's output can hold (the funding less this side's output, the fee
+  and the anchors) on each commitment the device has recorded, ours and the peer's. In enforce
+  mode it refuses a note that fails any of these. It keeps the latest (the highest credit, its
   preimage once known) in its store. It validates the channel's commitments against the credit
   trees: the provider's output on our commitment is the tree of CLAIM and PROVIDER under no key
   path, its `to_local` on its own commitment has CLAIM beside DELAY and REVOKE, and each CLAIM

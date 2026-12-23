@@ -238,6 +238,19 @@ u32 approx_max_feerate(const struct channel *channel);
 bool can_opener_afford_feerate(const struct channel *channel, u32 feerate);
 
 /**
+ * channel_credit_payable: can the provider's output pay a credit note?
+ * @channel: The channel (a credit channel: its opener provides)
+ * @credit: the note's cumulative credit, atoms of the channel's asset.
+ *
+ * SEQUENTIA: a note's CLAIM (common/credit_scripts.h) pays it out of the
+ * provider's output of a commitment and leaves the rest there.  True if
+ * each side's commitment, as it stands and as the changes under way make
+ * it, pays the provider more than @credit: a note of more could not be
+ * claimed from it, whatever the provider signed.
+ */
+bool channel_credit_payable(const struct channel *channel, u64 credit);
+
+/**
  * htlc_dust_ok: will this feerate keep our dusted htlc's beneath
  * 		 the updated feerate?
  *

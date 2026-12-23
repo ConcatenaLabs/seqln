@@ -862,7 +862,8 @@ void wallet_sym_clock_load(struct wallet *w, struct channel *channel);
 
 /* SEQUENTIA: credit notes (lightningd/credit.h). */
 struct credit_note;
-/* Save @n for channel @chan_dbid, or add its preimage to the one saved. */
+/* Save @n for channel @chan_dbid.  If a note of that credit is saved with
+ * no preimage and @n has one, the saved note becomes @n. */
 void wallet_credit_note_save(struct wallet *w, u64 chan_dbid, bool issued,
 			     const struct credit_note *n);
 /* The highest note, only one with its preimage if @need_preimage. */

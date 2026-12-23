@@ -1805,6 +1805,11 @@ static unsigned channel_msg(struct subd *sd, const u8 *msg, const int *fds)
 	case WIRE_CHANNELD_UPGRADED:
 		handle_channel_upgrade(sd->channel, msg);
 		break;
+	case WIRE_CHANNELD_CREDIT_NOTE_UNPAYABLE:
+		/* SEQUENTIA: a credit note the provider's output cannot pay
+		 * (lightningd/credit.h). */
+		credit_channeld_unpayable(sd->channel, msg);
+		break;
 	/* And we never get these from channeld. */
 	case WIRE_CHANNELD_INIT:
 	case WIRE_CHANNELD_FUNDING_DEPTH:

@@ -509,10 +509,14 @@ void peer_start_closingd(struct channel *channel, struct peer_fd *peer_fd)
 	their_sat = amount_msat_to_sat_round_down(their_msat);
 	/* SEQUENTIA: on a credit channel (lightningd/credit.h) the close pays
 	 * the holder what the latest note owes it, out of the provider's side,
-	 * as the CLAIM leaf would on chain.  The two sides sign the same close
-	 * only if they agree on that note; if not, neither signature checks
-	 * and the channel goes to chain, where the holder claims its note. */
-	credit = amount_sat(channel_credit_owed(channel));
+	 * as the CLAIM leaf would on chain: the highest note that side can
+	 * pay, since a note for more could not be claimed on chain either.
+	 * The two sides sign the same close only if they agree on that note;
+	 * if not, neither signature checks and the channel goes to chain,
+	 * where the holder claims its note. */
+	credit = amount_sat(channel_credit_owed(channel,
+						channel->opener == LOCAL
+						? our_sat : their_sat));
 	if (!amount_sat_is_zero(credit)) {
 		struct amount_sat *provider, *holder;
 

@@ -257,16 +257,17 @@ msgdata,onchaind_spend_created,expect_to_succeed,bool,
 msgdata,onchaind_spend_created,num_witnesses,u32,
 msgdata,onchaind_spend_created,witness,onchain_witness_element,num_witnesses
 
-# SEQUENTIA: a credit channel's latest enforceable note (lightningd/credit.h),
-# which onchaind claims from the provider's balance output.
+# SEQUENTIA: a note of a credit channel that we can enforce
+# (lightningd/credit.h), one message for each.  onchaind claims the provider's
+# balance output with the highest of them that the output can pay.
 msgtype,onchaind_credit_note,5050
 msgdata,onchaind_credit_note,credit,u64,
 msgdata,onchaind_credit_note,payment_hash,sha256,
 msgdata,onchaind_credit_note,sig,bip340sig,
 msgdata,onchaind_credit_note,preimage,preimage,
 
-# SEQUENTIA: claim a credit output (common/credit_scripts.h) with our latest
-# note: input 0 spends it by its CLAIM leaf (witness <sig> <credit> <preimage>
+# SEQUENTIA: claim a credit output (common/credit_scripts.h) with the note
+# of ours that takes most from it: input 0 spends it by its CLAIM leaf (witness <sig> <credit> <preimage>
 # <leaf> <control block>, no signature of ours), output 0 returns what
 # remains, b - credit, to the same script, output 1 pays what the note still
 # owes, credit - (b - its value), to the holder's script; the fee comes from

@@ -282,9 +282,11 @@ struct amount_sat channel_reserve_of(const struct channel *channel,
 {
 	struct amount_sat reserve = channel->config[!side].channel_reserve;
 
+	/* A floor no balance could reach refuses every update that needs
+	 * room above it: it never brings the daemon down. */
 	if (side == channel->opener
 	    && !amount_sat_add(&reserve, reserve, channel->credit_floor))
-		abort();
+		reserve = AMOUNT_SAT(UINT64_MAX);
 	return reserve;
 }
 

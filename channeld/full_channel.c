@@ -272,8 +272,8 @@ static size_t gather_lane_htlcs(const tal_t *ctx,
 	return num_other_side;
 }
 
-/* The channel's own lane: every HTLC of a channel of one asset.  Fees,
- * reserves and dust are counted in it alone. */
+/* The channel's own lane: every HTLC of a channel of one asset.  Fees
+ * and reserves are counted in it alone. */
 static size_t gather_htlcs(const tal_t *ctx,
 			   const struct channel *channel,
 			   enum side side,
@@ -746,6 +746,57 @@ static bool local_opener_has_fee_headroom(const struct channel *channel,
 	return false;
 }
 
+/* SEQUENTIA: what @side's commitment pays the opener with these HTLCs:
+ * its balance less the commitment's fee (and the anchors).  False if it
+ * cannot pay them. */
+static bool opener_output(const struct channel *channel, enum side side,
+			  const struct htlc **committed,
+			  const struct htlc **adding,
+			  const struct htlc **removing,
+			  struct amount_sat *out)
+{
+	enum side opener = channel->opener;
+	struct balance balance;
+	struct amount_msat msat;
+
+	to_balance(&balance, channel->view[side].owed[opener]);
+	for (size_t i = 0; i < tal_count(removing); i++)
+		balance_remove_htlc(&balance, removing[i], opener);
+	for (size_t i = 0; i < tal_count(adding); i++)
+		balance_add_htlc(&balance, adding[i], opener);
+	if (!balance_ok(&balance, &msat))
+		return false;
+	*out = amount_msat_to_sat_round_down(msat);
+	if ((channel_has(channel, OPT_ANCHOR_OUTPUTS_DEPRECATED)
+	     || channel_has(channel, OPT_ANCHORS_ZERO_FEE_HTLC_TX))
+	    && !amount_sat_sub(out, *out, AMOUNT_SAT(660)))
+		return false;
+	return amount_sat_sub(out, *out,
+			      fee_for_htlcs(channel, committed, adding,
+					    removing, side));
+}
+
+bool channel_credit_payable(const struct channel *channel, u64 credit)
+{
+	for (enum side side = 0; side < NUM_SIDES; side++) {
+		const struct htlc **committed, **adding, **removing;
+		struct amount_sat now, next;
+
+		gather_htlcs(tmpctx, channel, side, &committed, &removing,
+			     &adding);
+		/* The commitment @side holds, and the one the changes under
+		 * way make of it: a claim leaves the provider's output
+		 * something, so it pays a note only out of more. */
+		if (!opener_output(channel, side, committed, NULL, NULL, &now)
+		    || !opener_output(channel, side, committed, adding,
+				      removing, &next)
+		    || !amount_sat_greater(now, amount_sat(credit))
+		    || !amount_sat_greater(next, amount_sat(credit)))
+			return false;
+	}
+	return true;
+}
+
 /* SEQUENTIA: can @sender, in @recipient's view, pay @adding in lane @lane
  * (not the channel's own)?  Such a lane carries no reserve and pays no fee
  * (common/sym_lanes.h). */
@@ -913,15 +964,10 @@ static enum channel_add_err add_htlc(struct channel *channel,
 		return CHANNEL_ERR_TOO_MANY_HTLCS;
 	}
 
-	/* SEQUENTIA: another lane than the channel's own moves only its
-	 * balance. */
-	if (lane != 0) {
-		if (enforce_aggregate_limits
-		    && !lane_room(channel, recipient, lane, adding, removing,
-				  sender))
-			return CHANNEL_ERR_CHANNEL_CAPACITY_EXCEEDED;
-		goto add;
-	}
+	/* SEQUENTIA: the limits below count the HTLC's own lane, in that
+	 * lane's atoms (@committed, @adding and @removing are its HTLCs): the
+	 * value in flight and the dust exposure are capped in every lane as
+	 * in the channel's own. */
 
 	/* These cannot overflow with HTLC amount limitations, but
 	 * maybe adding could later if they try to add a maximal HTLC. */
@@ -966,7 +1012,17 @@ static enum channel_add_err add_htlc(struct channel *channel,
 	 *      - SHOULD send a `warning` and close the connection, or send an
 	 *       `error` and fail the channel.
 	 */
-	if (enforce_aggregate_limits) {
+	/* SEQUENTIA: another lane than the channel's own carries no reserve
+	 * and pays no fee (common/sym_lanes.h): its sender need only hold
+	 * the amount in it. */
+	if (lane != 0) {
+		if (htlc_fee)
+			*htlc_fee = AMOUNT_SAT(0);
+		if (enforce_aggregate_limits
+		    && !lane_room(channel, recipient, lane, adding, removing,
+				  sender))
+			return CHANNEL_ERR_CHANNEL_CAPACITY_EXCEEDED;
+	} else if (enforce_aggregate_limits) {
 		struct amount_msat remainder;
 		struct amount_sat fee = fee_for_htlcs(channel,
 						      committed,
@@ -1113,7 +1169,7 @@ static enum channel_add_err add_htlc(struct channel *channel,
 		if (err_immediate_failures)
 			return CHANNEL_ERR_DUST_FAILURE;
 	}
-add:
+
 	dump_htlc(htlc, "NEW:");
 	htlc_map_add(channel->htlcs, tal_steal(channel, htlc));
 	if (htlcp)
