@@ -10,13 +10,15 @@ Hashed region (non-dynafed signed block, SER_GETHASH):
   version(4) prev(32) merkle(32) time(4) height(4)
   anchor_height(4) anchor_hash(32)          <-- Sequentia anchor
   challenge_varint challenge_bytes          <-- proof challenge (hashed)
-  [solution excluded from the hash]
+  [solution and >= pos_finality_height pos_witness excluded from the hash]
 blockhash = double_SHA256(that region), reversed for display.
 """
 import hashlib
 import os
 import subprocess
 import sys
+
+POS_FINALITY_HEIGHT = 265500
 
 # Point this at any reachable Sequentia testnet node (local, or an SSH tunnel to
 # a remote one). Connection comes from the environment so no host or credential
@@ -64,15 +66,27 @@ def recompute(block_hex):
     off += clen                      # challenge bytes (hashed); solution excluded
     hashed = b[:off]
     h = hashlib.sha256(hashlib.sha256(hashed).digest()).digest()[::-1].hex()
+    slen, off = read_varint(b, off)
+    off += slen
+    if height >= POS_FINALITY_HEIGHT:
+        wit_start = off
+        wlen, off = read_varint(b, off)
+        if off - wit_start != 1 or wlen not in (0, 114) or off + wlen > len(b):
+            raise ValueError(f"invalid pos_witness len={wlen} at height {height}")
+        off += wlen
+    ntx, off = read_varint(b, off)
+    if ntx < 1 or off >= len(b):
+        raise ValueError(f"invalid tx count={ntx} at height {height}")
     return h, height, anchor_height, anchor_hash, False
 
 
 def main():
     tip = int(cli("getblockcount"))
-    # spread across the whole chain + dense near the tip + exact tip
+    # spread across the whole chain + finality boundary + dense near the tip + exact tip
     heights = sorted(set([1, 2, 3, 50, 100, 500, 1000, 2500, 5000, 7777,
                           10000, 12500, 15000, 16000, 17000, 18000, 18100,
-                          18150, tip - 2, tip - 1, tip]))
+                          18150, POS_FINALITY_HEIGHT - 1, POS_FINALITY_HEIGHT,
+                          POS_FINALITY_HEIGHT + 1, tip - 2, tip - 1, tip]))
     heights = [h for h in heights if 1 <= h <= tip]
     ok = fail = dyna = 0
     print(f"node tip = {tip}; validating {len(heights)} sampled blocks\n")

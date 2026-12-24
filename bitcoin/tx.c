@@ -754,10 +754,15 @@ struct bitcoin_tx *bitcoin_tx_from_hex(const tal_t *ctx, const char *hex,
 	if (!end)
 		end = hex + hexlen;
 
+	/* Allocate one trailing zero sentinel byte: libwally's analyze_tx()
+	 * peeks *p in ensure_varint()/ensure_commitment() before checking
+	 * end - p, which otherwise reads 1 byte past the end on truncated
+	 * transactions. */
 	len = hex_data_size(end - hex);
-	p = linear_tx = tal_arr(ctx, u8, len);
+	p = linear_tx = tal_arr(ctx, u8, len + 1);
 	if (!hex_decode(hex, end - hex, linear_tx, len))
 		goto fail;
+	linear_tx[len] = 0;
 
 	tx = pull_bitcoin_tx(ctx, &p, &len);
 	if (!tx)

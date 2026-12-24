@@ -268,6 +268,7 @@ const struct chainparams networks[] = {
      .testnet = true,
      .fee_asset_tag = sequentia_testnet_fee_asset,
      .has_anchor_header = true,
+     .pos_finality_height = 265500,
      .has_tapscript_introspection = true,
      .bip32_key_version = {.bip32_pubkey_version = BIP32_VER_TEST_PUBLIC,
 			   .bip32_privkey_version = BIP32_VER_TEST_PRIVATE},

@@ -56,6 +56,10 @@ struct chainparams {
 	 * 32-byte hash) inserted after block_height, committed under
 	 * SER_GETHASH.  The block parser must pull+hash those 36 bytes. */
 	const bool has_anchor_header;
+	/* SEQUENTIA: first block height at which CBlockHeader serializes
+	 * proof.pos_witness (CompactSize 0 or 114 bytes) immediately after
+	 * proof.solution, excluded from SER_GETHASH.  0 disables. */
+	const u32 pos_finality_height;
 	/* SEQUENTIA: the chain's tapscript has the Elements introspection
 	 * opcodes (OP_INSPECTOUTPUT*, OP_PUSHCURRENTINPUTINDEX, the 64-bit
 	 * arithmetic and OP_ECMULSCALARVERIFY), and this fork's channel types
