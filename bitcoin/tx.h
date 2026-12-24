@@ -183,6 +183,8 @@ int bitcoin_tx_add_input(struct bitcoin_tx *tx,
 bool wally_tx_input_spends(const struct wally_tx_input *input,
 			   const struct bitcoin_outpoint *outpoint);
 
+bool wally_tx_output_is_explicit(const struct wally_tx_output *output);
+
 struct amount_asset
 wally_tx_output_get_amount(const struct wally_tx_output *output);
 
