@@ -3469,6 +3469,15 @@ bool wallet_extract_owned_outputs(struct wallet *w,
 		if (!wallet_can_spend(w, txout->script, txout->script_len, &keyindex, &addrtype))
 			continue;
 
+		/* Skip confidential outputs on elements: we have no blinding keys
+		 * and cannot read or spend them. */
+		if (chainparams->is_elements && !wally_tx_output_is_explicit(txout)) {
+			log_unusual(w->log,
+				    "Ignoring confidential output %zu to our wallet",
+				    i);
+			continue;
+		}
+
 		got_utxo(w, keyindex, addrtype, wtx, i, is_coinbase, blockheight, NULL);
 		matched = true;
 		if (outputs)
@@ -8250,6 +8259,9 @@ static void mutual_close_p2pkh_catch(struct bitcoind *bitcoind,
 				if (!memeq(txout->script, txout->script_len,
 					   missing->addrs[n].scriptpubkey,
 					   tal_bytelen(missing->addrs[n].scriptpubkey)))
+					continue;
+				if (chainparams->is_elements
+				    && !wally_tx_output_is_explicit(txout))
 					continue;
 				got_utxo(w, missing->addrs[n].keyidx, ADDR_BECH32,
 					 wtx, outnum, i == 0, &height, &outp);

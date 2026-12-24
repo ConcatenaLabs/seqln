@@ -901,6 +901,19 @@ bool wally_tx_input_spends(const struct wally_tx_input *input,
 	return input->index == outpoint->n;
 }
 
+bool wally_tx_output_is_explicit(const struct wally_tx_output *output)
+{
+	if (!chainparams->is_elements)
+		return true;
+
+	return output->asset != NULL
+		&& output->asset_len == WALLY_TX_ASSET_CT_ASSET_LEN
+		&& output->asset[0] == WALLY_TX_ASSET_CT_EXPLICIT_PREFIX
+		&& output->value != NULL
+		&& output->value_len == WALLY_TX_ASSET_CT_VALUE_UNBLIND_LEN
+		&& output->value[0] == WALLY_TX_ASSET_CT_EXPLICIT_PREFIX;
+}
+
 /* FIXME(cdecker) Make the caller pass in a reference to amount_asset, and
  * return false if unintelligible/encrypted. (WARN UNUSED). */
 struct amount_asset
@@ -909,13 +922,17 @@ wally_tx_output_get_amount(const struct wally_tx_output *output)
 	struct amount_asset amount;
 	be64 raw;
 
+	BUILD_ASSERT(WALLY_TX_ASSET_CT_ASSET_LEN == sizeof(amount.asset));
+	BUILD_ASSERT(WALLY_TX_ASSET_CT_VALUE_UNBLIND_LEN == 1 + sizeof(raw));
+
 	if (chainparams->is_elements) {
 		assert(output->asset_len == sizeof(amount.asset));
 		memcpy(&amount.asset, output->asset, sizeof(amount.asset));
-		/* We currently only support explicit value
-		 * asset tags, others are confidential, so
-		 * don't even try to assign a value to it. */
-		if (output->asset[0] == 0x01) {
+		/* Only explicit asset and explicit value commitments
+		 * (0x01 || 8-byte BE value) carry a readable amount; blinded
+		 * values have prefix 0x08/0x09 (33 bytes) and must not be
+		 * read as an amount. */
+		if (wally_tx_output_is_explicit(output)) {
 			memcpy(&raw, output->value + 1, sizeof(raw));
 			amount.value = be64_to_cpu(raw);
 		} else {

@@ -1032,6 +1032,17 @@ static void dual_funding_found(struct lightningd *ld,
 			       const struct txlocator *loc,
 			       struct channel_inflight *inflight)
 {
+	const char *asset_err;
+
+	asset_err = channel_check_funding_asset(tmpctx, tx, outnum,
+						&inflight->funding->outpoint,
+						inflight->channel->channel_asset);
+	if (asset_err) {
+		channel_fail_permanent(inflight->channel, REASON_PROTOCOL,
+				       "%s", asset_err);
+		return;
+	}
+
 	/* Kill it if the channel funding isn't a valid scid */
 	if (!depthcb_update_scid(inflight->channel,
 				 &inflight->funding->outpoint,

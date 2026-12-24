@@ -97,7 +97,7 @@ static struct command_result *param_newaddr(struct command *cmd,
 	else if (!chainparams->is_elements && json_tok_streq(buffer, tok, "p2tr"))
 		**addrtype = ADDR_P2TR;
 	else if (json_tok_streq(buffer, tok, "all"))
-		**addrtype = ADDR_ALL;
+		**addrtype = chainparams->is_elements ? ADDR_BECH32 : ADDR_ALL;
 	else if (chainparams->is_elements)
 		/* No P2TR here: hsmd cannot sign a taproot wallet input on an
 		 * elements chain. */

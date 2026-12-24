@@ -1086,6 +1086,9 @@ static void topo_add_utxos(struct chain_topology *topo, struct block *b)
 				continue;
 			if (!is_p2wsh(output->script, output->script_len, NULL))
 				continue; /* We only care about p2wsh utxos */
+			if (chainparams->is_elements
+			    && !wally_tx_output_is_explicit(output))
+				continue;
 
 			struct amount_asset amt = bitcoin_tx_output_get_amount(tx, n);
 			/* Sequentia: asset (issued-asset) Lightning channels have a
