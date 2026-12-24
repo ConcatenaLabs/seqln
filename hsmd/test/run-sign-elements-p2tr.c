@@ -1,4 +1,5 @@
 #include "config.h"
+#include "../libhsmd.c"
 #include <assert.h>
 #include <bitcoin/chainparams.h>
 #include <bitcoin/psbt.h>
@@ -155,6 +156,7 @@ static struct wally_psbt *sign_via_hsmd(const tal_t *ctx,
 	assert(reply != NULL);
 	assert(!hsmd_failed_called);
 	assert(fromwire_hsmd_sign_withdrawal_reply(ctx, reply, &signed_psbt));
+	tal_free(reply);
 	return signed_psbt;
 }
 
@@ -283,6 +285,7 @@ int main(int argc, char *argv[])
 	run_mixed_p2wpkh_and_p2tr_case(client, keyidx, p2wpkh_spk,
 				       p2tr_btc_tweak, dest_spk);
 
+	secretstuff.bip32_seed = tal_free(secretstuff.bip32_seed);
 	common_shutdown();
 	return 0;
 }
