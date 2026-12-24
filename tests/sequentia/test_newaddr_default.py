@@ -24,6 +24,8 @@ def test_newaddr_default_is_spendable(node_factory, bitcoind):
     assert list(plain) == ['bech32'], plain
     every = l1.rpc.newaddr('all')
     assert list(every) == ['bech32'], every
+    addrs = l1.rpc.listaddresses()['addresses']
+    assert all('p2tr' not in a for a in addrs), addrs
     with pytest.raises(RpcError, match="should be 'bech32' or 'all' on sequentia-regtest, not 'p2tr'"):
         l1.rpc.newaddr('p2tr')
 

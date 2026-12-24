@@ -28,7 +28,10 @@
 #include <stddef.h>
 #include <wally_bip32.h>
 #include <wally_bip39.h>
+#include <wally_crypto.h>
+#include <wally_map.h>
 #include <wally_psbt.h>
+#include <wally_transaction.h>
 
 /* The negotiated protocol version ends up in here. */
 u64 hsmd_mutual_version;
@@ -587,6 +590,154 @@ static void hsm_key_for_utxo(struct privkey *privkey, struct pubkey *pubkey,
 	}
 }
 
+/* Sign a P2TR wallet input on an elements chain.
+ *
+ * wally_psbt_sign() fails on elements taproot inputs because our PSBTs do not
+ * carry PSET_GLOBAL_GENESIS_BLOCKHASH, and even with it set wally always uses
+ * TapTweak/elements whereas scriptpubkey_p2tr() tweaks with Bitcoin TapTweak.
+ * Compute the Elements BIP341 key-path sighash directly with chainparams'
+ * genesis blockhash and whichever TapTweak matches the UTXO's scriptPubKey,
+ * verify the Schnorr signature against the output key, and store it as
+ * PSBT_IN_TAP_KEY_SIG. */
+static int sign_elements_p2tr_input(struct wally_psbt *psbt,
+				    size_t in_idx,
+				    const struct privkey *privkey,
+				    const struct pubkey *pubkey,
+				    const u8 *utxo_script,
+				    size_t utxo_script_len)
+{
+	struct wally_psbt_input *inp = &psbt->inputs[in_idx];
+	struct wally_tx *wtx = NULL;
+	struct wally_map scripts, assets, values;
+	u8 pub_der[PUBKEY_CMPR_LEN], tweaked_pub[PUBKEY_CMPR_LEN];
+	u8 signing_key[EC_PRIVATE_KEY_LEN];
+	u8 txhash[WALLY_TXHASH_LEN];
+	u8 sig[EC_SIGNATURE_LEN + 1];
+	size_t sig_len = EC_SIGNATURE_LEN;
+	u32 tweak_flags, sighash;
+	int ret;
+
+	if (utxo_script_len != BITCOIN_SCRIPTPUBKEY_P2TR_LEN
+	    || !is_p2tr(utxo_script, utxo_script_len, NULL))
+		return WALLY_EINVAL;
+
+	if (inp->witness_utxo
+	    && !memeq(inp->witness_utxo->script, inp->witness_utxo->script_len,
+		      utxo_script, utxo_script_len))
+		return WALLY_EINVAL;
+
+	/* Match whichever TapTweak produced the output key in scriptPubKey:
+	 * scriptpubkey_p2tr() uses Bitcoin TapTweak (flags = 0), while an
+	 * elements-native P2TR output uses TapTweak/elements. */
+	pubkey_to_der(pub_der, pubkey);
+	if (wally_ec_public_key_bip341_tweak(pub_der, sizeof(pub_der),
+					     NULL, 0, 0,
+					     tweaked_pub,
+					     sizeof(tweaked_pub)) == WALLY_OK
+	    && memeq(tweaked_pub + 1, 32, utxo_script + 2, 32)) {
+		tweak_flags = 0;
+	} else if (wally_ec_public_key_bip341_tweak(pub_der, sizeof(pub_der),
+						    NULL, 0, EC_FLAG_ELEMENTS,
+						    tweaked_pub,
+						    sizeof(tweaked_pub)) == WALLY_OK
+		   && memeq(tweaked_pub + 1, 32, utxo_script + 2, 32)) {
+		tweak_flags = EC_FLAG_ELEMENTS;
+	} else {
+		return WALLY_EINVAL;
+	}
+
+	sighash = inp->sighash;
+	if (!sighash)
+		sighash = WALLY_SIGHASH_DEFAULT;
+	else if (sighash & 0xffffff00)
+		return WALLY_EINVAL;
+
+	memset(&scripts, 0, sizeof(scripts));
+	memset(&assets, 0, sizeof(assets));
+	memset(&values, 0, sizeof(values));
+
+	ret = wally_psbt_extract(psbt, WALLY_PSBT_EXTRACT_NON_FINAL, &wtx);
+	if (ret != WALLY_OK)
+		return ret;
+
+	ret = wally_map_init(psbt->num_inputs, NULL, &scripts);
+	if (ret == WALLY_OK)
+		ret = wally_map_init(psbt->num_inputs, NULL, &assets);
+	if (ret == WALLY_OK)
+		ret = wally_map_init(psbt->num_inputs, NULL, &values);
+
+	for (size_t i = 0; ret == WALLY_OK && i < psbt->num_inputs; i++) {
+		const struct wally_psbt_input *p = &psbt->inputs[i];
+		const struct wally_tx_output *prev = p->witness_utxo;
+
+		if (!prev && p->utxo && p->index < p->utxo->num_outputs)
+			prev = &p->utxo->outputs[p->index];
+		if (!prev)
+			continue;
+		if (prev->script && prev->script_len)
+			ret = wally_map_add_integer(&scripts, i,
+						    prev->script,
+						    prev->script_len);
+		if (ret == WALLY_OK && prev->asset && prev->asset_len)
+			ret = wally_map_add_integer(&assets, i,
+						    prev->asset,
+						    prev->asset_len);
+		if (ret == WALLY_OK && prev->value && prev->value_len)
+			ret = wally_map_add_integer(&values, i,
+						    prev->value,
+						    prev->value_len);
+	}
+
+	if (ret == WALLY_OK) {
+		ret = wally_tx_get_input_signature_hash(
+			wtx, in_idx, &scripts, &assets, &values,
+			NULL, 0,
+			0, WALLY_NO_CODESEPARATOR,
+			NULL, 0,
+			chainparams->genesis_blockhash.shad.sha.u.u8,
+			sizeof(chainparams->genesis_blockhash.shad.sha.u.u8),
+			sighash, WALLY_SIGTYPE_SW_V1,
+			NULL,
+			txhash, sizeof(txhash));
+	}
+
+	if (ret == WALLY_OK) {
+		ret = wally_ec_private_key_bip341_tweak(
+			privkey->secret.data, sizeof(privkey->secret.data),
+			NULL, 0, tweak_flags,
+			signing_key, sizeof(signing_key));
+	}
+
+	if (ret == WALLY_OK) {
+		ret = wally_ec_sig_from_bytes(
+			signing_key, sizeof(signing_key),
+			txhash, sizeof(txhash),
+			EC_FLAG_SCHNORR,
+			sig, sig_len);
+	}
+
+	if (ret == WALLY_OK) {
+		ret = wally_ec_sig_verify(
+			utxo_script + 2, 32,
+			txhash, sizeof(txhash),
+			EC_FLAG_SCHNORR,
+			sig, sig_len);
+	}
+
+	if (ret == WALLY_OK) {
+		if (sighash != WALLY_SIGHASH_DEFAULT)
+			sig[sig_len++] = sighash & 0xff;
+		ret = wally_psbt_input_set_taproot_signature(inp, sig, sig_len);
+	}
+
+	sodium_memzero(signing_key, sizeof(signing_key));
+	wally_map_clear(&scripts);
+	wally_map_clear(&assets);
+	wally_map_clear(&values);
+	wally_tx_free(wtx);
+	return ret;
+}
+
 /* Find our inputs by the pubkey associated with the inputs, and
  * add a partial sig for each */
 static void sign_our_inputs(struct hsm_utxo **utxos, struct wally_psbt *psbt)
@@ -615,8 +766,29 @@ static void sign_our_inputs(struct hsm_utxo **utxos, struct wally_psbt *psbt)
 			 * skip doing that until now as a bit of a reduction
 			 * of complexity in the calling code */
 			const size_t script_len = tal_bytelen(utxo->scriptPubkey);
-			psbt_input_add_pubkey(psbt, j, &pubkey,
-					      is_p2tr(utxo->scriptPubkey, script_len, NULL));
+			const bool utxo_is_p2tr = is_p2tr(utxo->scriptPubkey, script_len, NULL);
+
+			if (chainparams->is_elements && utxo_is_p2tr) {
+				tal_wally_start();
+				if (sign_elements_p2tr_input(psbt, j,
+							     &privkey, &pubkey,
+							     utxo->scriptPubkey,
+							     script_len) != WALLY_OK) {
+					sodium_memzero(&privkey, sizeof(privkey));
+					tal_wally_end(psbt);
+					psbt_set_version(psbt, 0);
+					hsmd_status_failed(STATUS_FAIL_INTERNAL_ERROR,
+					    "Received wally_err attempting to "
+					    "sign input %zu with key %s. PSBT: %s",
+					    j, fmt_pubkey(tmpctx, &pubkey),
+					    fmt_wally_psbt(tmpctx, psbt));
+				}
+				sodium_memzero(&privkey, sizeof(privkey));
+				tal_wally_end(psbt);
+				continue;
+			}
+
+			psbt_input_add_pubkey(psbt, j, &pubkey, utxo_is_p2tr);
 
 			/* It's actually a P2WSH in this case. */
 			if (utxo->close_info && utxo->close_info->option_anchors) {
