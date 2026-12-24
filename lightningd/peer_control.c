@@ -2631,6 +2631,40 @@ void channel_watch_depth(struct lightningd *ld,
 			 channel);
 }
 
+const char *channel_check_funding_asset(const tal_t *ctx,
+					const struct bitcoin_tx *tx,
+					u32 outnum,
+					const struct bitcoin_outpoint *outpoint,
+					const u8 *expected_asset)
+{
+	const struct wally_tx_output *o;
+	struct amount_asset amt;
+
+	if (!chainparams->is_elements)
+		return NULL;
+
+	if (outnum >= tx->wtx->num_outputs)
+		return tal_fmt(ctx, "Funding output %s missing from tx",
+			       fmt_bitcoin_outpoint(tmpctx, outpoint));
+
+	o = &tx->wtx->outputs[outnum];
+	if (!wally_tx_output_is_explicit(o))
+		return tal_fmt(ctx,
+			       "Funding output %s is not explicit in expected asset %s",
+			       fmt_bitcoin_outpoint(tmpctx, outpoint),
+			       fmt_asset_id(tmpctx, expected_asset));
+
+	amt = bitcoin_tx_output_get_amount(tx, outnum);
+	if (!amount_asset_is(&amt, expected_asset))
+		return tal_fmt(ctx,
+			       "Funding output %s has asset %s, expected %s",
+			       fmt_bitcoin_outpoint(tmpctx, outpoint),
+			       fmt_asset_id(tmpctx, amt.asset),
+			       fmt_asset_id(tmpctx, expected_asset));
+
+	return NULL;
+}
+
 /* We see this tx output spend to the funding address. */
 static void channel_funding_found(struct lightningd *ld,
 				  const struct bitcoin_tx *tx,
@@ -2638,6 +2672,19 @@ static void channel_funding_found(struct lightningd *ld,
 				  const struct txlocator *loc,
 				  struct channel *channel)
 {
+	const char *asset_err;
+
+	/* SEQUENTIA: verify the funding output is explicit and in the channel's
+	 * agreed asset before allowing the channel to lock in. */
+	asset_err = channel_check_funding_asset(tmpctx, tx, outnum,
+						&channel->funding,
+						channel->channel_asset);
+	if (asset_err) {
+		channel_fail_permanent(channel, REASON_PROTOCOL,
+				       "%s", asset_err);
+		return;
+	}
+
 	/* SEQUENTIA: a channel of several assets: every lane's output must be
 	 * in the funding transaction as agreed (lightningd/sym_lanes.h). */
 	if (channel_is_sym_lanes(channel)) {

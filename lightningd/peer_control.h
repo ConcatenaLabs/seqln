@@ -138,6 +138,14 @@ void update_channel_from_inflight(struct lightningd *ld,
 void channel_watch_funding(struct lightningd *ld, struct channel *channel);
 void channel_unwatch_funding(struct lightningd *ld, struct channel *channel);
 
+/* Check that funding output @outnum in @tx is explicit and pays @expected_asset.
+ * Returns NULL if valid (or on non-elements chains), else an error string. */
+const char *channel_check_funding_asset(const tal_t *ctx,
+					const struct bitcoin_tx *tx,
+					u32 outnum,
+					const struct bitcoin_outpoint *outpoint,
+					const u8 *expected_asset);
+
 /* Watch for spend of funding tx. */
 void channel_watch_funding_out(struct lightningd *ld, struct channel *channel);
 
