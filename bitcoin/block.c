@@ -204,11 +204,16 @@ bitcoin_block_from_hex(const tal_t *ctx, const struct chainparams *chainparams,
 	/* Set up the block for success. */
 	b = tal(ctx, struct bitcoin_block);
 
-	/* De-hex the array. Parent on b so every failure path frees it too. */
+	/* De-hex the array. Parent on b so every failure path frees it too,
+	 * and allocate one trailing zero sentinel byte: libwally's analyze_tx()
+	 * peeks *p in ensure_varint()/ensure_commitment() before checking
+	 * end - p, which otherwise reads 1 byte past the end on truncated
+	 * transactions. */
 	len = hex_data_size(hexlen);
-	p = linear_tx = tal_arr(b, u8, len);
+	p = linear_tx = tal_arr(b, u8, len + 1);
 	if (!hex_decode(hex, hexlen, linear_tx, len))
 		return tal_free(b);
+	linear_tx[len] = 0;
 
 	sha256_init(&shactx);
 
