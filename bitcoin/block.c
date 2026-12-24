@@ -11,7 +11,7 @@ static const u8 *pull(const u8 **cursor, size_t *max, void *copy, size_t n)
 {
 	const u8 *p = *cursor;
 
-	if (*max < n) {
+	if (!p || *max < n) {
 		*cursor = NULL;
 		*max = 0;
 		/* Just make sure we don't leak uninitialized mem! */
@@ -21,7 +21,6 @@ static const u8 *pull(const u8 **cursor, size_t *max, void *copy, size_t n)
 	}
 	*cursor += n;
 	*max -= n;
-	assert(p);
 	if (copy)
 		memcpy(copy, p, n);
 	return memcheck(p, n);
@@ -41,6 +40,10 @@ static u64 pull_varint(const u8 **cursor, size_t *max)
 	u64 ret;
 	size_t len;
 
+	if (!*cursor) {
+		*max = 0;
+		return 0;
+	}
 	len = varint_get(*cursor, *max, &ret);
 	if (len == 0) {
 		*cursor = NULL;
@@ -60,11 +63,29 @@ static void sha256_varint(struct sha256_ctx *ctx, u64 val)
 	sha256_update(ctx, vt, vtlen);
 }
 
+static bool pull_and_hash(const u8 **cursor, size_t *len,
+			  struct sha256_ctx *shactx, u64 n)
+{
+	const u8 *chunk;
+
+	if (!*cursor || n > *len) {
+		*cursor = NULL;
+		*len = 0;
+		return false;
+	}
+	chunk = pull(cursor, len, NULL, n);
+	if (!chunk)
+		return false;
+	sha256_update(shactx, chunk, n);
+	return true;
+}
+
 static void bitcoin_block_pull_dynafed_params(const u8 **cursor, size_t *len, struct sha256_ctx *shactx)
 {
 	u8 type;
 	u64 l1, l2;
-	pull(cursor, len, &type, 1);
+	if (!pull(cursor, len, &type, 1))
+		return;
 	sha256_update(shactx, &type, 1);
 	switch ((enum dynafed_params_type)type) {
 	case DYNAFED_PARAMS_NULL:
@@ -72,52 +93,72 @@ static void bitcoin_block_pull_dynafed_params(const u8 **cursor, size_t *len, st
 	case DYNAFED_PARAMS_COMPACT:
 		/* "scriptPubKey" used for block signing */
 		l1 = pull_varint(cursor, len);
+		if (!*cursor)
+			return;
 		sha256_varint(shactx, l1);
-		sha256_update(shactx, *cursor, l1);
-		pull(cursor, len, NULL, l1);
+		if (!pull_and_hash(cursor, len, shactx, l1))
+			return;
 
 		/* signblock_witness_limit */
-		sha256_update(shactx, *cursor, 4);
-		pull(cursor, len, NULL, 4);
+		if (!pull_and_hash(cursor, len, shactx, 4))
+			return;
 
 		/* Skip elided_root */
-		sha256_update(shactx, *cursor, 32);
-		pull(cursor, len, NULL, 32);
+		if (!pull_and_hash(cursor, len, shactx, 32))
+			return;
 		break;
 
 	case DYNAFED_PARAMS_FULL:
 		/* "scriptPubKey" used for block signing */
 		l1 = pull_varint(cursor, len);
+		if (!*cursor)
+			return;
 		sha256_varint(shactx, l1);
-		sha256_update(shactx, *cursor, l1);
-		pull(cursor, len, NULL, l1);
+		if (!pull_and_hash(cursor, len, shactx, l1))
+			return;
 
 		/* signblock_witness_limit */
-		sha256_update(shactx, *cursor, 4);
-		pull(cursor, len, NULL, 4);
+		if (!pull_and_hash(cursor, len, shactx, 4))
+			return;
 
 		/* fedpeg_program */
 		l1 = pull_varint(cursor, len);
+		if (!*cursor)
+			return;
 		sha256_varint(shactx, l1);
-		sha256_update(shactx, *cursor, l1);
-		pull(cursor, len, NULL, l1);
+		if (!pull_and_hash(cursor, len, shactx, l1))
+			return;
 
 		/* fedpegscript */
 		l1 = pull_varint(cursor, len);
+		if (!*cursor)
+			return;
 		sha256_varint(shactx, l1);
-		sha256_update(shactx, *cursor, l1);
-		pull(cursor, len, NULL, l1);
+		if (!pull_and_hash(cursor, len, shactx, l1))
+			return;
 
 		/* extension space */
 		l2 = pull_varint(cursor, len);
+		if (!*cursor || l2 > *len) {
+			*cursor = NULL;
+			*len = 0;
+			return;
+		}
 		sha256_varint(shactx, l2);
 		for (size_t i = 0; i < l2; i++) {
 			l1 = pull_varint(cursor, len);
+			if (!*cursor)
+				return;
 			sha256_varint(shactx, l1);
-			sha256_update(shactx, *cursor, l1);
-			pull(cursor, len, NULL, l1);
+			if (!pull_and_hash(cursor, len, shactx, l1))
+				return;
 		}
 		break;
+
+	default:
+		*cursor = NULL;
+		*len = 0;
+		return;
 	}
 }
 
@@ -128,9 +169,18 @@ static void bitcoin_block_pull_dynafed_details(const u8 **cursor, size_t *len, s
 
 	/* Consume the signblock_witness */
 	u64 numwitnesses = pull_varint(cursor, len);
-	for (size_t i=0; i<numwitnesses; i++) {
+	if (!*cursor || numwitnesses > *len) {
+		*cursor = NULL;
+		*len = 0;
+		return;
+	}
+	for (size_t i = 0; i < numwitnesses; i++) {
 		u64 witsize = pull_varint(cursor, len);
-		pull(cursor, len, NULL, witsize);
+		if (!*cursor || witsize > *len || !pull(cursor, len, NULL, witsize)) {
+			*cursor = NULL;
+			*len = 0;
+			return;
+		}
 	}
 }
 
@@ -142,7 +192,8 @@ bitcoin_block_from_hex(const tal_t *ctx, const struct chainparams *chainparams,
 	struct bitcoin_block *b;
 	u8 *linear_tx;
 	const u8 *p;
-	size_t len, i, num, templen;
+	size_t len, i, num;
+	u64 templen;
 	struct sha256_ctx shactx;
 	bool is_dynafed;
 	u32 height;
@@ -153,9 +204,9 @@ bitcoin_block_from_hex(const tal_t *ctx, const struct chainparams *chainparams,
 	/* Set up the block for success. */
 	b = tal(ctx, struct bitcoin_block);
 
-	/* De-hex the array. */
+	/* De-hex the array. Parent on b so every failure path frees it too. */
 	len = hex_data_size(hexlen);
-	p = linear_tx = tal_arr(ctx, u8, len);
+	p = linear_tx = tal_arr(b, u8, len);
 	if (!hex_decode(hex, hexlen, linear_tx, len))
 		return tal_free(b);
 
@@ -202,16 +253,33 @@ bitcoin_block_from_hex(const tal_t *ctx, const struct chainparams *chainparams,
 		if (is_dynafed) {
 			bitcoin_block_pull_dynafed_details(&p, &len, &shactx);
 		} else {
-			/* elemens_header.challenge */
+			/* elements_header.challenge */
 			templen = pull_varint(&p, &len);
+			if (!p)
+				return tal_free(b);
 			sha256_varint(&shactx, templen);
-			sha256_update(&shactx, p, templen);
-			pull(&p, &len, NULL, templen);
+			if (!pull_and_hash(&p, &len, &shactx, templen))
+				return tal_free(b);
 
 			/* elements_header.solution. Not hashed since it'd be
 			 * a circular dependency. */
 			templen = pull_varint(&p, &len);
-			pull(&p, &len, NULL, templen);
+			if (!p || templen > len || !pull(&p, &len, NULL, templen))
+				return tal_free(b);
+
+			/* SEQUENTIA: from pos_finality_height onward,
+			 * CBlockHeader serializes proof.pos_witness
+			 * (canonical CompactSize 0 or 114 bytes) immediately
+			 * after proof.solution, excluded from SER_GETHASH. */
+			if (chainparams->pos_finality_height
+			    && height >= chainparams->pos_finality_height) {
+				const u8 *wit_start = p;
+				templen = pull_varint(&p, &len);
+				if (!p || p - wit_start != 1
+				    || (templen != 0 && templen != 114)
+				    || !pull(&p, &len, NULL, templen))
+					return tal_free(b);
+			}
 		}
 
 	} else {
@@ -221,13 +289,24 @@ bitcoin_block_from_hex(const tal_t *ctx, const struct chainparams *chainparams,
 		b->hdr.nonce = pull_le32(&p, &len);
 		sha256_le32(&shactx, b->hdr.nonce);
 	}
+	if (!p)
+		return tal_free(b);
+
 	sha256_double_done(&shactx, &b->hdr.hash.shad);
 
-	num = pull_varint(&p, &len);
+	templen = pull_varint(&p, &len);
+	/* Every serialized transaction is at least 10 bytes (4-byte version,
+	 * input/output counts, 4-byte locktime), so a count exceeding len / 10
+	 * cannot be valid; reject before allocating. */
+	if (!p || templen > len / 10)
+		return tal_free(b);
+	num = templen;
 	b->tx = tal_arr(b, struct bitcoin_tx *, num);
 	b->txids = tal_arr(b, struct bitcoin_txid, num);
 	for (i = 0; i < num; i++) {
 		b->tx[i] = pull_bitcoin_tx_only(b->tx, &p, &len);
+		if (!b->tx[i])
+			return tal_free(b);
 		b->tx[i]->chainparams = chainparams;
 		bitcoin_txid(b->tx[i], &b->txids[i]);
 	}

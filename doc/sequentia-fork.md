@@ -13,19 +13,21 @@ Everything here is testnet software.
 
 ## 1. Networks (`bitcoin/chainparams.c`, `bitcoin/chainparams.h`)
 
-Three Elements-family network entries are added, plus two fields on `struct chainparams`:
-`has_anchor_header`, which gates every Sequentia-specific code path, and
+Three Elements-family network entries are added, plus three fields on `struct chainparams`:
+`has_anchor_header`, which gates every Sequentia-specific code path;
+`pos_finality_height`, the first block height where `CBlockHeader` serializes `proof.pos_witness`
+after `proof.solution` (`265500` on `sequentia-testnet`, `0` elsewhere); and
 `has_tapscript_introspection`, which marks a chain whose tapscript has Elements' introspection
 opcodes as one this fork's covenant channel types are offered on, and gates the
 taproot-covenant channel type (section 5b). Such a feature keys on that flag and never on
 `is_elements`, which the Liquid entries share; they leave the flag unset, since this fork does
 not develop against Liquid:
 
-| network_name | onchain HRP | lightning HRP | bip70 (chain) | is_elements | has_anchor_header | has_tapscript_introspection |
-| --- | --- | --- | --- | --- | --- | --- |
-| `sequentia-testnet` (live) | `tb` | `tsqt` | `test` | yes | yes | yes |
-| `sequentia-regtest` (local tests) | `bcrt` | `sqrt` | `sequentia-regtest` | yes | yes | yes |
-| `sequentia` (placeholder) | `bc` | `sqt` | `sequentia` | yes | yes | yes |
+| network_name | onchain HRP | lightning HRP | bip70 (chain) | is_elements | has_anchor_header | pos_finality_height | has_tapscript_introspection |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `sequentia-testnet` (live) | `tb` | `tsqt` | `test` | yes | yes | `265500` | yes |
+| `sequentia-regtest` (local tests) | `bcrt` | `sqrt` | `sequentia-regtest` | yes | yes | `0` | yes |
+| `sequentia` (placeholder) | `bc` | `sqt` | `sequentia` | yes | yes | `0` | yes |
 
 - The on-chain HRP is shared with Bitcoin (`tb`/`bc`) by design: Sequentia is transparent by
   default and its unblinded addresses are byte-identical to Bitcoin's bech32 format, so a
@@ -66,15 +68,21 @@ Sequentia inserts a Bitcoin anchor into every block header. The full serializati
 version(4) prev(32) merkle(32) time(4) block_height(4)
 anchor_height(4) anchor_hash(32)            <- Sequentia anchor
 CProof(challenge + solution)                <- signed blocks, no bits/nonce
+pos_witness(CompactSize(0|114) + bytes)     <- from pos_finality_height onward, not hashed
 ```
 
 The block hash is double-SHA256 over `version .. challenge` (anchor fields included, proof
-solution excluded, as CLN already handles the Elements legacy proof), reversed for display.
+solution and `pos_witness` excluded, as CLN already handles the Elements legacy proof), reversed
+for display.
 `bitcoin_block_from_hex()` parses `anchor_height` (le32) + `anchor_hash` between `block_height`
-and the proof, gated on `chainparams->has_anchor_header`, and retains `anchor_height` in
-`struct bitcoin_block_hdr` for the burial gate (section 3). Verified byte-for-byte against the
-live chain by `tests/sequentia/validate_live_blocks.py` and end-to-end through the real
-`lightningd` + `bcli` path.
+and the proof, gated on `chainparams->has_anchor_header`, retains `anchor_height` in
+`struct bitcoin_block_hdr` for the burial gate (section 3), and consumes `pos_witness`
+(canonical CompactSize `0` for round 0 or `114` for later rounds) after `proof.solution` when
+`chainparams->pos_finality_height` is non-zero and `block_height >= pos_finality_height`.
+Verified byte-for-byte against live pre- and post-finality testnet blocks by
+`bitcoin/test/run-sequentia_block_from_hex.c`, `tests/sequentia/verify_block_parse.py`,
+`tests/sequentia/validate_live_blocks.py`, and end-to-end through the real `lightningd` + `bcli`
+path.
 
 ## 3. Anchor-aware safety layer
 
