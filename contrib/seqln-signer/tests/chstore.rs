@@ -9,7 +9,7 @@
 
 use seqln_signer::dispatch::Signer;
 use seqln_signer::hsm_secret;
-use seqln_signer::policy::{AnchorType, ChannelState, Policy, Split};
+use seqln_signer::policy::{AnchorType, ChannelState, Policy, Split, SwapApproval};
 
 const MNEMONIC: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
 const OTHER_MNEMONIC: &str = "legal winner thank year wave sausage worth useful legal winner thank yellow";
@@ -101,6 +101,18 @@ fn chan(seed: u8) -> ChannelState {
         local_signed: (seed == 11).then_some((seed as u64 + 4, [seed.wrapping_add(19); 32])),
         close_signed: seed == 20,
         closed: seed == 20,
+        swaps: if seed == 10 {
+            vec![SwapApproval {
+                give_asset: [seed; 33],
+                give_msat: 100_000_000,
+                take_asset: [seed.wrapping_add(1); 33],
+                take_msat: 50_000_000,
+                at: 1_700_000_000,
+                used: [true, false],
+            }]
+        } else {
+            Vec::new()
+        },
     }
 }
 
