@@ -294,6 +294,7 @@ static struct utxo **sym_coins(const tal_t *ctx, const struct sym_spend *ss,
 		if ((utxo_is_reserved(all[i], height)
 		     && !sym_own_coin(ss, &all[i]->outpoint))
 		    || utxo_is_csv_locked(all[i], height)
+		    || utxo_is_immature(chainparams, all[i], height)
 		    || !all[i]->blockheight
 		    || all[i]->close_info)
 			continue;

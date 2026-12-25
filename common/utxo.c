@@ -17,18 +17,33 @@ size_t utxo_spend_weight(const struct utxo *utxo, size_t min_witness_weight)
 	return bitcoin_tx_input_weight(p2sh, witness_weight);
 }
 
-u32 utxo_is_immature(const struct utxo *utxo, u32 blockheight)
+u32 utxo_is_immature(const struct chainparams *chainparams,
+		     const struct utxo *utxo,
+		     u32 blockheight)
 {
+	assert(chainparams);
+	assert(chainparams->coinbase_maturity > 0);
+
 	if (utxo->is_in_coinbase) {
-		/* We got this from a block, it must have a known
-		 * blockheight. */
-		assert(utxo->blockheight);
+		u64 mature_height;
 
-		if (blockheight < *utxo->blockheight + 100)
-			return *utxo->blockheight + 99 - blockheight;
+		/* A block rollback can clear confirmation_height via
+		 * ON DELETE SET NULL while preserving is_in_coinbase; treat
+		 * an unconfirmed coinbase output as unspendable. */
+		if (!utxo->blockheight)
+			return UINT32_MAX;
 
-		else
-			return 0;
+		/* Consensus accepts a spend in block
+		 * *utxo->blockheight + coinbase_maturity, so a spend can enter
+		 * the mempool once the tip reaches
+		 * *utxo->blockheight + coinbase_maturity - 1. */
+		mature_height = (u64)*utxo->blockheight
+				+ chainparams->coinbase_maturity - 1;
+		if (blockheight < mature_height) {
+			u64 remaining = mature_height - blockheight;
+			return remaining > UINT32_MAX ? UINT32_MAX : (u32)remaining;
+		}
+		return 0;
 	} else {
 		/* Non-coinbase outputs are always mature. */
 		return 0;

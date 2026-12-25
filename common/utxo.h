@@ -96,7 +96,12 @@ size_t utxo_spend_weight(const struct utxo *utxo, size_t min_witness_weight);
 /**
  * Determine how many blocks until a UTXO becomes mature.
  *
- * Returns 0 for non-coinbase outputs or the number of blocks to mature.
+ * Returns 0 for non-coinbase outputs or mature coinbase outputs, otherwise
+ * the remaining number of blocks until a spend can enter the mempool
+ * (saturated at UINT32_MAX, and UINT32_MAX if a coinbase output has no
+ * known blockheight, e.g. after a block rollback).
  */
-u32 utxo_is_immature(const struct utxo *utxo, u32 blockheight);
+u32 utxo_is_immature(const struct chainparams *chainparams,
+		     const struct utxo *utxo,
+		     u32 blockheight);
 #endif /* LIGHTNING_COMMON_UTXO_H */

@@ -1218,6 +1218,11 @@ static struct command_result *json_utxopsbt(struct command *cmd,
 					    fmt_bitcoin_outpoint(tmpctx,
 							   &utxo->outpoint),
 					    utxo->close_info->csv);
+		if (utxo_is_immature(chainparams, utxo, current_height))
+			return command_fail(cmd, JSONRPC2_INVALID_PARAMS,
+					    "UTXO %s is immature",
+					    fmt_bitcoin_outpoint(tmpctx,
+							   &utxo->outpoint));
 
 
 		/* It supplies more input. */

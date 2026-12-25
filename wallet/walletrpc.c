@@ -424,13 +424,16 @@ static void json_add_utxo(struct json_stream *response,
 		json_add_string(response, "status", "spent");
 	else if (utxo->blockheight) {
 		json_add_string(response, "status",
-				utxo_is_immature(utxo, current_height)
+				utxo_is_immature(chainparams, utxo, current_height)
 				    ? "immature"
 				    : "confirmed");
 
 		json_add_num(response, "blockheight", *utxo->blockheight);
 	} else
-		json_add_string(response, "status", "unconfirmed");
+		json_add_string(response, "status",
+				utxo_is_immature(chainparams, utxo, current_height)
+				    ? "immature"
+				    : "unconfirmed");
 
 	reserved = utxo_is_reserved(utxo, current_height);
 	json_add_bool(response, "reserved", reserved);
