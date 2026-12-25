@@ -3494,8 +3494,8 @@ payment_update_routehints(struct payment *p,
 		return false;
 	}
 
-	/* BOLT #7: verify signature against errnode (2-byte type + 64-byte
-	 * signature precede the signed payload). */
+	/* Verify signature against errnode (2-byte type + 64-byte signature
+	 * precede the signed payload). */
 	if (tal_bytelen(channel_update) < 66)
 		return false;
 	sha256_double(&hash, channel_update + 66,
@@ -3508,7 +3508,7 @@ payment_update_routehints(struct payment *p,
 		return false;
 	}
 
-	/* BOLT #7: ignore channel_update for another chain. */
+	/* Ignore channel_update for another chain. */
 	if (chainparams
 	    && !bitcoin_blkid_eq(&chain_hash, &chainparams->genesis_blockhash)) {
 		paymod_log(p, LOG_DBG,
@@ -3516,8 +3516,8 @@ payment_update_routehints(struct payment *p,
 		return false;
 	}
 
-	/* BOLT #7: message_flags bit 0 (must_be_one / ROUTING_OPT_HTLC_MAX_MSAT)
-	 * is mandatory and htlc_minimum_msat must not exceed htlc_maximum_msat. */
+	/* message_flags bit 0 (must_be_one / ROUTING_OPT_HTLC_MAX_MSAT) is
+	 * mandatory and htlc_minimum_msat must not exceed htlc_maximum_msat. */
 	if ((message_flags & ROUTING_OPT_HTLC_MAX_MSAT) == 0
 	    || amount_msat_greater(htlc_minimum_msat, htlc_maximum_msat)) {
 		paymod_log(p, LOG_DBG,
@@ -3545,9 +3545,9 @@ payment_update_routehints(struct payment *p,
 		return false;
 	}
 
-	/* BOLT #7: require strictly increasing timestamps after the first
-	 * accepted update (ignore stale, duplicate, or conflicting
-	 * equal-timestamp updates). */
+	/* Require strictly increasing timestamps after the first accepted
+	 * update (ignore stale, duplicate, or conflicting equal-timestamp
+	 * updates). */
 	prev = routehint_limit_find(root, errnode, &errchan->node_id, &scidd);
 	if (prev && prev->has_update && timestamp <= prev->timestamp) {
 		paymod_log(p, LOG_DBG,
