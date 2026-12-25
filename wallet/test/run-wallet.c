@@ -2342,6 +2342,171 @@ static bool test_wallet_ignores_confidential_output(struct lightningd *ld,
 	return true;
 }
 
+static bool check_coinbase_maturity(struct lightningd *ld,
+				    const tal_t *ctx,
+				    bool bip86,
+				    u32 maturity)
+{
+	struct wallet *w;
+	struct block block;
+	struct utxo u;
+	struct utxo *found;
+	struct utxo **boost;
+	struct amount_sat needed;
+	size_t weight;
+	bool insufficient;
+	u32 coinbase_height = 1000;
+
+	w = create_test_wallet(ld, ctx, bip86);
+	CHECK(w);
+	w->log = NULL;
+
+	memset(&block, 0, sizeof(block));
+	block.height = coinbase_height;
+	memset(&block.blkid, 7, sizeof(block.blkid));
+
+	memset(&u, 0, sizeof(u));
+	u.amount = AMOUNT_SAT(50000);
+	u.utxotype = UTXO_P2WPKH;
+	u.status = OUTPUT_STATE_AVAILABLE;
+	u.blockheight = &coinbase_height;
+	u.is_in_coinbase = true;
+	u.scriptPubkey = tal_arr(w, u8, BITCOIN_SCRIPTPUBKEY_P2WPKH_LEN);
+	u.scriptPubkey[0] = OP_0;
+	u.scriptPubkey[1] = sizeof(struct ripemd160);
+	memset(u.scriptPubkey + 2, 7, sizeof(struct ripemd160));
+	if (chainparams->is_elements && chainparams->fee_asset_tag)
+		memcpy(u.asset, chainparams->fee_asset_tag, sizeof(u.asset));
+
+	db_begin_transaction(w->db);
+	wallet_block_add(w, &block);
+	CHECK_MSG(!wallet_err, wallet_err);
+	CHECK(wallet_add_utxo(w, &u, WALLET_OUTPUT_P2WPKH));
+
+	/* Immature at coinbase block and at maturity - 2 blocks later. */
+	CHECK(wallet_find_utxo(w, w, coinbase_height, NULL, 253, 0, false,
+			       NULL, NULL) == NULL);
+	CHECK(wallet_find_utxo(w, w, coinbase_height + maturity - 2, NULL,
+			       253, 0, false, NULL, NULL) == NULL);
+	needed = AMOUNT_SAT(1000);
+	CHECK(!wallet_has_funds(w, NULL, coinbase_height + maturity - 2,
+				&needed));
+	weight = 500;
+	insufficient = false;
+	boost = wallet_utxo_boost(w, w, coinbase_height + maturity - 2,
+				  AMOUNT_SAT(0), AMOUNT_SAT(0), 1000,
+				  &weight, &insufficient, NULL);
+	CHECK(tal_count(boost) == 0);
+	CHECK(insufficient);
+	tal_free(boost);
+
+	/* For 1000-block networks, still immature after Bitcoin's 100 blocks. */
+	if (maturity > 100) {
+		CHECK(wallet_find_utxo(w, w, coinbase_height + 99, NULL, 253,
+				       0, false, NULL, NULL) == NULL);
+		CHECK(wallet_find_utxo(w, w, coinbase_height + 100, NULL, 253,
+				       0, false, NULL, NULL) == NULL);
+		needed = AMOUNT_SAT(1000);
+		CHECK(!wallet_has_funds(w, NULL, coinbase_height + 100,
+					&needed));
+		weight = 500;
+		insufficient = false;
+		boost = wallet_utxo_boost(w, w, coinbase_height + 100,
+					  AMOUNT_SAT(0), AMOUNT_SAT(0), 1000,
+					  &weight, &insufficient, NULL);
+		CHECK(tal_count(boost) == 0);
+		CHECK(insufficient);
+		tal_free(boost);
+	}
+
+	/* Mature once tip reaches coinbase_height + maturity - 1. */
+	found = wallet_find_utxo(w, w, coinbase_height + maturity - 1, NULL,
+				 253, 0, false, NULL, NULL);
+	CHECK(found != NULL);
+	tal_free(found);
+	needed = AMOUNT_SAT(1000);
+	CHECK(wallet_has_funds(w, NULL, coinbase_height + maturity - 1,
+			       &needed));
+	weight = 500;
+	boost = wallet_utxo_boost(w, w, coinbase_height + maturity - 1,
+				  AMOUNT_SAT(0), AMOUNT_SAT(0), 1000,
+				  &weight, NULL, NULL);
+	CHECK(tal_count(boost) == 1);
+	CHECK(bitcoin_outpoint_eq(&boost[0]->outpoint, &u.outpoint));
+	tal_free(boost);
+
+	/* Rolling back the coinbase block clears confirmation_height via
+	 * ON DELETE SET NULL while leaving is_in_coinbase set: the orphaned
+	 * coinbase must stay unspendable and must not crash coin selection. */
+	wallet_blocks_rollback(w, coinbase_height - 1);
+	CHECK(wallet_find_utxo(w, w, coinbase_height + maturity + 10, NULL,
+			       253, 0, false, NULL, NULL) == NULL);
+	needed = AMOUNT_SAT(1000);
+	CHECK(!wallet_has_funds(w, NULL, coinbase_height + maturity + 10,
+				&needed));
+	weight = 500;
+	insufficient = false;
+	boost = wallet_utxo_boost(w, w, coinbase_height + maturity + 10,
+				  AMOUNT_SAT(0), AMOUNT_SAT(0), 1000,
+				  &weight, &insufficient, NULL);
+	CHECK(tal_count(boost) == 0);
+	CHECK(insufficient);
+	tal_free(boost);
+
+	/* With both an immature coinbase and a regular UTXO present,
+	 * wallet_utxo_boost must select only the regular UTXO. */
+	{
+		struct utxo reg = u;
+		memset(&reg.outpoint.txid, 9, sizeof(reg.outpoint.txid));
+		reg.outpoint.n = 1;
+		reg.blockheight = NULL;
+		reg.is_in_coinbase = false;
+		CHECK(wallet_add_utxo(w, &reg, WALLET_OUTPUT_P2WPKH));
+
+		weight = 500;
+		boost = wallet_utxo_boost(w, w, coinbase_height + maturity + 10,
+					  AMOUNT_SAT(0), AMOUNT_SAT(0), 1000,
+					  &weight, NULL, NULL);
+		CHECK(tal_count(boost) == 1);
+		CHECK(bitcoin_outpoint_eq(&boost[0]->outpoint, &reg.outpoint));
+		tal_free(boost);
+	}
+
+	db_commit_transaction(w->db);
+	return true;
+}
+
+static bool check_coinbase_maturity_for_network(struct lightningd *ld,
+						const tal_t *ctx,
+						bool bip86,
+						const char *netname,
+						u32 maturity)
+{
+	const struct chainparams *was = chainparams;
+	bool ok;
+
+	chainparams = chainparams_for_network(netname);
+	if (!chainparams) {
+		chainparams = was;
+		return false;
+	}
+	ok = check_coinbase_maturity(ld, ctx, bip86, maturity);
+	chainparams = was;
+	return ok;
+}
+
+static bool test_wallet_coinbase_maturity(struct lightningd *ld,
+					  const tal_t *ctx,
+					  bool bip86)
+{
+	return check_coinbase_maturity_for_network(ld, ctx, bip86,
+						   "bitcoin", 100)
+		&& check_coinbase_maturity_for_network(ld, ctx, bip86,
+						       "sequentia-regtest", 100)
+		&& check_coinbase_maturity_for_network(ld, ctx, bip86,
+						       "sequentia-testnet", 1000);
+}
+
 static bool test_wallet_payment_status_enum(void)
 {
 	CHECK(PAYMENT_PENDING == 0);
@@ -2396,6 +2561,7 @@ int main(int argc, const char *argv[])
 			ok &= test_payment_crud(ld, tmpctx, bip86);
 			ok &= test_psbt_fee_coin_prevtxs(ld, tmpctx, bip86);
 			ok &= test_wallet_ignores_confidential_output(ld, tmpctx, bip86);
+			ok &= test_wallet_coinbase_maturity(ld, tmpctx, bip86);
 			ok &= test_wallet_payment_status_enum();
 		}
 	}

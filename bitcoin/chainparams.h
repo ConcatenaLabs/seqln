@@ -67,6 +67,10 @@ struct chainparams {
 	 * is not implied by is_elements: the Liquid entries leave it unset, as
 	 * this fork does not develop against Liquid. */
 	const bool has_tapscript_introspection;
+	/* Blocks a coinbase output must mature before it can be spent (100 on
+	 * Bitcoin, Liquid, and sequentia-regtest; 1000 on sequentia-testnet
+	 * and sequentia, matching consensus.coinbase_maturity). */
+	const u32 coinbase_maturity;
 };
 
 /**

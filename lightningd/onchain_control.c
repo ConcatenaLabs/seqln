@@ -2037,6 +2037,7 @@ static struct utxo **tcov_coins(const tal_t *ctx, const struct tcov_spend *ts,
 		if ((utxo_is_reserved(all[i], height)
 		     && !tcov_own_coin(ts, &all[i]->outpoint))
 		    || utxo_is_csv_locked(all[i], height)
+		    || utxo_is_immature(chainparams, all[i], height)
 		    || !all[i]->blockheight
 		    || all[i]->close_info)
 			continue;

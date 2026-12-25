@@ -13,21 +13,25 @@ Everything here is testnet software.
 
 ## 1. Networks (`bitcoin/chainparams.c`, `bitcoin/chainparams.h`)
 
-Three Elements-family network entries are added, plus three fields on `struct chainparams`:
+Three Elements-family network entries are added, plus four fields on `struct chainparams`:
 `has_anchor_header`, which gates every Sequentia-specific code path;
 `pos_finality_height`, the first block height where `CBlockHeader` serializes `proof.pos_witness`
-after `proof.solution` (`265500` on `sequentia-testnet`, `0` elsewhere); and
+after `proof.solution` (`265500` on `sequentia-testnet`, `0` elsewhere);
 `has_tapscript_introspection`, which marks a chain whose tapscript has Elements' introspection
 opcodes as one this fork's covenant channel types are offered on, and gates the
-taproot-covenant channel type (section 5b). Such a feature keys on that flag and never on
+taproot-covenant channel type (section 5b); and
+`coinbase_maturity`, the block depth a coinbase output must reach before spending (`1000` on
+`sequentia-testnet` and `sequentia`, holding wall-clock maturity equal to Bitcoin at 60-second
+blocks; `100` on `sequentia-regtest`, Bitcoin, and Liquid), read by `utxo_is_immature()`
+(`common/utxo.c`). Covenant channel types key on `has_tapscript_introspection` and never on
 `is_elements`, which the Liquid entries share; they leave the flag unset, since this fork does
 not develop against Liquid:
 
-| network_name | onchain HRP | lightning HRP | bip70 (chain) | is_elements | has_anchor_header | pos_finality_height | has_tapscript_introspection |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| `sequentia-testnet` (live) | `tb` | `tsqt` | `test` | yes | yes | `265500` | yes |
-| `sequentia-regtest` (local tests) | `bcrt` | `sqrt` | `sequentia-regtest` | yes | yes | `0` | yes |
-| `sequentia` (placeholder) | `bc` | `sqt` | `sequentia` | yes | yes | `0` | yes |
+| network_name | onchain HRP | lightning HRP | bip70 (chain) | is_elements | has_anchor_header | pos_finality_height | has_tapscript_introspection | coinbase_maturity |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `sequentia-testnet` (live) | `tb` | `tsqt` | `test` | yes | yes | `265500` | yes | `1000` |
+| `sequentia-regtest` (local tests) | `bcrt` | `sqrt` | `sequentia-regtest` | yes | yes | `0` | yes | `100` |
+| `sequentia` (placeholder) | `bc` | `sqt` | `sequentia` | yes | yes | `0` | yes | `1000` |
 
 - The on-chain HRP is shared with Bitcoin (`tb`/`bc`) by design: Sequentia is transparent by
   default and its unblinded addresses are byte-identical to Bitcoin's bech32 format, so a

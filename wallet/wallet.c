@@ -729,6 +729,10 @@ struct utxo **wallet_utxo_boost(const tal_t *ctx,
 		if (utxo_is_csv_locked(utxo, blockheight))
 			continue;
 
+		/* Don't add immature coinbase outputs */
+		if (utxo_is_immature(chainparams, utxo, blockheight))
+			continue;
+
 		/* UTXOs must be sane amounts */
 		if (!amount_sat_add(&new_excess_sats,
 				    excess_sats, utxo->amount))
@@ -848,7 +852,7 @@ static bool deep_enough(u32 maxheight, const struct utxo *utxo,
 			return false;
 	}
 
-	bool immature = utxo_is_immature(utxo, current_blockheight);
+	bool immature = utxo_is_immature(chainparams, utxo, current_blockheight);
 	if (immature)
 		return false;
 
