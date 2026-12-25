@@ -1,4 +1,7 @@
 #include "config.h"
+#include <bitcoin/chainparams.h>
+#include <bitcoin/shadouble.h>
+#include <bitcoin/signature.h>
 #include <ccan/mem/mem.h>
 #include <ccan/str/hex/hex.h>
 #include <ccan/tal/str/str.h>
@@ -8,6 +11,7 @@
 #include <common/daemon.h>
 #include <common/dijkstra.h>
 #include <common/features.h>
+#include <common/gossip_constants.h>
 #include <common/gossmap.h>
 #include <common/gossmods_listpeerchannels.h>
 #include <common/json_stream.h>
@@ -110,6 +114,7 @@ struct payment *payment_new(tal_t *ctx, struct command *cmd,
 	p->on_payment_success = NULL;
 	p->on_payment_failure = NULL;
 	p->errorcode = 0;
+	p->routehint_limits = NULL;
 	/* Sequentia: asset filter; the root payment's value is authoritative
 	 * (payment_route_check reads it via payment_root). */
 	p->asset = parent ? parent->asset : NULL;
@@ -777,6 +782,15 @@ static const struct sha256 *payment_lock_hash(struct payment *p)
 	return p->payment_hash;
 }
 
+static struct routehint_limit *
+routehint_limit_find(struct payment *root,
+		     const struct node_id *source,
+		     const struct node_id *destination,
+		     const struct short_channel_id_dir *scidd);
+static bool routehint_limit_excludes_gossmap(const struct routehint_limit *lim,
+					     const struct half_chan *hc,
+					     struct amount_msat amount);
+
 static bool payment_route_check(const struct gossmap *gossmap,
 				const struct gossmap_chan *c,
 				int dir,
@@ -785,25 +799,26 @@ static bool payment_route_check(const struct gossmap *gossmap,
 {
 	struct short_channel_id_dir scidd;
 	const struct channel_hint *hint;
+	struct payment *root = payment_root(p);
 
 	/* Sequentia: only route over channels denominated in the payment's
 	 * asset, so `pay asset=<id>` never builds a cross-asset route (which the
 	 * forwarding node would refuse anyway). */
-	if (payment_root(p)->asset) {
+	if (root->asset) {
 		u8 chan_asset[33];
 		if (!gossmap_chan_get_asset(gossmap, c, chan_asset)
-		    || memcmp(chan_asset, payment_root(p)->asset,
+		    || memcmp(chan_asset, root->asset,
 			      sizeof(chan_asset)) != 0)
 			return false;
 	}
 
-	if (dst_is_excluded(gossmap, c, dir, payment_root(p)->excluded_nodes))
+	if (dst_is_excluded(gossmap, c, dir, root->excluded_nodes))
 		return false;
 
 	/* SEQUENTIA: a point-locked payment goes only through nodes that
 	 * take point locks (the payee says so in its invoice), and over
 	 * channels that carry them. */
-	if (payment_root(p)->point_lock && payment_root(p)->point_lock_routing) {
+	if (root->point_lock && root->point_lock_routing) {
 		struct node_id from;
 		struct short_channel_id_dir pscidd;
 
@@ -824,7 +839,21 @@ static bool payment_route_check(const struct gossmap *gossmap,
 
 	scidd.scid = gossmap_chan_scid(gossmap, c);
 	scidd.dir = dir;
-	hint = channel_hint_set_find(payment_root(p)->hints, &scidd);
+	if (root->routehint_limits) {
+		struct node_id src_id, dst_id;
+		const struct routehint_limit *lim;
+
+		gossmap_node_get_id(gossmap, gossmap_nth_node(gossmap, c, dir),
+				    &src_id);
+		gossmap_node_get_id(gossmap, gossmap_nth_node(gossmap, c, !dir),
+				    &dst_id);
+		lim = routehint_limit_find(root, &src_id, &dst_id, &scidd);
+		if (lim && routehint_limit_excludes_gossmap(lim, &c->half[dir],
+							    amount))
+			return false;
+	}
+
+	hint = channel_hint_set_find(root->hints, &scidd);
 	if (!hint)
 		return true;
 
@@ -1547,6 +1576,19 @@ nonerror:
 }
 
 
+static u8 *channel_update_from_onion_error(const tal_t *ctx,
+					   const u8 *onion_message);
+static bool payment_update_routehints(struct payment *p,
+				      const struct node_id *errnode,
+				      const struct route_hop *errchan,
+				      const u8 *channel_update,
+				      bool *policy_changed);
+static void payment_routehint_note_unupdated_failure(
+	struct payment *p,
+	const struct node_id *errnode,
+	const struct route_hop *errchan,
+	bool record_failed_policy);
+
 static struct command_result *
 handle_intermediate_failure(struct command *cmd,
 			    struct payment *p,
@@ -1556,6 +1598,7 @@ handle_intermediate_failure(struct command *cmd,
 {
 	struct payment *root = payment_root(p);
 	struct amount_msat estimated;
+	bool routehint_policy_changed = false;
 
 	paymod_log(p, LOG_DBG,
 		   "Intermediate node %s reported %04x (%s) at %s on route %s",
@@ -1563,6 +1606,42 @@ handle_intermediate_failure(struct command *cmd,
 		   failcode, onion_wire_name(failcode),
 		   fmt_short_channel_id(tmpctx, errchan->scid),
 		   p->routetxt);
+
+	/* If the failure carries a channel_update for a routehint hop, apply
+	 * its updated fee, CLTV, and HTLC limits to this payment's routehints
+	 * so subsequent retries use the current channel parameters. */
+	if (p->result && p->result->raw_message) {
+		u8 *update = channel_update_from_onion_error(
+			tmpctx, p->result->raw_message);
+		if (update)
+			payment_update_routehints(p, errnode, errchan, update,
+						  &routehint_policy_changed);
+	}
+
+	/* If a routehint hop failed for fee/CLTV/min-HTLC reasons without a
+	 * usable parameter update (e.g. private channel omitting
+	 * channel_update, invalid signature, or identical unchanged policy),
+	 * advance past this routehint on retry instead of repeating the same
+	 * stale attempt until retries are exhausted.  Only record a
+	 * fee/CLTV-wide gossip exclusion for fee/CLTV failures (not
+	 * WIRE_AMOUNT_BELOW_MINIMUM, where larger MPP parts remain valid). */
+	switch (failcode) {
+	case WIRE_FEE_INSUFFICIENT:
+	case WIRE_INCORRECT_CLTV_EXPIRY:
+	case WIRE_EXPIRY_TOO_SOON:
+		if (!routehint_policy_changed)
+			payment_routehint_note_unupdated_failure(p, errnode,
+								 errchan, true);
+		break;
+	case WIRE_AMOUNT_BELOW_MINIMUM:
+		if (!routehint_policy_changed)
+			payment_routehint_note_unupdated_failure(p, errnode,
+								 errchan,
+								 false);
+		break;
+	default:
+		break;
+	}
 
 	/* We use an exhaustive switch statement here so you get a compile
 	 * warning when new ones are added, and can think about where they go */
@@ -1710,6 +1789,8 @@ static u8 *patch_channel_update(const tal_t *ctx, u8 *channel_update TAKES)
 		towire(&fixed, channel_update, tal_bytelen(channel_update));
 		tal_free_if_taken(channel_update);
 		return fixed;
+	} else if (taken(channel_update)) {
+		return tal_steal(ctx, channel_update);
 	} else {
 		return tal_dup_talarr(ctx, u8, channel_update);
 	}
@@ -1723,6 +1804,10 @@ static u8 *channel_update_from_onion_error(const tal_t *ctx,
 	u8 *channel_update = NULL;
 	struct amount_msat unused_msat;
 	u32 unused32;
+	u16 unused16;
+
+	if (!onion_message)
+		return NULL;
 
 	/* Identify failcodes that have some channel_update.
 	 *
@@ -1742,7 +1827,10 @@ static u8 *channel_update_from_onion_error(const tal_t *ctx,
 					    &channel_update) &&
 	    !fromwire_expiry_too_soon(ctx,
 				      onion_message,
-				      &channel_update))
+				      &channel_update) &&
+	    !fromwire_channel_disabled(ctx,
+				       onion_message, &unused16,
+				       &channel_update))
 		/* No channel update. */
 		return NULL;
 
@@ -3126,32 +3214,456 @@ static struct route_info **filter_routehints(struct gossmap *map,
 	return tal_steal(d, hints);
 }
 
+struct routehint_limit {
+	struct node_id source;
+	struct node_id destination;
+	struct short_channel_id_dir scidd;
+	bool has_update;
+	struct amount_msat htlc_min;
+	struct amount_msat htlc_max;
+	u32 fee_base_msat;
+	u32 fee_proportional_millionths;
+	u16 cltv_expiry_delta;
+	bool disabled;
+	u32 timestamp;
+	/* When a routehint hop fails with fee/CLTV/min-HTLC error without a
+	 * usable channel_update, record the policy that just failed so direct
+	 * gossip fallback does not immediately reuse the same stale policy. */
+	bool reject_failed_policy;
+	u32 failed_fee_base;
+	u32 failed_fee_ppm;
+	u16 failed_cltv;
+};
+
+static struct routehint_limit *
+routehint_limit_find(struct payment *root,
+		     const struct node_id *source,
+		     const struct node_id *destination,
+		     const struct short_channel_id_dir *scidd)
+{
+	if (!root->routehint_limits)
+		return NULL;
+	for (size_t i = 0; i < tal_count(root->routehint_limits); i++) {
+		struct routehint_limit *lim = &root->routehint_limits[i];
+		if (short_channel_id_dir_eq(&lim->scidd, scidd)
+		    && node_id_eq(&lim->source, source)
+		    && node_id_eq(&lim->destination, destination))
+			return lim;
+	}
+	return NULL;
+}
+
+static bool routehint_limit_excludes(const struct routehint_limit *lim,
+				     struct amount_msat amount)
+{
+	if (!lim->has_update)
+		return false;
+	if (lim->disabled)
+		return true;
+	/* Amount 0 is a reachability probe (same convention as
+	 * route_can_carry_even_disabled). */
+	if (amount_msat_is_zero(amount))
+		return false;
+	if (amount_msat_less(amount, lim->htlc_min))
+		return true;
+	if (amount_msat_greater(amount, lim->htlc_max))
+		return true;
+	return false;
+}
+
+static bool routehint_limit_excludes_gossmap(const struct routehint_limit *lim,
+					     const struct half_chan *hc,
+					     struct amount_msat amount)
+{
+	if (routehint_limit_excludes(lim, amount))
+		return true;
+	if (lim->reject_failed_policy
+	    && !amount_msat_is_zero(amount)
+	    && hc->base_fee == lim->failed_fee_base
+	    && hc->proportional_fee == lim->failed_fee_ppm
+	    && hc->delay == lim->failed_cltv)
+		return true;
+	return false;
+}
+
+static void routehint_limit_set(struct payment *root,
+				const struct node_id *source,
+				const struct node_id *destination,
+				const struct short_channel_id_dir *scidd,
+				struct amount_msat htlc_min,
+				struct amount_msat htlc_max,
+				u32 fee_base_msat,
+				u32 fee_proportional_millionths,
+				u16 cltv_expiry_delta,
+				bool disabled,
+				u32 timestamp)
+{
+	struct routehint_limit *lim
+		= routehint_limit_find(root, source, destination, scidd);
+	struct routehint_limit entry = {
+		.source = *source,
+		.destination = *destination,
+		.scidd = *scidd,
+		.has_update = true,
+		.htlc_min = htlc_min,
+		.htlc_max = htlc_max,
+		.fee_base_msat = fee_base_msat,
+		.fee_proportional_millionths = fee_proportional_millionths,
+		.cltv_expiry_delta = cltv_expiry_delta,
+		.disabled = disabled,
+		.timestamp = timestamp,
+		.reject_failed_policy = false,
+	};
+
+	if (lim) {
+		*lim = entry;
+		return;
+	}
+	if (!root->routehint_limits)
+		root->routehint_limits = tal_arr(root, struct routehint_limit, 0);
+	tal_arr_expand(&root->routehint_limits, entry);
+}
+
+static void routehint_limit_record_failed_policy(
+	struct payment *root,
+	const struct node_id *source,
+	const struct node_id *destination,
+	const struct short_channel_id_dir *scidd,
+	u32 fee_base_msat,
+	u32 fee_proportional_millionths,
+	u16 cltv_expiry_delta)
+{
+	struct routehint_limit *lim
+		= routehint_limit_find(root, source, destination, scidd);
+
+	if (lim) {
+		lim->reject_failed_policy = true;
+		lim->failed_fee_base = fee_base_msat;
+		lim->failed_fee_ppm = fee_proportional_millionths;
+		lim->failed_cltv = cltv_expiry_delta;
+		return;
+	}
+
+	struct routehint_limit entry = {
+		.source = *source,
+		.destination = *destination,
+		.scidd = *scidd,
+		.has_update = false,
+		.reject_failed_policy = true,
+		.failed_fee_base = fee_base_msat,
+		.failed_fee_ppm = fee_proportional_millionths,
+		.failed_cltv = cltv_expiry_delta,
+	};
+
+	if (!root->routehint_limits)
+		root->routehint_limits = tal_arr(root, struct routehint_limit, 0);
+	tal_arr_expand(&root->routehint_limits, entry);
+}
+
+static struct routehints_data *
+payment_mod_routehints_get_data_opt(const struct payment *p)
+{
+	for (size_t i = 0; p->modifiers[i] != NULL; i++) {
+		if (p->modifiers[i] == &routehints_pay_mod)
+			return p->modifier_data[i];
+	}
+	return NULL;
+}
+
 static bool route_msatoshi(struct amount_msat *total,
 			   const struct amount_msat msat,
 			   const struct route_info *route, size_t num_route);
+static const struct node_id *route_pubkey(const struct payment *p,
+					  const struct route_info *routehint,
+					  size_t n);
+static bool route_cltv_checked(u32 *total, u32 cltv,
+			       const struct route_info *route,
+			       size_t num_route);
+
+static void payment_routehint_note_unupdated_failure(
+	struct payment *p,
+	const struct node_id *errnode,
+	const struct route_hop *errchan,
+	bool record_failed_policy)
+{
+	struct routehints_data *d = payment_mod_routehints_get_data_opt(p);
+	struct payment *root = payment_root(p);
+	size_t numhints;
+	const struct route_info *hint;
+
+	if (!d || !d->used_routehint || !d->routehints || !errnode || !errchan)
+		return;
+	numhints = tal_count(d->routehints);
+	if (numhints == 0 || d->offset < 0 || (size_t)d->offset >= numhints)
+		return;
+
+	hint = d->routehints[(d->base + d->offset) % numhints];
+	if (!hint)
+		return;
+
+	for (size_t j = 0; j < tal_count(hint); j++) {
+		const struct route_info *r = &hint[j];
+		const struct node_id *dst = route_pubkey(root, hint, j + 1);
+		struct short_channel_id_dir scidd;
+
+		if (!short_channel_id_eq(r->short_channel_id, errchan->scid)
+		    || !node_id_eq(&r->pubkey, errnode)
+		    || !node_id_eq(dst, &errchan->node_id)
+		    || node_id_idx(&r->pubkey, dst) != errchan->direction)
+			continue;
+
+		/* If another concurrent attempt already updated this shared
+		 * routehint hop to a different fee or CLTV than what this
+		 * attempt sent, keep the hint so this retry uses the new
+		 * policy instead of skipping a now-corrected hint. */
+		if (p->route && errchan > p->route) {
+			const struct route_hop *prev_hop = errchan - 1;
+			struct amount_msat needed_amt = errchan->amount;
+			u32 needed_cltv;
+
+			if (!amount_msat_add_fee(
+				    &needed_amt, r->fee_base_msat,
+				    r->fee_proportional_millionths)
+			    || !amount_msat_eq(needed_amt, prev_hop->amount)
+			    || errchan->delay > UINT32_MAX - r->cltv_expiry_delta)
+				return;
+			needed_cltv = errchan->delay + r->cltv_expiry_delta;
+			if (needed_cltv != prev_hop->delay)
+				return;
+		}
+
+		d->advance_routehint = true;
+		if (record_failed_policy) {
+			scidd.scid = errchan->scid;
+			scidd.dir = errchan->direction;
+			routehint_limit_record_failed_policy(
+				root, errnode, &errchan->node_id, &scidd,
+				r->fee_base_msat, r->fee_proportional_millionths,
+				r->cltv_expiry_delta);
+		}
+		return;
+	}
+}
+
+/* Apply a channel_update extracted from an onion error to any matching
+ * routehint hop on the root payment.  Returns true if at least one routehint
+ * hop matched (source, destination, scid, and direction) and was updated.
+ * Sets *policy_changed if fee_base_msat, fee_proportional_millionths, or
+ * cltv_expiry_delta changed on a matching hop. */
+static bool
+payment_update_routehints(struct payment *p,
+			  const struct node_id *errnode,
+			  const struct route_hop *errchan,
+			  const u8 *channel_update,
+			  bool *policy_changed)
+{
+	struct payment *root = payment_root(p);
+	secp256k1_ecdsa_signature signature;
+	struct bitcoin_blkid chain_hash;
+	struct short_channel_id_dir scidd;
+	struct sha256_double hash;
+	u32 timestamp;
+	u8 message_flags, channel_flags;
+	u16 cltv_expiry_delta;
+	struct amount_msat htlc_minimum_msat, htlc_maximum_msat;
+	u32 fee_base_msat, fee_proportional_millionths;
+	const struct routehint_limit *prev;
+	bool disabled, matched = false, changed = false;
+
+	if (policy_changed)
+		*policy_changed = false;
+
+	if (!root->routes || !root->route_destination
+	    || !errnode || !errchan || !channel_update)
+		return false;
+
+	if (!fromwire_channel_update(channel_update,
+				     &signature,
+				     &chain_hash,
+				     &scidd.scid,
+				     &timestamp,
+				     &message_flags,
+				     &channel_flags,
+				     &cltv_expiry_delta,
+				     &htlc_minimum_msat,
+				     &fee_base_msat,
+				     &fee_proportional_millionths,
+				     &htlc_maximum_msat)) {
+		paymod_log(p, LOG_DBG,
+			   "Ignoring malformed channel_update for routehints");
+		return false;
+	}
+
+	/* BOLT #7: verify signature against errnode (2-byte type + 64-byte
+	 * signature precede the signed payload). */
+	if (tal_bytelen(channel_update) < 66)
+		return false;
+	sha256_double(&hash, channel_update + 66,
+		      tal_bytelen(channel_update) - 66);
+	if (!check_signed_hash_nodeid(&hash, &signature, errnode)) {
+		paymod_log(p, LOG_DBG,
+			   "Ignoring channel_update with invalid signature "
+			   "for %s",
+			   fmt_node_id(tmpctx, errnode));
+		return false;
+	}
+
+	/* BOLT #7: ignore channel_update for another chain. */
+	if (chainparams
+	    && !bitcoin_blkid_eq(&chain_hash, &chainparams->genesis_blockhash)) {
+		paymod_log(p, LOG_DBG,
+			   "Ignoring channel_update for wrong chain");
+		return false;
+	}
+
+	/* BOLT #7: message_flags bit 0 (must_be_one / ROUTING_OPT_HTLC_MAX_MSAT)
+	 * is mandatory and htlc_minimum_msat must not exceed htlc_maximum_msat. */
+	if ((message_flags & ROUTING_OPT_HTLC_MAX_MSAT) == 0
+	    || amount_msat_greater(htlc_minimum_msat, htlc_maximum_msat)) {
+		paymod_log(p, LOG_DBG,
+			   "Ignoring channel_update with invalid HTLC limits "
+			   "(message_flags=0x%02x, min=%s, max=%s)",
+			   message_flags,
+			   fmt_amount_msat(tmpctx, htlc_minimum_msat),
+			   fmt_amount_msat(tmpctx, htlc_maximum_msat));
+		return false;
+	}
+
+	scidd.dir = (channel_flags & ROUTING_FLAGS_DIRECTION);
+	disabled = (channel_flags & ROUTING_FLAGS_DISABLED) != 0;
+
+	/* Only accept an update for the channel that failed at this hop, so an
+	 * unrelated intermediate node cannot tamper with a routehint it does
+	 * not own. */
+	if (!short_channel_id_eq(scidd.scid, errchan->scid)
+	    || scidd.dir != errchan->direction) {
+		paymod_log(p, LOG_DBG,
+			   "Ignoring channel_update for %s (erring channel %s/%d)",
+			   fmt_short_channel_id_dir(tmpctx, &scidd),
+			   fmt_short_channel_id(tmpctx, errchan->scid),
+			   errchan->direction);
+		return false;
+	}
+
+	/* BOLT #7: require strictly increasing timestamps after the first
+	 * accepted update (ignore stale, duplicate, or conflicting
+	 * equal-timestamp updates). */
+	prev = routehint_limit_find(root, errnode, &errchan->node_id, &scidd);
+	if (prev && prev->has_update && timestamp <= prev->timestamp) {
+		paymod_log(p, LOG_DBG,
+			   "Ignoring non-newer channel_update for %s "
+			   "(timestamp %"PRIu32" <= %"PRIu32")",
+			   fmt_short_channel_id_dir(tmpctx, &scidd),
+			   timestamp, prev->timestamp);
+		return false;
+	}
+
+	for (size_t i = 0; i < tal_count(root->routes); i++) {
+		struct route_info *hint = root->routes[i];
+
+		if (!hint)
+			continue;
+		for (size_t j = 0; j < tal_count(hint); j++) {
+			struct route_info *r = &hint[j];
+			const struct node_id *dst
+				= route_pubkey(root, hint, j + 1);
+
+			if (!short_channel_id_eq(r->short_channel_id, scidd.scid))
+				continue;
+			if (!node_id_eq(&r->pubkey, errnode))
+				continue;
+			if (!node_id_eq(dst, &errchan->node_id))
+				continue;
+			if (node_id_idx(&r->pubkey, dst) != scidd.dir)
+				continue;
+
+			if (r->fee_base_msat != fee_base_msat
+			    || r->fee_proportional_millionths
+			       != fee_proportional_millionths
+			    || r->cltv_expiry_delta != cltv_expiry_delta)
+				changed = true;
+
+			paymod_log(p, LOG_INFORM,
+				   "Updating routehint %zu hop %zu (%s): "
+				   "fee_base %"PRIu32"->%"PRIu32", "
+				   "fee_ppm %"PRIu32"->%"PRIu32", "
+				   "cltv %"PRIu16"->%"PRIu16"%s",
+				   i, j,
+				   fmt_short_channel_id_dir(tmpctx, &scidd),
+				   r->fee_base_msat, fee_base_msat,
+				   r->fee_proportional_millionths,
+				   fee_proportional_millionths,
+				   r->cltv_expiry_delta, cltv_expiry_delta,
+				   disabled ? " (disabled)" : "");
+
+			r->fee_base_msat = fee_base_msat;
+			r->fee_proportional_millionths
+				= fee_proportional_millionths;
+			r->cltv_expiry_delta = cltv_expiry_delta;
+			matched = true;
+		}
+	}
+
+	if (matched) {
+		routehint_limit_set(root, errnode, &errchan->node_id, &scidd,
+				    htlc_minimum_msat, htlc_maximum_msat,
+				    fee_base_msat, fee_proportional_millionths,
+				    cltv_expiry_delta, disabled, timestamp);
+		if (policy_changed)
+			*policy_changed = changed;
+	}
+	return matched;
+}
 
 static bool routehint_excluded(struct payment *p,
 			       const struct route_info *routehint)
 {
+	struct payment *root = payment_root(p);
 	const struct node_id *nodes = payment_get_excluded_nodes(tmpctx, p);
 	const struct short_channel_id_dir *chans =
 	    payment_get_excluded_channels(tmpctx, p);
-	const struct channel_hint_set *hints = payment_root(p)->hints;
+	const struct channel_hint_set *hints = root->hints;
 	struct short_channel_id_dir scidd;
 	struct channel_hint *hint;
+	struct amount_msat total_amount;
+	u32 total_cltv;
+
+	/* Reject routehints whose fees or CLTV deltas overflow, or whose CLTV
+	 * already exceeds our budget (preventing u32 wrap in getroute). */
+	if (!route_msatoshi(&total_amount, p->our_amount,
+			    routehint, tal_count(routehint))
+	    || !route_cltv_checked(&total_cltv, p->getroute->cltv,
+				   routehint, tal_count(routehint))
+	    || total_cltv > p->constraints.cltv_budget)
+		return true;
 
 	/* Note that we ignore direction here: in theory, we could have
 	 * found that one direction of a channel is unavailable, but they
 	 * are suggesting we use it the other way.  Very unlikely though! */
 	for (size_t i = 0; i < tal_count(routehint); i++) {
 		const struct route_info *r = &routehint[i];
+		const struct node_id *dst = route_pubkey(p, routehint, i + 1);
+		const struct routehint_limit *lim;
+		struct amount_msat needed_capacity;
+
 		for (size_t j = 0; j < tal_count(nodes); j++)
 			if (node_id_eq(&r->pubkey, &nodes[j]))
-			    return true;
+				return true;
 
 		for (size_t j = 0; j < tal_count(chans); j++)
 			if (short_channel_id_eq(chans[j].scid, r->short_channel_id))
 				return true;
+
+		if (!route_msatoshi(&needed_capacity, p->our_amount,
+				    r + 1, tal_count(routehint) - i - 1))
+			return true;
+
+		scidd.scid = r->short_channel_id;
+		scidd.dir = node_id_idx(&r->pubkey, dst);
+
+		lim = routehint_limit_find(root, &r->pubkey, dst, &scidd);
+		if (lim && routehint_limit_excludes(lim, needed_capacity))
+			return true;
 
 		/* Skip the capacity check if this is the last hop
 		 * in the routehint.
@@ -3165,11 +3677,6 @@ static bool routehint_excluded(struct payment *p,
 		if (i == tal_count(routehint) - 1)
 			continue;
 
-		/* Check our capacity fits.  */
-		struct amount_msat needed_capacity;
-		if (!route_msatoshi(&needed_capacity, p->our_amount,
-				    r + 1, tal_count(routehint) - i - 1))
-			return true;
 		/* Why do we scan the hints again if
 		 * payment_get_excluded_channels already does?
 		 * Because payment_get_excluded_channels checks the
@@ -3178,11 +3685,9 @@ static bool routehint_excluded(struct payment *p,
 		 * know the exact capacity we need to send via this
 		 * channel, which is greater than the destination.
 		 */
-		scidd.scid = r->short_channel_id;
-		scidd.dir = node_id_idx(&r->pubkey, p->pay_destination);
 		hint = channel_hint_set_find(hints, &scidd);
 		if (hint && amount_msat_greater_eq(needed_capacity,
-					   	   hint->estimated_capacity))
+						   hint->estimated_capacity))
 			return true;
 	}
 	return false;
@@ -3237,12 +3742,17 @@ static const struct node_id *route_pubkey(const struct payment *p,
 	return &routehint[n].pubkey;
 }
 
-static u32 route_cltv(u32 cltv,
-		      const struct route_info *route, size_t num_route)
+static bool route_cltv_checked(u32 *total, u32 cltv,
+			       const struct route_info *route,
+			       size_t num_route)
 {
-	for (size_t i = 0; i < num_route; i++)
+	for (size_t i = 0; i < num_route; i++) {
+		if (cltv > UINT32_MAX - route[i].cltv_expiry_delta)
+			return false;
 		cltv += route[i].cltv_expiry_delta;
-	return cltv;
+	}
+	*total = cltv;
+	return true;
 }
 
 /** routehint_generate_exclusion_list
@@ -3285,26 +3795,46 @@ struct node_id *routehint_generate_exclusion_list(const tal_t *ctx,
  * routehint entry point. */
 static void routehint_pre_getroute(struct routehints_data *d, struct payment *p)
 {
+	struct route_info *selected;
 	bool have_more;
-	d->current_routehint = next_routehint(d, p);
+
+	selected = next_routehint(d, p);
+	d->current_routehint = tal_free(d->current_routehint);
+	d->used_routehint = false;
+	d->advance_routehint = false;
+	if (selected != NULL)
+		d->current_routehint = tal_dup_talarr(d, struct route_info,
+						      selected);
 
 	/* Signal that we could retry with another routehint even if getroute
 	 * fails. */
-	have_more = (d->offset < tal_count(d->routehints) - 1);
+	have_more = (tal_count(d->routehints) > 0
+		     && d->offset < (int)tal_count(d->routehints) - 1);
 	p->failroute_retry = have_more;
 
 	p->temp_exclusion = tal_free(p->temp_exclusion);
 
 	if (d->current_routehint != NULL) {
-		if (!route_msatoshi(&p->getroute->amount, p->our_amount,
+		struct amount_msat total_amount;
+		u32 total_cltv;
+
+		if (!route_msatoshi(&total_amount, p->our_amount,
 				    d->current_routehint,
-				    tal_count(d->current_routehint))) {
+				    tal_count(d->current_routehint))
+		    || !route_cltv_checked(&total_cltv, p->getroute->cltv,
+					   d->current_routehint,
+					   tal_count(d->current_routehint))) {
+			paymod_log(p, LOG_UNUSUAL,
+				   "Route hint fee or CLTV overflowed; "
+				   "skipping routehint");
+			d->current_routehint = tal_free(d->current_routehint);
+			return;
 		}
+		d->used_routehint = true;
+		p->getroute->amount = total_amount;
 		d->final_cltv = p->getroute->cltv;
 		p->getroute->destination = &d->current_routehint[0].pubkey;
-		p->getroute->cltv =
-		    route_cltv(p->getroute->cltv, d->current_routehint,
-			       tal_count(d->current_routehint));
+		p->getroute->cltv = total_cltv;
 		paymod_log(
 		    p, LOG_DBG, "Using routehint %s (%s) cltv_delta=%d",
 		    fmt_node_id(tmpctx, &d->current_routehint->pubkey),
@@ -3452,26 +3982,30 @@ static struct command_result *routehint_step_cb(struct routehints_data *d, struc
 		 * the routehint, so let's fake it as being 2x the
 		 * amount we want to route. */
 
-		if(!amount_msat_mul(&estimate, p->final_amount, 2))
-			abort();
+		if (!amount_msat_mul(&estimate, p->our_amount, 2))
+			estimate = AMOUNT_MSAT(UINT64_MAX);
 
 		struct route_info *routehint = d->current_routehint;
 		struct route_hop *prev_hop;
 		for (ssize_t i = 0; i < tal_count(routehint); i++) {
+			u32 delay;
+
 			prev_hop = &p->route[tal_count(p->route)-1];
 			if (!route_msatoshi(&dest_amount, p->our_amount,
-				    routehint + i + 1,
-					    tal_count(routehint) - i - 1)) {
-				/* Just let it fail, since we couldn't stitch
-				 * the routes together. */
-				return payment_continue(p);
+					    routehint + i + 1,
+					    tal_count(routehint) - i - 1)
+			    || !route_cltv_checked(&delay, d->final_cltv,
+						   routehint + i + 1,
+						   tal_count(routehint) - i - 1)) {
+				p->route = tal_free(p->route);
+				return payment_fail(
+					p, "Failed to stitch routehint (overflow)");
 			}
 
 			hop.node_id = *route_pubkey(p, routehint, i + 1);
 			hop.scid = routehint[i].short_channel_id;
 			hop.amount = dest_amount;
-			hop.delay = route_cltv(d->final_cltv, routehint + i + 1,
-					       tal_count(routehint) - i - 1);
+			hop.delay = delay;
 			hop.capacity = estimate;
 
 			/* Should we get a failure inside the routehint we'll
@@ -3483,6 +4017,11 @@ static struct command_result *routehint_step_cb(struct routehints_data *d, struc
 									    : 0;
 			tal_arr_expand(&p->route, hop);
 		}
+	} else if (p->step == PAYMENT_STEP_ONION_PAYLOAD
+		   || p->step == PAYMENT_STEP_FAILED
+		   || p->step == PAYMENT_STEP_SUCCESS) {
+		/* Release snapshot once the attempt cannot re-enter getroute. */
+		d->current_routehint = tal_free(d->current_routehint);
 	}
 
 	return payment_continue(p);
@@ -3494,6 +4033,8 @@ static struct routehints_data *routehint_data_init(struct payment *p)
 	/* If for some reason we skipped the getroute call (directpay) we'll
 	 * need this to be initialized. */
 	d->current_routehint = NULL;
+	d->used_routehint = false;
+	d->advance_routehint = false;
 	if (p->parent != NULL) {
 		pd = payment_mod_routehints_get_data(payment_root(p));
 		d->destination_reachable = pd->destination_reachable;
@@ -3502,9 +4043,10 @@ static struct routehints_data *routehint_data_init(struct payment *p)
 		if (p->parent->step == PAYMENT_STEP_RETRY) {
 			d->base = pd->base;
 			d->offset = pd->offset;
-			/* If the previous try failed to route, advance
-			 * to the next routehint.  */
-			if (!p->parent->route)
+			/* If the previous try failed to route, or failed on a
+			 * routehint without an updated policy, advance to the
+			 * next routehint.  */
+			if (!p->parent->route || pd->advance_routehint)
 				++d->offset;
 		} else {
 			size_t num_routehints = tal_count(d->routehints);

@@ -17,6 +17,13 @@ plugins/test/run-route-calc:			\
 	common/route.o				\
 	plugins/channel_hint.o
 
+plugins/test/run-routehint-update:		\
+	common/fp16.o				\
+	common/gossmap.o			\
+	common/node_id.o			\
+	common/route.o				\
+	plugins/channel_hint.o
+
 $(PLUGIN_TEST_PROGRAMS): libcommon.a
 
 $(PLUGIN_TEST_OBJS): $(PLUGIN_ALL_HEADER) $(PLUGIN_ALL_SRC) plugins/test/Makefile
