@@ -852,7 +852,7 @@ int main(int argc, const char *argv[])
 	close(tmpdir_mkstemp(tmpctx, "ldb-XXXXXX", &filename));
 
 	ld = tal(tmpctx, struct lightningd);
-	w = tal(ld, struct wallet);
+	w = talz(ld, struct wallet);
 
 	chainparams = chainparams_for_network("bitcoin");
 	dsn = tal_fmt(tmpctx, "sqlite3://%s", filename);

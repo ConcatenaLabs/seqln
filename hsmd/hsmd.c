@@ -82,8 +82,8 @@ struct client {
  * the map is typesafe: the compiler won't let you put anything in but a
  * struct client pointer. */
 static UINTMAP(struct client *) clients;
-/*~ Plus the three zero-dbid clients: master, gossipd and connnectd. */
-static struct client *dbid_zero_clients[3];
+/*~ Plus the four zero-dbid clients: master, master-async, gossipd and connectd. */
+static struct client *dbid_zero_clients[4];
 static size_t num_dbid_zero_clients;
 
 /* Are we in developer mode */
@@ -97,6 +97,14 @@ static struct daemon_conn *status_conn;
 static bool is_lightningd(const struct client *client)
 {
 	return client == dbid_zero_clients[0];
+}
+
+/* True for lightningd's own master connections (sync and async). */
+static bool is_master_client(const struct client *client)
+{
+	return is_lightningd(client)
+		|| (client->dbid == 0
+		    && (client->capabilities & HSM_PERM_MASTER));
 }
 
 /* Pre-declare this, due to mutual recursion */
@@ -129,7 +137,7 @@ static struct io_plan *bad_req_fmt(struct io_conn *conn,
 
 	/*~ If the client was actually lightningd, it's Game Over; we actually
 	 * fail in this case, and it will too. */
-	if (is_lightningd(c)) {
+	if (is_master_client(c)) {
 		status_broken("%s", str);
 		master_badmsg(fromwire_peektype(msg_in), msg_in);
 	}
@@ -730,7 +738,7 @@ static struct io_plan *handle_client(struct io_conn *conn, struct client *c)
 {
 	enum hsmd_wire t = fromwire_peektype(c->msg_in);
 
-	if (!is_lightningd(c))
+	if (!is_master_client(c))
 		status_peer_debug(&c->id, "Got %s", hsmd_wire_name(t));
 
 	/* Before we do anything else, is this client allowed to do

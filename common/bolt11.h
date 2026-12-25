@@ -119,6 +119,17 @@ struct bolt11 *bolt11_decode_nosig(const tal_t *ctx, const char *str,
 struct bolt11 *new_bolt11(const tal_t *ctx,
 			  const struct amount_msat *msat TAKES);
 
+/* Prepare the HRP and 5-bit data payload of a BOLT11 invoice prior to signing. */
+bool bolt11_encode_unsigned(const tal_t *ctx,
+			    const struct bolt11 *b11, bool n_field,
+			    char **hrp_out, u5 **u5_out);
+
+/* Append recoverable signature to unsigned BOLT11 payload and Bech32-encode. */
+char *bolt11_encode_finish(const tal_t *ctx,
+			   const char *hrp,
+			   const u5 *u5bytes,
+			   const secp256k1_ecdsa_recoverable_signature *rsig);
+
 /* Encodes and signs, even if it's nonsense. */
 char *bolt11_encode_(const tal_t *ctx,
 		     const struct bolt11 *b11, bool n_field,

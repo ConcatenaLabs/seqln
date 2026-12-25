@@ -666,6 +666,7 @@ static void free_all_channels(struct lightningd *ld)
 static void shutdown_global_subdaemons(struct lightningd *ld)
 {
 	/* Let everyone shutdown cleanly. */
+	hsm_async_shutdown(ld);
 	close(ld->hsm_fd);
 
 	/*~ The three "global" daemons, which we shutdown explicitly: we

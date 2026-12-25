@@ -1117,8 +1117,18 @@ a user device while a host runs the node:
 
 - `hsmd/hsmd_proxy.c` (built as `lightningd/lightning_hsmd_proxy`): a modified copy of
   `hsmd/hsmd.c` that keeps all fd multiplexing and capability checks but holds **no secret**; it
-  forwards every secret-bearing request as a framed `{client_ctx, hsmd_msg}` to a separate signer
-  process and relays the reply. Selected with CLN's stock option
+  answers public-key derivation checks (`CHECK_PUBKEY`, `CHECK_BIP86_PUBKEY`) locally from the
+  public base keys returned in `INIT_REPLY_V4` (verifying public derivation consistency without
+  traversing the remote device link, and holding reconnecting devices to the same wallet base
+  keys), and forwards every secret-bearing request as a framed `{client_ctx, hsmd_msg}` to a
+  separate signer process and relays the reply. `lightningd` avoids blocking on `ld->hsm_fd` for
+  public-key derivation checks when running with `hsmd_proxy` and sends user-initiated RPC
+  signing, BOLT11 invoice, secret-derivation, and payment-preapproval requests (`signpsbt`,
+  `signmessagewithkey`, `signmessage`, `makesecret`, `invoice`, `signinvoice`, `createinvoice`
+  BOLT11, `preapproveinvoice`, `preapprovekeysend`) over a dedicated asynchronous master
+  connection (`ld->hsm_async`, `hsm_req()` in `lightningd/hsm_control.c`), so non-HSM RPCs and
+  address derivation continue answering while the device signs (provided no synchronous
+  `ld->hsm_fd` request is queued behind it in `hsmd_proxy`). Selected with CLN's stock option
   `--subdaemon=hsmd:/path/to/lightning_hsmd_proxy`.
 - `hsmd/signerd.c` (built as `lightningd/lightning_signerd`): the reference signer, linking the
   real libhsmd; by default the proxy fork/execs it locally over a socketpair (override the binary
@@ -1384,7 +1394,12 @@ and which closes unilaterally on the balance the device tracked
 (`test_keyless_balance.py`), a
 keyless node whose device, moved onto an older store, refuses its closing transaction, at start
 in each closing state and after `close` times out, and one with an HTLC on chain
-(`test_keyless_start.py`, which runs on Bitcoin regtest too, with `TEST_NETWORK=regtest`), the
+(`test_keyless_start.py`, which runs on Bitcoin regtest too, with `TEST_NETWORK=regtest`), a
+keyless node whose device takes seconds to answer `SIGN_WITHDRAWAL`, `SIGN_INVOICE`,
+`PREAPPROVE_INVOICE_CHECK`, and `DERIVE_SECRET`, keeping `getinfo` and `listfunds` immediate while
+signing is in flight, answering `newaddr` and `listaddresses` locally in the proxy without device
+traffic, and handling concurrent `signpsbt`/`invoice` requests and disconnected RPC clients cleanly
+(`test_keyless_async_hsm.py`, on Bitcoin regtest too), the
 fees of channels in assets of any value and between peers that value an asset differently
 (`test_fee_market.py`), a channel in the Sequence token naming its asset in
 `listpeerchannels` like any other, and a hold in it (`test_channel_asset.py`),

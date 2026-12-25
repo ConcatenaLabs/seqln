@@ -115,6 +115,13 @@ bool fromwire_hsmd_sign_invoice_reply(const void *p UNNEEDED, secp256k1_ecdsa_re
 /* Generated stub for hsm_capable */
 bool hsm_capable(struct lightningd *ld UNNEEDED, u32 msgtype UNNEEDED)
 { fprintf(stderr, "hsm_capable called!\n"); abort(); }
+/* Generated stub for hsm_req_ */
+void hsm_req_(const tal_t *ctx UNNEEDED,
+	      struct lightningd *ld UNNEEDED,
+	      const u8 *msg TAKES UNNEEDED,
+	      void (*cb)(const u8 *reply UNNEEDED, void *cb_arg) UNNEEDED,
+	      void *cb_arg UNNEEDED)
+{ fprintf(stderr, "hsm_req_ called!\n"); abort(); }
 /* Generated stub for hsm_sync_req */
 const u8 *hsm_sync_req(const tal_t *ctx UNNEEDED,
 		       struct lightningd *ld UNNEEDED,

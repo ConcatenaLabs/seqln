@@ -34,6 +34,7 @@ struct oneshot;
 struct peer;
 struct timers;
 struct local_anchor_info;
+struct utxo_reserve_gen_htable;
 
 struct wallet {
 	struct lightningd *ld;
@@ -53,6 +54,10 @@ struct wallet {
 	/* Our issued wallet addresses.  We update on lookup. */
 	u32 our_addresses_maxindex;
 	struct wallet_address_htable *our_addresses;
+
+	/* Monotonic in-memory reservation generation per outpoint so async
+	 * signing and rebroadcast paths detect unreserve + re-reserve ABA. */
+	struct utxo_reserve_gen_htable *utxo_reserve_gens;
 
 	/* How many keys should we look ahead at most? */
 	u64 keyscan_gap;
@@ -565,6 +570,10 @@ bool wallet_reserve_utxo(struct wallet *w,
  */
 void wallet_unreserve_utxo(struct wallet *w, struct utxo *utxo,
 			   u32 current_height, u32 unreserve);
+
+/* Return the current in-memory reservation generation for @outpoint. */
+u64 wallet_utxo_reserve_gen(struct wallet *w,
+			    const struct bitcoin_outpoint *outpoint);
 
 /** wallet_utxo_get - Retrive a utxo.
  *

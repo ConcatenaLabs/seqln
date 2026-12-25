@@ -21,11 +21,27 @@ int hsm_get_global_fd(struct lightningd *ld, u64 permissions);
 bool hsm_capable(struct lightningd *ld, u32 msgtype);
 
 struct ext_key *hsm_init(struct lightningd *ld);
+void hsm_async_shutdown(struct lightningd *ld);
 
 /* Send request to hsmd, get response. */
 const u8 *hsm_sync_req(const tal_t *ctx,
 		       struct lightningd *ld,
 		       const u8 *msg TAKES);
+
+/* Send request to hsmd asynchronously on the dedicated master connection.
+ * If @ctx is freed before the reply arrives, @cb is not called.
+ * @cb runs inside a wallet DB transaction. */
+#define hsm_req(ctx, ld, msg, cb, cb_arg)				\
+	hsm_req_((ctx), (ld), (msg),					\
+		 typesafe_cb_preargs(void, void *, (cb), (cb_arg),	\
+				     const u8 *),			\
+		 (cb_arg))
+
+void hsm_req_(const tal_t *ctx,
+	      struct lightningd *ld,
+	      const u8 *msg TAKES,
+	      void (*cb)(const u8 *reply, void *cb_arg),
+	      void *cb_arg);
 
 void bip32_pubkey(struct lightningd *ld, struct pubkey *pubkey, u32 index);
 void bip86_pubkey(struct lightningd *ld, struct pubkey *pubkey, u32 index);
