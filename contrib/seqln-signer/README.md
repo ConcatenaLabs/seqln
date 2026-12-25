@@ -290,7 +290,8 @@ What enforce mode checks:
   to account for it is refused, unless it is the leg this side gives of a swap the device approved
   (`APPROVE_SYM_SWAP`, 76) and the same state pays it the other leg. A swap is approved only
   between two of the channel's assets, with what it gives within that asset's payment allowance,
-  and it applies once to each side's states; approvals are not kept across a restart. A mutual close
+  and it applies once to each side's states; pending swap approvals are persisted in the channel
+  store until both sides apply them or, if neither has, until the payment period passes. A mutual close
   (`SIGN_MUTUAL_CLOSE_LANES_TX`, 77, and `SIGN_COMMITMENT_TX` when lightningd broadcasts it) spends
   exactly every lane's funding output. Lane 0 is held as a plain close, and each further lane must
   pay this side at least the balance its latest states left it, pay the rest only to the peer,

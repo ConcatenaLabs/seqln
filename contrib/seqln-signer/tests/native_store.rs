@@ -161,6 +161,7 @@ fn channel(k: &Kernel) -> ChannelState {
         local_signed: None,
         close_signed: false,
         closed: false,
+        swaps: Vec::new(),
     }
 }
 

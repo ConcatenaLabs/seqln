@@ -479,6 +479,7 @@ impl Signer {
             local_signed: None,
             close_signed: false,
             closed: false,
+            swaps: Vec::new(),
         };
         self.inner
             .arm_channel(arr33(node_id, "node_id")?, dbid, st)

@@ -129,10 +129,6 @@ pub struct Signer {
     /// approved on the device, each for one spend (`approve_spend`). Not
     /// persisted: an approval not used before a restart is given again.
     spend_approvals: Vec<SpendApproval>,
-    /// The swaps this device approved on channels of several assets
-    /// (APPROVE_SYM_SWAP), each until a state of each side has applied it.
-    /// Not persisted: a swap pending across a restart is refused.
-    swaps: Vec<SwapApproval>,
     /// The chain's genesis hash, from INIT: an Elements taproot signature
     /// hash commits to it.
     genesis: Option<[u8; 32]>,
@@ -247,7 +243,6 @@ impl Signer {
             refusal: std::cell::RefCell::new(None),
             close_destinations: std::collections::HashSet::new(),
             spend_approvals: Vec::new(),
-            swaps: Vec::new(),
             genesis: None,
             tcov_claims: std::cell::RefCell::new(std::collections::VecDeque::new()),
         }
@@ -834,6 +829,7 @@ impl Signer {
             self.store_dirty = true;
         } else if st.close_signed || st.broadcast_from.is_some() || st.predates_validation {
             st.closed = true;
+            st.swaps.clear();
             self.store_dirty = true;
         } else {
             eprintln!(
@@ -971,9 +967,13 @@ impl Signer {
         let (entries, ledger, closes) = policy::decode_channel_store(payload)?;
         let mut added = 0u32;
         let mut marked = false;
-        for ((node_id, dbid), st) in entries {
+        for ((node_id, dbid), mut st) in entries {
+            let pruned = st.prune_swaps(self.now, self.limits.period_secs);
             match self.store.insert_if_absent(node_id, dbid, st) {
-                policy::Imported::Added => added += 1,
+                policy::Imported::Added => {
+                    added += 1;
+                    marked |= pruned;
+                }
                 policy::Imported::Marked => marked = true,
                 policy::Imported::Unchanged => {}
             }
@@ -1000,6 +1000,12 @@ impl Signer {
         dbid: u64,
         st: ChannelState,
     ) -> Result<bool, String> {
+        if st.swaps.len() > policy::MAX_SWAPS {
+            return Err(format!("too many swap approvals ({} > {})", st.swaps.len(), policy::MAX_SWAPS));
+        }
+        if st.swaps.iter().any(|sw| sw.used == [true, true]) {
+            return Err("cannot arm a channel with a fully-used swap approval".to_string());
+        }
         if self.store.contains(&node_id, dbid) {
             return Ok(false);
         }
@@ -3081,6 +3087,11 @@ impl Signer {
         };
         let mut swap_used = None;
         if self.policy.is_enforce() {
+            if let Some(st) = self.store.get_mut(&req.node_id, req.dbid) {
+                if st.prune_swaps(self.now, self.limits.period_secs) {
+                    self.store_dirty = true;
+                }
+            }
             // Every lane is held to its balance. The one exception is the
             // lane a swap this device approved gives from: it is short by
             // that leg, which its plan charges like any other shortfall.
@@ -3129,9 +3140,14 @@ impl Signer {
         }
         if let Some(i) = swap_used {
             let side = if c.local { 0 } else { 1 };
-            self.swaps[i].used[side] = true;
-            if self.swaps[i].used == [true, true] {
-                self.swaps.remove(i);
+            if let Some(st) = self.store.get_mut(&req.node_id, req.dbid) {
+                if let Some(sw) = st.swaps.get_mut(i) {
+                    sw.used[side] = true;
+                    if sw.used == [true, true] {
+                        st.swaps.remove(i);
+                    }
+                    self.store_dirty = true;
+                }
             }
         }
         let mut w = Writer::new(msg::HSMD_SIGN_SYM_LANES_STATE_REPLY);
@@ -3154,28 +3170,37 @@ impl Signer {
         if short.len() == 1 {
             let g = short[0];
             let b = c.plans[g].balance.unwrap();
-            for (i, sw) in self.swaps.iter().enumerate() {
-                if sw.peer != req.node_id || sw.dbid != req.dbid || sw.used[side] {
-                    continue;
-                }
-                if sw.give_asset != c.lane_assets[g] {
-                    continue;
-                }
-                // What it gives may round up an atom; what it takes down.
-                if b.short > sw.give_msat / 1000 + 1 {
-                    continue;
-                }
-                let t = match c.lane_assets.iter().position(|a| *a == sw.take_asset) {
-                    Some(t) if t != g => t,
-                    _ => continue,
-                };
-                let tb = match c.plans[t].balance {
-                    Some(tb) => tb,
-                    None => continue,
-                };
-                let before = tb.prev_value.saturating_sub(tb.removed_atoms);
-                if tb.value.saturating_add(1) >= before.saturating_add(sw.take_msat / 1000) {
-                    return Ok(Some((i, g)));
+            if let Some(st) = self.store.get(&req.node_id, req.dbid) {
+                // Finish an in-flight swap (already applied on the other side)
+                // before opening a fresh one with the same assets and amounts.
+                for prefer_in_flight in [true, false] {
+                    for (i, sw) in st.swaps.iter().enumerate() {
+                        if sw.used[side]
+                            || sw.used[1 - side] != prefer_in_flight
+                            || sw.is_expired(self.now, self.limits.period_secs)
+                        {
+                            continue;
+                        }
+                        if sw.give_asset != c.lane_assets[g] {
+                            continue;
+                        }
+                        // What it gives may round up an atom; what it takes down.
+                        if b.short > sw.give_msat / 1000 + 1 {
+                            continue;
+                        }
+                        let t = match c.lane_assets.iter().position(|a| *a == sw.take_asset) {
+                            Some(t) if t != g => t,
+                            _ => continue,
+                        };
+                        let tb = match c.plans[t].balance {
+                            Some(tb) => tb,
+                            None => continue,
+                        };
+                        let before = tb.prev_value.saturating_sub(tb.removed_atoms);
+                        if tb.value.saturating_add(1) >= before.saturating_add(sw.take_msat / 1000) {
+                            return Ok(Some((i, g)));
+                        }
+                    }
                 }
             }
         }
@@ -3402,7 +3427,15 @@ impl Signer {
             Some(p) => p,
             None => return Outcome::Sentinel,
         };
+        if let Some(st) = self.store.get_mut(&req.node_id, req.dbid) {
+            if st.prune_swaps(self.now, self.limits.period_secs) {
+                self.store_dirty = true;
+            }
+        }
         let decision = (|| {
+            if let Some(reason) = self.no_step(&req.node_id, req.dbid) {
+                return Err(reason);
+            }
             let st = self
                 .store
                 .get(&req.node_id, req.dbid)
@@ -3414,6 +3447,11 @@ impl Signer {
             if !ours(&give_asset) || !ours(&take_asset) || give_asset == take_asset {
                 return Err("a swap between two of the channel's assets".to_string());
             }
+            if st.swaps.len() >= policy::MAX_SWAPS
+                && !st.swaps.iter().any(|s| s.used == [false, false])
+            {
+                return Err("too many in-flight swaps pending completion".to_string());
+            }
             if self.policy.is_enforce() {
                 self.payment_fits(Some(give_msat), explicit_asset(&give_asset).as_ref())?;
             }
@@ -3423,18 +3461,24 @@ impl Signer {
             eprintln!("seqln-signer: APPROVE_SYM_SWAP declined: {reason}");
             return Outcome::Reply(approve_reply(msg::HSMD_APPROVE_SYM_SWAP_REPLY, false));
         }
-        if self.swaps.len() >= MAX_SWAPS {
-            self.swaps.remove(0);
+        if let Some(st) = self.store.get_mut(&req.node_id, req.dbid) {
+            while st.swaps.len() >= policy::MAX_SWAPS {
+                if let Some(drop_idx) = st.swaps.iter().position(|s| s.used == [false, false]) {
+                    st.swaps.remove(drop_idx);
+                } else {
+                    break;
+                }
+            }
+            st.swaps.push(policy::SwapApproval {
+                give_asset,
+                give_msat,
+                take_asset,
+                take_msat,
+                at: self.now,
+                used: [false, false],
+            });
+            self.store_dirty = true;
         }
-        self.swaps.push(SwapApproval {
-            peer: req.node_id,
-            dbid: req.dbid,
-            give_asset,
-            give_msat,
-            take_asset,
-            take_msat,
-            used: [false, false],
-        });
         Outcome::Reply(approve_reply(msg::HSMD_APPROVE_SYM_SWAP_REPLY, true))
     }
 
@@ -5124,6 +5168,7 @@ fn parse_setup_channel(m: &[u8]) -> Option<ChannelState> {
         local_signed: None,
         close_signed: false,
         closed: false,
+        swaps: Vec::new(),
     })
 }
 
@@ -5286,23 +5331,6 @@ fn parse_sym_state(m: &[u8]) -> Option<SymRequest> {
         sig_remote: sigs[1],
         htlcs,
     })
-}
-
-/// The most swap approvals a device holds at once.
-const MAX_SWAPS: usize = 16;
-
-/// A swap this device approved (APPROVE_SYM_SWAP): on channel (peer, dbid)
-/// this side gives `give_msat` of `give_asset` and takes `take_msat` of
-/// `take_asset`; `used`: whether a state of ours (0) and of the peer's (1)
-/// applied it.
-struct SwapApproval {
-    peer: [u8; 33],
-    dbid: u64,
-    give_asset: [u8; 33],
-    give_msat: u64,
-    take_asset: [u8; 33],
-    take_msat: u64,
-    used: [bool; 2],
 }
 
 /// What `hsmd_sign_sym_lanes_state` names beyond a one-asset state: lane
@@ -6535,8 +6563,66 @@ mod close_and_revocation_tests {
         assert!(s.store.record_close([0x99; 32]));
         assert!(!s.store.record_close([0x99; 32]));
         s.store.ledger.mark_charged_txid([0x77; 32]);
-        let v18 = policy::encode_channel_store(&s.store);
-        assert_eq!(v18[4], 18);
+        let v19 = policy::encode_channel_store(&s.store);
+        assert_eq!(v19[4], 19);
+        // A version-18 payload: the same, without the entry's swap-approval
+        // count (1 byte before the ledger, close record and charged txids).
+        let v18 = {
+            let l = &s.store.ledger;
+            let tail = (2 + 32 * l.charged_txids.len()) + (2 + 32)
+                + (2 + 40 * l.approvals.len() + 2 + 49 * l.spends.len());
+            let at19 = v19.len() - tail - 1;
+            assert_eq!(v19[at19], 0);
+            let mut v18 = [&v19[..at19], &v19[at19 + 1..]].concat();
+            v18[4] = 18;
+            v18
+        };
+        let (back, _, _) = policy::decode_channel_store(&v18).unwrap();
+        assert!(back[0].1.swaps.is_empty());
+        assert_eq!(back[0].1.remote_signed, st(&s).remote_signed);
+        assert_eq!(back[0].1.pay, st(&s).pay);
+        // Pending swap approvals round-trip with their timestamp and per-side
+        // used flags; corrupt counts or used flags are rejected.
+        {
+            let mut kept = ChannelStore::new();
+            let mut m = st(&s).clone();
+            m.swaps = vec![
+                policy::SwapApproval {
+                    give_asset: [0x01; 33],
+                    give_msat: 100_000_000,
+                    take_asset: [0x02; 33],
+                    take_msat: 50_000_000,
+                    at: 1_700_000_000,
+                    used: [false, false],
+                },
+                policy::SwapApproval {
+                    give_asset: [0x02; 33],
+                    give_msat: 25_000_000,
+                    take_asset: [0x01; 33],
+                    take_msat: 49_000_000,
+                    at: 1_700_000_123,
+                    used: [true, false],
+                },
+            ];
+            kept.insert(PEER, DBID, m.clone());
+            let encoded = policy::encode_channel_store(&kept);
+            let (back, _, _) = policy::decode_channel_store(&encoded).unwrap();
+            assert!(back[0].1 == m);
+            // Corrupt swap used flag (3 = [true, true] is invalid on disk).
+            let mut bad_used = encoded.clone();
+            let tail = 2 + 2 + 2 + 2; // empty ledger approvals/spends, closes, charged_txids
+            let used_pos = bad_used.len() - tail - 1;
+            assert_eq!(bad_used[used_pos], 1);
+            bad_used[used_pos] = 3;
+            assert!(policy::decode_channel_store(&bad_used).is_err());
+            // Swap count over MAX_SWAPS is rejected.
+            let mut bad_count = v19.clone();
+            let l = &s.store.ledger;
+            let tail = (2 + 32 * l.charged_txids.len()) + (2 + 32)
+                + (2 + 40 * l.approvals.len() + 2 + 49 * l.spends.len());
+            bad_count[v19.len() - tail - 1] = (policy::MAX_SWAPS + 1) as u8;
+            assert!(policy::decode_channel_store(&bad_count).is_err());
+        }
         // A version-17 payload: the same, without the entry's record of
         // whether its type names several assets (recorded here: it does
         // not), its flag for a state of ours signed and its flag for a note
@@ -8329,13 +8415,13 @@ mod close_and_revocation_tests {
         for n in 0..2 {
             assert!(matches!(validate(&mut s, n, 300_000, 699_000, 1_000), Outcome::Reply(_)));
         }
-        let v18 = policy::encode_channel_store(&s.store);
-        // Version 18 less its record of charged txids (none, two bytes) is
+        let v19 = policy::encode_channel_store(&s.store);
+        // Version 19 less its record of charged txids (none, two bytes) is
         // version 15 without it; less the entry's seventeen flags, its lane
-        // count and the close record, version 6.
-        assert_eq!(&v18[v18.len() - 2..], &[0, 0]);
-        let full = &v18[..v18.len() - 2];
-        let mut payload = [&full[..full.len() - 2 - 4 - 18], &full[full.len() - 2 - 4..full.len() - 2]].concat();
+        // count, its swap count and the close record, version 6.
+        assert_eq!(&v19[v19.len() - 2..], &[0, 0]);
+        let full = &v19[..v19.len() - 2];
+        let mut payload = [&full[..full.len() - 2 - 4 - 19], &full[full.len() - 2 - 4..full.len() - 2]].concat();
         payload[4] = 6;
         let mac = s.chstore_mac(&payload);
         payload.extend_from_slice(&mac);
@@ -10358,6 +10444,7 @@ mod close_output_spend_tests {
             closed: false,
             credit: None,
             credit_enforceable: None,
+            swaps: Vec::new(),
         }
     }
 }
@@ -10449,6 +10536,7 @@ mod tcov_tests {
             closed: false,
             credit: None,
             credit_enforceable: None,
+            swaps: Vec::new(),
         }
     }
 
@@ -12628,6 +12716,323 @@ mod sym_tests {
         one.inputs.pop();
         let e = policy::validate_lanes_close(&st, &none, None, &approved, &one).unwrap_err();
         assert!(e.contains("not one for each of the channel's 2 lanes"), "{e}");
+    }
+
+    /// Reload a signer from an exported channel-store blob, simulating a
+    /// device restart at wall-clock time `now`.
+    fn restart(blob: &[u8], now: u64) -> Signer {
+        let mut s = signer();
+        assert_eq!(s.import_channels(blob), Ok(1));
+        let _ = s.take_channels_dirty();
+        s.set_now(now);
+        s
+    }
+
+    /// An approved swap survives a device restart (both before either side
+    /// signs and mid-swap after one side signs), survives a replayed
+    /// `setup_channel`, and once consumed cannot be replayed across a restart.
+    #[test]
+    fn swap_approval_survives_restart_and_prevents_replay() {
+        let mut s = signer();
+        s.set_now(1_000);
+        track_lanes(&mut s);
+        let open = lanes_split(&s, 0, LANE, LANE);
+        assert!(matches!(s.handle(&req(lanes_msg(&s, 0, 0, 0, LANE, &open))), Outcome::Reply(_)));
+        assert!(matches!(s.handle(&req(lanes_msg(&s, 1, 0, 1, LANE, &open))), Outcome::Reply(_)));
+        let _ = s.take_channels_dirty();
+
+        // Approve a swap: 100,000 SILV for 50,000 of the channel asset.
+        assert!(matches!(
+            s.handle(&req(swap_msg(&silv(), 100_000_000, &asset(), 50_000_000))),
+            Outcome::Reply(r) if r[2] == 1
+        ));
+        assert!(s.take_channels_dirty(), "approving a swap must dirty the store");
+        assert_eq!(st(&s).swaps.len(), 1);
+        assert_eq!(st(&s).swaps[0].used, [false, false]);
+
+        // Device restarts BEFORE either side signs the swap state.
+        let blob = s.export_channels();
+        let mut s = restart(&blob, 1_050);
+        // A replayed setup_channel after reconnect must preserve pending swaps.
+        track_lanes(&mut s);
+        assert_eq!(st(&s).swaps.len(), 1);
+
+        // Local state applies the swap: succeeds after restart and dirties store.
+        let swapped = lanes_split(&s, 50_000, LANE - 100_000, LANE);
+        assert!(matches!(s.handle(&req(lanes_msg(&s, 0, 1, 2, LANE, &swapped))), Outcome::Reply(_)));
+        assert!(s.take_channels_dirty(), "marking one side used must dirty the store");
+        assert_eq!(st(&s).swaps.len(), 1);
+        assert_eq!(st(&s).swaps[0].used, [true, false]);
+
+        // Device restarts MID-SWAP (local signed, remote not yet signed).
+        let blob = s.export_channels();
+        let mut s = restart(&blob, 1_100);
+        // Retransmitting the already-signed local state still succeeds.
+        assert!(matches!(s.handle(&req(lanes_msg(&s, 0, 1, 2, LANE, &swapped))), Outcome::Reply(_)));
+        // Replaying the same swap delta a second time on local is refused.
+        let twice = lanes_split(&s, 100_000, LANE - 200_000, LANE);
+        let r = refusal(s.handle(&req(lanes_msg(&s, 0, 2, 4, LANE, &twice))));
+        assert!(r.contains("SIGN_SYM_LANES_STATE refused: lane 1"), "{r}");
+
+        // Remote state applies the swap: succeeds, removes approval, dirties store.
+        assert!(matches!(s.handle(&req(lanes_msg(&s, 1, 1, 3, LANE, &swapped))), Outcome::Reply(_)));
+        assert!(s.take_channels_dirty(), "consuming the swap must dirty the store");
+        assert!(st(&s).swaps.is_empty());
+
+        // Device restarts AFTER both sides applied: replaying on either side is refused.
+        let blob = s.export_channels();
+        let mut s = restart(&blob, 1_150);
+        assert!(st(&s).swaps.is_empty());
+        let r = refusal(s.handle(&req(lanes_msg(&s, 0, 2, 4, LANE, &twice))));
+        assert!(r.contains("SIGN_SYM_LANES_STATE refused: lane 1"), "{r}");
+        let r = refusal(s.handle(&req(lanes_msg(&s, 1, 2, 5, LANE, &twice))));
+        assert!(r.contains("SIGN_SYM_LANES_STATE refused: lane 1"), "{r}");
+    }
+
+    /// An expired unused swap approval is rejected and pruned across a restart,
+    /// while a half-applied swap stays until the other side finishes it.
+    #[test]
+    fn expired_swap_approval_rejected_and_pruned_across_restart() {
+        let mut s = signer();
+        s.set_now(1_000);
+        track_lanes(&mut s);
+        let open = lanes_split(&s, 0, LANE, LANE);
+        assert!(matches!(s.handle(&req(lanes_msg(&s, 0, 0, 0, LANE, &open))), Outcome::Reply(_)));
+        assert!(matches!(s.handle(&req(lanes_msg(&s, 1, 0, 1, LANE, &open))), Outcome::Reply(_)));
+
+        // Approve swap at t = 1_000, restart after the payment period has elapsed.
+        assert!(matches!(
+            s.handle(&req(swap_msg(&silv(), 100_000_000, &asset(), 50_000_000))),
+            Outcome::Reply(r) if r[2] == 1
+        ));
+        let blob = s.export_channels();
+
+        // Reload at t = 1_000 + DEFAULT_PERIOD_SECS (expired).
+        let mut s = restart(&blob, 1_000 + payments::DEFAULT_PERIOD_SECS);
+        let swapped = lanes_split(&s, 50_000, LANE - 100_000, LANE);
+        let r = refusal(s.handle(&req(lanes_msg(&s, 0, 1, 2, LANE, &swapped))));
+        assert!(r.contains("SIGN_SYM_LANES_STATE refused: lane 1"), "{r}");
+        assert!(st(&s).swaps.is_empty(), "expired swap must be pruned");
+        assert!(s.take_channels_dirty(), "pruning expired swap must dirty the store");
+
+        // Persisting the pruned store and reloading even at an earlier clock
+        // keeps it gone.
+        let pruned_blob = s.export_channels();
+        let mut s = restart(&pruned_blob, 1_000);
+        assert!(st(&s).swaps.is_empty());
+        let r = refusal(s.handle(&req(lanes_msg(&s, 0, 1, 2, LANE, &swapped))));
+        assert!(r.contains("SIGN_SYM_LANES_STATE refused: lane 1"), "{r}");
+
+        // A swap already applied to one side does NOT expire before the other
+        // side finishes applying it, even across a long restart.
+        assert!(matches!(
+            s.handle(&req(swap_msg(&silv(), 100_000_000, &asset(), 50_000_000))),
+            Outcome::Reply(r) if r[2] == 1
+        ));
+        assert!(matches!(s.handle(&req(lanes_msg(&s, 0, 1, 2, LANE, &swapped))), Outcome::Reply(_)));
+        let half_blob = s.export_channels();
+        let mut s = restart(&half_blob, 1_000 + payments::DEFAULT_PERIOD_SECS + 3_600);
+        assert!(matches!(s.handle(&req(lanes_msg(&s, 1, 1, 3, LANE, &swapped))), Outcome::Reply(_)));
+        assert!(st(&s).swaps.is_empty());
+    }
+
+    /// A legacy version-18 persisted store (no swap-approvals field) imports
+    /// cleanly with an empty swap list and continues working normally.
+    #[test]
+    fn legacy_v18_store_loads_with_empty_swaps() {
+        let mut s = signer();
+        s.set_now(1_000);
+        track_lanes(&mut s);
+        let open = lanes_split(&s, 0, LANE, LANE);
+        assert!(matches!(s.handle(&req(lanes_msg(&s, 0, 0, 0, LANE, &open))), Outcome::Reply(_)));
+        assert!(matches!(s.handle(&req(lanes_msg(&s, 1, 0, 1, LANE, &open))), Outcome::Reply(_)));
+
+        // Build a valid MAC-authenticated v18 blob by stripping the 1-byte
+        // swap count (0) from the v19 payload.
+        let v19_payload = policy::encode_channel_store(&s.store);
+        assert_eq!(v19_payload[4], 19);
+        let l = &s.store.ledger;
+        let tail = (2 + 32 * l.charged_txids.len())
+            + (2 + 32 * s.store.close_txids.len())
+            + (2 + 40 * l.approvals.len() + 2 + 49 * l.spends.len());
+        let at19 = v19_payload.len() - tail - 1;
+        assert_eq!(v19_payload[at19], 0);
+        let mut v18_payload = [&v19_payload[..at19], &v19_payload[at19 + 1..]].concat();
+        v18_payload[4] = 18;
+        let mac = s.chstore_mac(&v18_payload);
+        let mut v18_blob = v18_payload;
+        v18_blob.extend_from_slice(&mac);
+
+        let mut t = restart(&v18_blob, 1_050);
+        assert!(st(&t).swaps.is_empty());
+        // Approving and applying a swap on the upgraded store works cleanly.
+        assert!(matches!(
+            t.handle(&req(swap_msg(&silv(), 100_000_000, &asset(), 50_000_000))),
+            Outcome::Reply(r) if r[2] == 1
+        ));
+        let swapped = lanes_split(&t, 50_000, LANE - 100_000, LANE);
+        assert!(matches!(t.handle(&req(lanes_msg(&t, 0, 1, 2, LANE, &swapped))), Outcome::Reply(_)));
+        assert!(matches!(t.handle(&req(lanes_msg(&t, 1, 1, 3, LANE, &swapped))), Outcome::Reply(_)));
+        assert!(st(&t).swaps.is_empty());
+    }
+
+    /// Pending swap storage is bounded at `MAX_SWAPS`, evicts unused approvals
+    /// before half-applied ones, and prunes expired approvals on new requests.
+    #[test]
+    fn swap_approvals_bounded_and_prune_expired() {
+        let mut s = signer();
+        s.set_now(1_000);
+        track_lanes(&mut s);
+        let open = lanes_split(&s, 0, LANE, LANE);
+        assert!(matches!(s.handle(&req(lanes_msg(&s, 0, 0, 0, LANE, &open))), Outcome::Reply(_)));
+        assert!(matches!(s.handle(&req(lanes_msg(&s, 1, 0, 1, LANE, &open))), Outcome::Reply(_)));
+
+        // Half-apply one swap (local side only).
+        assert!(matches!(
+            s.handle(&req(swap_msg(&silv(), 100_000_000, &asset(), 50_000_000))),
+            Outcome::Reply(r) if r[2] == 1
+        ));
+        let swapped = lanes_split(&s, 50_000, LANE - 100_000, LANE);
+        assert!(matches!(s.handle(&req(lanes_msg(&s, 0, 1, 2, LANE, &swapped))), Outcome::Reply(_)));
+        assert_eq!(st(&s).swaps[0].used, [true, false]);
+
+        // Flood more than MAX_SWAPS unused approvals: storage stays capped and
+        // the half-applied swap is preserved.
+        for k in 1..=(policy::MAX_SWAPS + 4) {
+            assert!(matches!(
+                s.handle(&req(swap_msg(&silv(), (k as u64) * 1_000, &asset(), (k as u64) * 1_000))),
+                Outcome::Reply(r) if r[2] == 1
+            ));
+        }
+        assert_eq!(st(&s).swaps.len(), policy::MAX_SWAPS);
+        assert!(st(&s).swaps.iter().any(|sw| sw.used == [true, false]),
+                "half-applied swap must not be evicted by unused approvals");
+
+        // Advance past expiry and approve one fresh swap: expired unused ones
+        // are pruned, leaving only the half-applied swap and the new one.
+        s.set_now(1_000 + payments::DEFAULT_PERIOD_SECS);
+        assert!(matches!(
+            s.handle(&req(swap_msg(&silv(), 5_000, &asset(), 5_000))),
+            Outcome::Reply(r) if r[2] == 1
+        ));
+        assert_eq!(st(&s).swaps.len(), 2);
+        assert_eq!(st(&s).swaps[0].used, [true, false]);
+        assert_eq!(st(&s).swaps[1].give_msat, 5_000);
+        // The half-applied swap still lets remote finish cleanly.
+        assert!(matches!(s.handle(&req(lanes_msg(&s, 1, 1, 3, LANE, &swapped))), Outcome::Reply(_)));
+        assert_eq!(st(&s).swaps.len(), 1);
+        assert_eq!(st(&s).swaps[0].give_msat, 5_000);
+
+        // When all MAX_SWAPS slots are half-applied, a new approval is declined
+        // rather than evicting any in-flight swap.
+        {
+            let ch = s.store.get_mut(&PEER, DBID).unwrap();
+            ch.swaps.clear();
+            for k in 0..policy::MAX_SWAPS {
+                ch.swaps.push(policy::SwapApproval {
+                    give_asset: silv(),
+                    give_msat: ((k + 1) as u64) * 1_000,
+                    take_asset: asset(),
+                    take_msat: ((k + 1) as u64) * 1_000,
+                    at: 1_000,
+                    used: [true, false],
+                });
+            }
+        }
+        assert!(matches!(
+            s.handle(&req(swap_msg(&silv(), 1_000, &asset(), 1_000))),
+            Outcome::Reply(r) if r[2] == 0
+        ));
+        assert_eq!(st(&s).swaps.len(), policy::MAX_SWAPS);
+        assert_eq!(st(&s).swaps[0].give_msat, 1_000);
+    }
+
+    /// Remote-first half-application survives restart, clock edge cases
+    /// (`now == 0`, backward jump, exact boundary `period - 1` vs `period`,
+    /// import-time pruning when clock is already set) behave as specified, and
+    /// encoder/arm_channel enforce swap invariants.
+    #[test]
+    fn swap_clock_edges_remote_first_and_api_invariants() {
+        let mut s = signer();
+        s.set_now(1_000);
+        track_lanes(&mut s);
+        let open = lanes_split(&s, 0, LANE, LANE);
+        assert!(matches!(s.handle(&req(lanes_msg(&s, 0, 0, 0, LANE, &open))), Outcome::Reply(_)));
+        assert!(matches!(s.handle(&req(lanes_msg(&s, 1, 0, 1, LANE, &open))), Outcome::Reply(_)));
+
+        // Approve at t = 1_000; export blob.
+        assert!(matches!(
+            s.handle(&req(swap_msg(&silv(), 100_000_000, &asset(), 50_000_000))),
+            Outcome::Reply(r) if r[2] == 1
+        ));
+        let blob = s.export_channels();
+
+        // Clock == 0 never expires; backward clock jump (500 < 1_000) stays valid;
+        // period - 1 seconds elapsed stays valid; remote-first application works.
+        let mut r0 = restart(&blob, 0);
+        assert!(!st(&r0).swaps[0].is_expired(0, payments::DEFAULT_PERIOD_SECS));
+        assert!(!st(&r0).swaps[0].is_expired(500, payments::DEFAULT_PERIOD_SECS));
+        assert!(!st(&r0).swaps[0].is_expired(1_000 + payments::DEFAULT_PERIOD_SECS - 1, payments::DEFAULT_PERIOD_SECS));
+        assert!(st(&r0).swaps[0].is_expired(1_000 + payments::DEFAULT_PERIOD_SECS, payments::DEFAULT_PERIOD_SECS));
+
+        // Remote-first at boundary (period - 1) succeeds, persists [false, true],
+        // and local finishes after restart.
+        r0.set_now(1_000 + payments::DEFAULT_PERIOD_SECS - 1);
+        let swapped = lanes_split(&r0, 50_000, LANE - 100_000, LANE);
+        assert!(matches!(r0.handle(&req(lanes_msg(&r0, 1, 1, 3, LANE, &swapped))), Outcome::Reply(_)));
+        assert_eq!(st(&r0).swaps[0].used, [false, true]);
+        let mid_blob = r0.export_channels();
+        let mut r1 = restart(&mid_blob, 1_000 + payments::DEFAULT_PERIOD_SECS + 100);
+        assert!(matches!(r1.handle(&req(lanes_msg(&r1, 0, 1, 2, LANE, &swapped))), Outcome::Reply(_)));
+        assert!(st(&r1).swaps.is_empty());
+
+        // Import-time pruning when clock is already initialized past expiry.
+        let mut r_imp = signer();
+        r_imp.set_now(1_000 + payments::DEFAULT_PERIOD_SECS);
+        assert_eq!(r_imp.import_channels(&blob), Ok(1));
+        assert!(st(&r_imp).swaps.is_empty(), "import with expired clock must prune unused swaps");
+        assert!(r_imp.take_channels_dirty());
+
+        // arm_channel rejects > MAX_SWAPS or fully-used swaps; encoder never emits
+        // an undecodable blob even if a caller mutates ChannelState directly.
+        let mut bad_st = st(&s).clone();
+        bad_st.swaps = vec![
+            policy::SwapApproval {
+                give_asset: silv(),
+                give_msat: 1_000,
+                take_asset: asset(),
+                take_msat: 1_000,
+                at: 1_000,
+                used: [true, true],
+            };
+            1
+        ];
+        let mut a = signer();
+        assert!(a.arm_channel(PEER, DBID, bad_st.clone()).is_err());
+        let mut store = ChannelStore::new();
+        store.insert(PEER, DBID, bad_st);
+        let enc = policy::encode_channel_store(&store);
+        let (dec, _, _) = policy::decode_channel_store(&enc).expect("encoder must only emit decodable blobs");
+        assert!(dec[0].1.swaps.is_empty());
+
+        let mut over_st = st(&s).clone();
+        over_st.swaps = vec![
+            policy::SwapApproval {
+                give_asset: silv(),
+                give_msat: 1_000,
+                take_asset: asset(),
+                take_msat: 1_000,
+                at: 1_000,
+                used: [false, false],
+            };
+            policy::MAX_SWAPS + 1
+        ];
+        assert!(a.arm_channel(PEER, DBID, over_st.clone()).is_err());
+        let mut store2 = ChannelStore::new();
+        store2.insert(PEER, DBID, over_st);
+        let enc2 = policy::encode_channel_store(&store2);
+        let (dec2, _, _) = policy::decode_channel_store(&enc2).expect("encoder must cap at MAX_SWAPS");
+        assert_eq!(dec2[0].1.swaps.len(), policy::MAX_SWAPS);
     }
 
 }

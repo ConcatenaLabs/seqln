@@ -324,10 +324,43 @@ pub struct ChannelState {
     /// the device takes no further commitment step for it and no
     /// `setup_channel`. Never cleared.
     pub closed: bool,
+    /// Swaps this device approved on this channel (`APPROVE_SYM_SWAP`),
+    /// persisted so a restart between approval and both sides committing the
+    /// swap does not leave the channel stuck. Each entry stays until both
+    /// sides have applied it (or, if neither has, until the payment period
+    /// passes).
+    pub swaps: Vec<SwapApproval>,
 }
 
 /// The most further lanes a channel may have (`SYM_MAX_LANES`).
 pub const MAX_LANES: usize = 8;
+
+/// The most pending swap approvals kept per channel.
+pub const MAX_SWAPS: usize = 16;
+
+/// A swap this device approved (`APPROVE_SYM_SWAP`) on a channel of several
+/// assets: this side gives `give_msat` of `give_asset` and takes `take_msat`
+/// of `take_asset`, approved at `at` (Unix seconds on the device's clock);
+/// `used`: whether a state of ours (0) and of the peer's (1) applied it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SwapApproval {
+    pub give_asset: [u8; 33],
+    pub give_msat: u64,
+    pub take_asset: [u8; 33],
+    pub take_msat: u64,
+    pub at: u64,
+    pub used: [bool; 2],
+}
+
+impl SwapApproval {
+    /// Whether this approval has expired without either side applying it.
+    /// A swap already applied to one side stays until the other side applies
+    /// it too; a clock left at 0 expires nothing; a time ahead of the clock
+    /// (the clock went back) still counts.
+    pub fn is_expired(&self, now: u64, period: u64) -> bool {
+        self.used == [false, false] && now != 0 && now.saturating_sub(self.at) >= period
+    }
+}
 
 /// A further lane of a channel of several assets: its asset, its value, its
 /// funding output's index (once a kickoff of it was signed), and what its
@@ -481,6 +514,19 @@ impl ChannelState {
         self.local_signed = later(self.local_signed, old.local_signed);
         self.close_signed |= old.close_signed;
         self.closed |= old.closed;
+        if self.closed {
+            self.swaps.clear();
+        } else if self.swaps.is_empty() {
+            self.swaps = old.swaps.clone();
+        }
+    }
+
+    /// Drop swap approvals that have expired without either side applying
+    /// them (and any fully-used entry). Returns whether any entry was removed.
+    pub fn prune_swaps(&mut self, now: u64, period: u64) -> bool {
+        let before = self.swaps.len();
+        self.swaps.retain(|sw| sw.used != [true, true] && !sw.is_expired(now, period));
+        self.swaps.len() != before
     }
 
     /// Whether the device has learned nothing about the channel since
@@ -507,6 +553,7 @@ impl ChannelState {
             && self.local_signed.is_none()
             && !self.close_signed
             && !self.closed
+            && self.swaps.is_empty()
     }
 
     /// Whether the channel holds several assets: `setup_channel` named the
@@ -762,6 +809,9 @@ impl ChannelStore {
                 let before = (live.predates_validation, live.closed);
                 live.predates_validation |= st.predates_validation;
                 live.closed |= st.closed;
+                if live.closed {
+                    live.swaps.clear();
+                }
                 if (live.predates_validation, live.closed) == before {
                     Imported::Unchanged
                 } else {
@@ -845,11 +895,14 @@ pub const CHSTORE_MAGIC: [u8; 4] = *b"SQCH";
 /// (0 not recorded, 1 no, 2 yes), the latest of our symmetric states the
 /// device signed (flag(1), then number(8) and message(32) if set), and the
 /// highest credit note whose preimage it holds (flag(1), then the note as
-/// version 11 encodes one).
-/// Versions 1 to 9 still import (the fields they lack unknown); each channel of a store older
+/// version 11 encodes one). Version 19 adds, after that, each channel's
+/// pending swap approvals (count(1), then per swap: give_asset(33),
+/// give_msat(8), take_asset(33), take_msat(8), at(8), and used bitmask(1):
+/// bit 0 = local applied, bit 1 = remote applied).
+/// Versions 1 to 18 still import (the fields they lack unknown); each channel of a store older
 /// than version 6, written by a device that validated nothing, predates
 /// validation.
-pub const CHSTORE_VERSION: u8 = 18;
+pub const CHSTORE_VERSION: u8 = 19;
 
 /// The first store version a validating device wrote.
 pub const CHSTORE_FIRST_VALIDATING: u8 = 6;
@@ -1074,6 +1127,21 @@ pub fn encode_channel_store(store: &ChannelStore) -> Vec<u8> {
         push_opt_bool(&mut out, st.option_sym_lanes);
         push_opt_signed(&mut out, st.local_signed);
         push_opt_note(&mut out, &st.credit_enforceable);
+        let swaps: Vec<&SwapApproval> = st
+            .swaps
+            .iter()
+            .filter(|sw| sw.used != [true, true])
+            .take(MAX_SWAPS)
+            .collect();
+        out.push(swaps.len() as u8);
+        for sw in swaps {
+            out.extend_from_slice(&sw.give_asset);
+            out.extend_from_slice(&sw.give_msat.to_le_bytes());
+            out.extend_from_slice(&sw.take_asset);
+            out.extend_from_slice(&sw.take_msat.to_le_bytes());
+            out.extend_from_slice(&sw.at.to_le_bytes());
+            out.push((sw.used[0] as u8) | ((sw.used[1] as u8) << 1));
+        }
     }
     push_ledger(&mut out, &store.ledger);
     out.extend_from_slice(&(store.close_txids.len() as u16).to_le_bytes());
@@ -1290,6 +1358,7 @@ pub fn decode_channel_store(bytes: &[u8]) -> Result<DecodedStore, String> {
             local_signed: None,
             close_signed: false,
             closed: false,
+            swaps: Vec::new(),
         };
         if version >= 2 {
             st.is_outbound = r.opt_bool()?;
@@ -1433,6 +1502,31 @@ pub fn decode_channel_store(bytes: &[u8]) -> Result<DecodedStore, String> {
             st.option_sym_lanes = r.opt_bool()?;
             st.local_signed = r.opt_signed("signed-state")?;
             st.credit_enforceable = r.opt_note()?;
+        }
+        if version >= 19 {
+            let n = r.u8()? as usize;
+            if n > MAX_SWAPS {
+                return Err(format!("{n} swap approvals in a channel-store blob"));
+            }
+            for _ in 0..n {
+                let give_asset: [u8; 33] = r.take(33)?.try_into().unwrap();
+                let give_msat = r.u64()?;
+                let take_asset: [u8; 33] = r.take(33)?.try_into().unwrap();
+                let take_msat = r.u64()?;
+                let at = r.u64()?;
+                let used_bits = r.u8()?;
+                if used_bits > 2 {
+                    return Err(format!("bad swap used flag {used_bits} in channel-store blob"));
+                }
+                st.swaps.push(SwapApproval {
+                    give_asset,
+                    give_msat,
+                    take_asset,
+                    take_msat,
+                    at,
+                    used: [(used_bits & 1) != 0, (used_bits & 2) != 0],
+                });
+            }
         }
         out.push(((node_id, dbid), st));
     }
