@@ -141,6 +141,8 @@ struct payment_constraints {
 	u32 cltv_budget;
 };
 
+struct routehint_limit;
+
 struct payment {
 	/* Usually in global payments list */
 	struct list_node list;
@@ -262,6 +264,9 @@ struct payment {
 	/* Information from the invoice. */
 	u32 min_final_cltv_expiry;
 	struct route_info **routes;
+	/* Per-payment HTLC limits and disabled state learned from
+	 * channel_update errors on routehint hops (on the root payment). */
+	struct routehint_limit *routehint_limits;
 	const u8 *features;
 
 	/* tal_arr of channel_hints we incrementally learn while performing
@@ -409,6 +414,14 @@ struct routehints_data {
 
 	/* Is the destination reachable without any routehints? */
 	bool destination_reachable;
+
+	/* Did this attempt select a routehint (not the direct NULL entry)? */
+	bool used_routehint;
+
+	/* Set when the active routehint failed without receiving an updated
+	 * policy, so the next retry advances past it instead of repeating
+	 * the same stale parameters. */
+	bool advance_routehint;
 };
 
 struct exemptfee_data {
