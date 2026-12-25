@@ -130,10 +130,14 @@ export class SeqlnSigner {
     // lost every channel, enforce mode then refuses all their commitment signs,
     // channeld dies at init and the channel funds are FROZEN (closing needs a
     // signature too). Pass `channelStore` = { load(): bytes|null, save(bytes) }
-    // (both may be async) and the SDK restores on construction and re-persists
-    // after any frame that changed the store. The blob carries no secrets and
-    // is MAC'd to the seed, so a foreign/tampered blob fails import harmlessly.
+    // (both may be async) and the SDK restores on construction and awaits
+    // persistence before replying to any frame that changed the store (failing
+    // closed with the error sentinel if `save` fails). The blob carries no
+    // secrets and is MAC'd to the seed, so a foreign/tampered blob fails import
+    // harmlessly.
     this._chStore = opts.channelStore || null;
+    this._persistChain = Promise.resolve();
+    this._seq = 0;
     // Re-arm cue: fires with { peerId, dbid } when the signer refused a request
     // for a channel it does not track (persisted blob lost/predates the fix).
     // The host fetches that channel's parameters off the node and calls
@@ -235,7 +239,7 @@ export class SeqlnSigner {
         // mark survives a reload.
         const old = this.predatingChannels();
         if (old.length) {
-          this._persistChannels();
+          await this._persistChannels();
           if (this.onPredating) { try { this.onPredating(old); } catch {} }
         }
       }
@@ -245,13 +249,21 @@ export class SeqlnSigner {
       console.warn('seqln-signer: persisted channel store not restored:', e && e.message || e);
     }
   }
-  _persistChannels() {
-    if (!this._chStore || !this._chStore.save) return;
-    try {
-      if (this._inner.takeChannelsDirty()) this._chStore.save(this._inner.exportChannels());
-    } catch (e) {
-      console.warn('seqln-signer: channel store not persisted:', e && e.message || e);
-    }
+  async _persistChannels() {
+    if (!this._chStore || !this._chStore.save) return true;
+    const run = this._persistChain.then(async () => {
+      if (!this._inner.takeChannelsDirty()) return true;
+      try {
+        await this._chStore.save(this._inner.exportChannels());
+        return true;
+      } catch (e) {
+        this._inner.markChannelsDirty();
+        console.warn('seqln-signer: channel store not persisted:', e && e.message || e);
+        return false;
+      }
+    });
+    this._persistChain = run.then(() => {}, () => {});
+    return run;
   }
   _emitUntracked() {
     if (!this.onUntracked) return;
@@ -279,8 +291,63 @@ export class SeqlnSigner {
       hexToBytes(revocation), hexToBytes(payment), hexToBytes(htlc),
       hexToBytes(delayed), hexToBytes(funding), staticRemotekey, anchors, taprootCovenant,
       credit);
-    if (added) this._persistChannels();
+    if (added) void this._persistChannels();
     return added;
+  }
+
+  // Process one framed hsmd request, awaiting durable channel-store
+  // persistence before returning the framed reply. If `channelStore.save`
+  // fails, the store remains marked dirty and this returns the 4-byte
+  // zero-length error sentinel (matching the native signer serve loop).
+  async _handleFrame(frame) {
+    const type = frameHsmdType(frame);
+    this._served.set(type, (this._served.get(type) || 0) + 1);
+
+    let reply = this._inner.processFrame(frame);   // wasm signs
+    // TEST-ONLY one-shot reject (see constructor): emit the zero-length
+    // error sentinel (a 4-byte frame, body length 0) for a listed type.
+    if (this._rejectOnce && this._rejectOnce.has(type)) {
+      this._rejectOnce.delete(type);
+      reply = new Uint8Array([0, 0, 0, 0]);
+    }
+    // Persist the channel store before releasing the reply so a signature or
+    // revealed secret never leaves ahead of durable storage.
+    const persistFailed = !(await this._persistChannels());
+    if (persistFailed) {
+      reply = new Uint8Array([0, 0, 0, 0]);
+    }
+    if (this._nodeId === null) {
+      const id = nodeIdFromInitReply(reply);
+      if (id) { this._nodeId = id; this._status('node_id', id); }
+    }
+    this._seq += 1;
+    // A POLICY REFUSAL MUST NOT DIE SILENT. A rejected reply is the same
+    // zero-length sentinel as "unimplemented", and the node reacts by
+    // killing channeld ("Owning subdaemon channeld died (0)") — after
+    // which every payment on that channel fails with a message that
+    // names neither the channel nor the reason. The wasm signer records
+    // the reason; surface it here (onReject + a console warning) so the
+    // host can say WHY it refused instead of leaving a dead channel. A
+    // withdrawal the device declines is answered with the transaction
+    // unsigned, not the sentinel, and carries a reason too.
+    let why = null;
+    try { why = this._inner.lastReject; } catch {}
+    if (persistFailed && !why) {
+      why = 'channel store not persisted';
+    }
+    const refused = reply.length === 4 || !!why;
+    if (refused && why) {
+      console.warn(`seqln-signer: REFUSED ${hsmdName(type)} — ${why}`);
+      if (this.onReject) { try { this.onReject({ type, name: hsmdName(type), reason: why }); } catch {} }
+    }
+    if (this.onRequest) {
+      try {
+        this.onRequest({ seq: this._seq, type, name: hsmdName(type), replyBytes: reply.length - 4, rejected: refused });
+      } catch {}
+    }
+    this._emitUntracked();
+    this._emitCredit();
+    return reply;
   }
   hasChannel(peerId, dbid) { return this._inner.hasChannel(hexToBytes(peerId), BigInt(dbid)); }
   // The channels that predate validation: they came from the store of a
@@ -402,7 +469,7 @@ export class SeqlnSigner {
       plain = concat(plain, noise.decryptBody(body));
     };
     const readU32LE = (b, o) => (b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24)) >>> 0;
-    let seq = 0;
+    this._seq = 0;
 
     this._serveLoop = (async () => {
       try {
@@ -413,47 +480,7 @@ export class SeqlnSigner {
           const frame = plain.subarray(0, 4 + flen);
           plain = plain.subarray(4 + flen);
 
-          const type = frameHsmdType(frame);
-          this._served.set(type, (this._served.get(type) || 0) + 1);
-
-          let reply = this._inner.processFrame(frame);   // wasm signs
-          // TEST-ONLY one-shot reject (see constructor): emit the zero-length
-          // error sentinel (a 4-byte frame, body length 0) for a listed type.
-          if (this._rejectOnce && this._rejectOnce.has(type)) {
-            this._rejectOnce.delete(type);
-            reply = new Uint8Array([0, 0, 0, 0]);
-          }
-          if (this._nodeId === null) {
-            const id = nodeIdFromInitReply(reply);
-            if (id) { this._nodeId = id; this._status('node_id', id); }
-          }
-          seq += 1;
-          // A POLICY REFUSAL MUST NOT DIE SILENT. A rejected reply is the same
-          // zero-length sentinel as "unimplemented", and the node reacts by
-          // killing channeld ("Owning subdaemon channeld died (0)") — after
-          // which every payment on that channel fails with a message that
-          // names neither the channel nor the reason. The wasm signer records
-          // the reason; surface it here (onReject + a console warning) so the
-          // host can say WHY it refused instead of leaving a dead channel. A
-          // withdrawal the device declines is answered with the transaction
-          // unsigned, not the sentinel, and carries a reason too.
-          let why = null;
-          try { why = this._inner.lastReject; } catch {}
-          const refused = reply.length === 4 || !!why;
-          if (refused && why) {
-            console.warn(`seqln-signer: REFUSED ${hsmdName(type)} — ${why}`);
-            if (this.onReject) { try { this.onReject({ type, name: hsmdName(type), reason: why }); } catch {} }
-          }
-          if (this.onRequest) {
-            try {
-              this.onRequest({ seq, type, name: hsmdName(type), replyBytes: reply.length - 4, rejected: refused });
-            } catch {}
-          }
-          // Persist the channel store if this frame changed it (setup/forget),
-          // and surface any untracked-channel refusal for the re-arm flow.
-          this._persistChannels();
-          this._emitUntracked();
-          this._emitCredit();
+          const reply = await this._handleFrame(frame);
           ws.send(noise.encrypt(reply));
           if (closed) break;
         }

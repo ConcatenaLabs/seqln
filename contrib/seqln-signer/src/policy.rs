@@ -798,7 +798,7 @@ impl ChannelStore {
     /// Insert only if absent (blob import: live state from a real setup_channel
     /// this session always outranks a persisted snapshot). Returns what it did
     /// to the store, so the caller knows whether to re-persist.
-    pub fn insert_if_absent(&mut self, node_id: [u8; 33], dbid: u64, st: ChannelState) -> Imported {
+    pub fn insert_if_absent(&mut self, node_id: [u8; 33], dbid: u64, mut st: ChannelState) -> Imported {
         use std::collections::hash_map::Entry;
         match self.map.entry((node_id, dbid)) {
             // The live record stays, but a channel the snapshot says
@@ -819,6 +819,9 @@ impl ChannelStore {
                 }
             }
             Entry::Vacant(v) => {
+                if st.closed {
+                    st.swaps.clear();
+                }
                 v.insert(st);
                 Imported::Added
             }
@@ -1127,12 +1130,15 @@ pub fn encode_channel_store(store: &ChannelStore) -> Vec<u8> {
         push_opt_bool(&mut out, st.option_sym_lanes);
         push_opt_signed(&mut out, st.local_signed);
         push_opt_note(&mut out, &st.credit_enforceable);
-        let swaps: Vec<&SwapApproval> = st
-            .swaps
-            .iter()
-            .filter(|sw| sw.used != [true, true])
-            .take(MAX_SWAPS)
-            .collect();
+        let swaps: Vec<&SwapApproval> = if st.closed {
+            Vec::new()
+        } else {
+            st.swaps
+                .iter()
+                .filter(|sw| sw.used != [true, true])
+                .take(MAX_SWAPS)
+                .collect()
+        };
         out.push(swaps.len() as u8);
         for sw in swaps {
             out.extend_from_slice(&sw.give_asset);
@@ -1507,6 +1513,9 @@ pub fn decode_channel_store(bytes: &[u8]) -> Result<DecodedStore, String> {
             let n = r.u8()? as usize;
             if n > MAX_SWAPS {
                 return Err(format!("{n} swap approvals in a channel-store blob"));
+            }
+            if st.closed && n > 0 {
+                return Err("closed channel cannot carry swap approvals in a channel-store blob".to_string());
             }
             for _ in 0..n {
                 let give_asset: [u8; 33] = r.take(33)?.try_into().unwrap();

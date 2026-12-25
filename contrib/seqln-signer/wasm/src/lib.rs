@@ -306,6 +306,7 @@ impl Signer {
     /// returns how many were added. Throws on a bad MAC / malformed blob.
     #[wasm_bindgen(js_name = importChannels)]
     pub fn import_channels(&mut self, blob: &[u8]) -> Result<u32, JsError> {
+        self.inner.set_now((date_now() / 1000.0) as u64);
         self.inner.import_channels(blob).map_err(|e| JsError::new(&e))
     }
 
@@ -314,6 +315,13 @@ impl Signer {
     #[wasm_bindgen(js_name = takeChannelsDirty)]
     pub fn take_channels_dirty(&mut self) -> bool {
         self.inner.take_channels_dirty()
+    }
+
+    /// The host could not persist the store it took: keep it marked as
+    /// changed so later replies stay refused until a save succeeds.
+    #[wasm_bindgen(js_name = markChannelsDirty)]
+    pub fn mark_channels_dirty(&mut self) {
+        self.inner.mark_channels_dirty()
     }
 
     /// The (peer node_id 33 bytes || dbid 8 bytes LE) of the most recent

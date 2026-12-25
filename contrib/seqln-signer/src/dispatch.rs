@@ -1006,6 +1006,9 @@ impl Signer {
         if st.swaps.iter().any(|sw| sw.used == [true, true]) {
             return Err("cannot arm a channel with a fully-used swap approval".to_string());
         }
+        if st.closed && !st.swaps.is_empty() {
+            return Err("cannot arm a closed channel with pending swap approvals".to_string());
+        }
         if self.store.contains(&node_id, dbid) {
             return Ok(false);
         }
@@ -3085,21 +3088,28 @@ impl Signer {
                 return opt(self.h_sign_sym_lanes_state_unchecked(req));
             }
         };
-        let mut swap_used = None;
-        if self.policy.is_enforce() {
-            if let Some(st) = self.store.get_mut(&req.node_id, req.dbid) {
-                if st.prune_swaps(self.now, self.limits.period_secs) {
-                    self.store_dirty = true;
-                }
+        if let Some(st) = self.store.get_mut(&req.node_id, req.dbid) {
+            if st.prune_swaps(self.now, self.limits.period_secs) {
+                self.store_dirty = true;
             }
-            // Every lane is held to its balance. The one exception is the
-            // lane a swap this device approved gives from: it is short by
-            // that leg, which its plan charges like any other shortfall.
-            let swap = match self.lanes_balance(req, &c) {
-                Err(reason) => return Outcome::Reject(format!("{WHAT}: {reason}")),
-                Ok(s) => s,
-            };
-            swap_used = swap.map(|(i, _)| i);
+        }
+        // Every lane is held to its balance. The one exception is the
+        // lane a swap this device approved gives from: it is short by
+        // that leg, which its plan charges like any other shortfall.
+        // Match and consume swaps in permissive mode too so applied
+        // approvals do not linger in the store if enforce mode is later
+        // enabled.
+        let swap = match self.lanes_balance(req, &c) {
+            Ok(s) => s,
+            Err(reason) => {
+                if self.policy.is_enforce() {
+                    return Outcome::Reject(format!("{WHAT}: {reason}"));
+                }
+                None
+            }
+        };
+        let swap_used = swap.map(|(i, _)| i);
+        if self.policy.is_enforce() {
             for (l, plan) in c.plans.iter().enumerate() {
                 let held = if swap.map(|(_, give)| give) == Some(l) {
                     self.check_plan_charges(plan)
@@ -3171,36 +3181,46 @@ impl Signer {
             let g = short[0];
             let b = c.plans[g].balance.unwrap();
             if let Some(st) = self.store.get(&req.node_id, req.dbid) {
-                // Finish an in-flight swap (already applied on the other side)
-                // before opening a fresh one with the same assets and amounts.
-                for prefer_in_flight in [true, false] {
-                    for (i, sw) in st.swaps.iter().enumerate() {
-                        if sw.used[side]
-                            || sw.used[1 - side] != prefer_in_flight
-                            || sw.is_expired(self.now, self.limits.period_secs)
-                        {
-                            continue;
-                        }
-                        if sw.give_asset != c.lane_assets[g] {
-                            continue;
-                        }
-                        // What it gives may round up an atom; what it takes down.
-                        if b.short > sw.give_msat / 1000 + 1 {
-                            continue;
-                        }
-                        let t = match c.lane_assets.iter().position(|a| *a == sw.take_asset) {
-                            Some(t) if t != g => t,
-                            _ => continue,
-                        };
-                        let tb = match c.plans[t].balance {
-                            Some(tb) => tb,
-                            None => continue,
-                        };
-                        let before = tb.prev_value.saturating_sub(tb.removed_atoms);
-                        if tb.value.saturating_add(1) >= before.saturating_add(sw.take_msat / 1000) {
-                            return Ok(Some((i, g)));
-                        }
+                // Pick the tightest matching approval (exact match / smallest
+                // combined slack first, breaking ties in favor of an in-flight
+                // swap already applied on the other side, then FIFO) so a
+                // narrower swap never greedily consumes a wider pending one.
+                let mut best: Option<(usize, (u128, bool, u64, usize))> = None;
+                for (i, sw) in st.swaps.iter().enumerate() {
+                    if sw.used[side] || sw.is_expired(self.now, self.limits.period_secs) {
+                        continue;
                     }
+                    if sw.give_asset != c.lane_assets[g] {
+                        continue;
+                    }
+                    let give_atoms = sw.give_msat / 1000;
+                    // What it gives may round up an atom; what it takes down.
+                    if b.short > give_atoms + 1 {
+                        continue;
+                    }
+                    let t = match c.lane_assets.iter().position(|a| *a == sw.take_asset) {
+                        Some(t) if t != g => t,
+                        _ => continue,
+                    };
+                    let tb = match c.plans[t].balance {
+                        Some(tb) => tb,
+                        None => continue,
+                    };
+                    let take_atoms = sw.take_msat / 1000;
+                    let before = tb.prev_value.saturating_sub(tb.removed_atoms);
+                    let expected_take = (before as u128) + (take_atoms as u128);
+                    if (tb.value as u128) + 1 < expected_take {
+                        continue;
+                    }
+                    let give_diff = b.short.abs_diff(give_atoms);
+                    let take_diff = (tb.value as u128).abs_diff(expected_take);
+                    let key = ((give_diff as u128) + take_diff, !sw.used[1 - side], give_diff, i);
+                    if best.map_or(true, |(_, best_key)| key < best_key) {
+                        best = Some((i, key));
+                    }
+                }
+                if let Some((i, _)) = best {
+                    return Ok(Some((i, g)));
                 }
             }
         }
@@ -3447,7 +3467,9 @@ impl Signer {
             if !ours(&give_asset) || !ours(&take_asset) || give_asset == take_asset {
                 return Err("a swap between two of the channel's assets".to_string());
             }
-            if st.swaps.len() >= policy::MAX_SWAPS
+            if !st.closed
+                && !st.predates_validation
+                && st.swaps.len() >= policy::MAX_SWAPS
                 && !st.swaps.iter().any(|s| s.used == [false, false])
             {
                 return Err("too many in-flight swaps pending completion".to_string());
@@ -3462,22 +3484,24 @@ impl Signer {
             return Outcome::Reply(approve_reply(msg::HSMD_APPROVE_SYM_SWAP_REPLY, false));
         }
         if let Some(st) = self.store.get_mut(&req.node_id, req.dbid) {
-            while st.swaps.len() >= policy::MAX_SWAPS {
-                if let Some(drop_idx) = st.swaps.iter().position(|s| s.used == [false, false]) {
-                    st.swaps.remove(drop_idx);
-                } else {
-                    break;
+            if !st.closed && !st.predates_validation {
+                while st.swaps.len() >= policy::MAX_SWAPS {
+                    if let Some(drop_idx) = st.swaps.iter().position(|s| s.used == [false, false]) {
+                        st.swaps.remove(drop_idx);
+                    } else {
+                        break;
+                    }
                 }
+                st.swaps.push(policy::SwapApproval {
+                    give_asset,
+                    give_msat,
+                    take_asset,
+                    take_msat,
+                    at: self.now,
+                    used: [false, false],
+                });
+                self.store_dirty = true;
             }
-            st.swaps.push(policy::SwapApproval {
-                give_asset,
-                give_msat,
-                take_asset,
-                take_msat,
-                at: self.now,
-                used: [false, false],
-            });
-            self.store_dirty = true;
         }
         Outcome::Reply(approve_reply(msg::HSMD_APPROVE_SYM_SWAP_REPLY, true))
     }
@@ -13033,6 +13057,206 @@ mod sym_tests {
         let enc2 = policy::encode_channel_store(&store2);
         let (dec2, _, _) = policy::decode_channel_store(&enc2).expect("encoder must cap at MAX_SWAPS");
         assert_eq!(dec2[0].1.swaps.len(), policy::MAX_SWAPS);
+    }
+
+    /// Overlapping pending swaps match the tightest approval rather than the
+    /// first FIFO one, so executing a narrower swap (80k -> 50k) before a
+    /// wider swap (100k -> 40k) succeeds whether both are fresh or the wider
+    /// one is already half-applied; equal matches still prefer in-flight.
+    #[test]
+    fn overlapping_swaps_match_tightest_in_both_orders() {
+        // 1. Both [false, false]: approve A (100k -> 40k), then B (80k -> 50k).
+        // Execute B first, then A, on both sides.
+        let mut s = signer();
+        s.set_now(1_000);
+        track_lanes(&mut s);
+        let open = lanes_split(&s, 0, LANE, LANE);
+        assert!(matches!(s.handle(&req(lanes_msg(&s, 0, 0, 0, LANE, &open))), Outcome::Reply(_)));
+        assert!(matches!(s.handle(&req(lanes_msg(&s, 1, 0, 1, LANE, &open))), Outcome::Reply(_)));
+        assert!(matches!(
+            s.handle(&req(swap_msg(&silv(), 100_000_000, &asset(), 40_000_000))),
+            Outcome::Reply(r) if r[2] == 1
+        ));
+        assert!(matches!(
+            s.handle(&req(swap_msg(&silv(), 80_000_000, &asset(), 50_000_000))),
+            Outcome::Reply(r) if r[2] == 1
+        ));
+        // Local applies B (80k -> 50k), then A (100k -> 40k).
+        let after_b = lanes_split(&s, 50_000, LANE - 80_000, LANE);
+        assert!(matches!(s.handle(&req(lanes_msg(&s, 0, 1, 2, LANE, &after_b))), Outcome::Reply(_)));
+        assert_eq!(st(&s).swaps[0].used, [false, false], "wider swap A must stay untouched");
+        assert_eq!(st(&s).swaps[1].used, [true, false], "narrower swap B must be consumed on local");
+        let after_ba = lanes_split(&s, 90_000, LANE - 180_000, LANE);
+        assert!(matches!(s.handle(&req(lanes_msg(&s, 0, 2, 4, LANE, &after_ba))), Outcome::Reply(_)));
+        assert_eq!(st(&s).swaps[0].used, [true, false]);
+        assert_eq!(st(&s).swaps[1].used, [true, false]);
+        // Remote applies B (80k -> 50k), then A (100k -> 40k) when both are [true, false].
+        assert!(matches!(s.handle(&req(lanes_msg(&s, 1, 1, 3, LANE, &after_b))), Outcome::Reply(_)));
+        assert_eq!(st(&s).swaps.len(), 1);
+        assert_eq!(st(&s).swaps[0].give_msat, 100_000_000, "wider swap A must remain for remote");
+        assert!(matches!(s.handle(&req(lanes_msg(&s, 1, 2, 5, LANE, &after_ba))), Outcome::Reply(_)));
+        assert!(st(&s).swaps.is_empty());
+
+        // 2. A (100k -> 40k) half-applied [true, false], B (80k -> 50k) fresh [false, false]:
+        // Remote applies B first, then A; local finishes B.
+        let mut s = signer();
+        s.set_now(1_000);
+        track_lanes(&mut s);
+        let open = lanes_split(&s, 0, LANE, LANE);
+        assert!(matches!(s.handle(&req(lanes_msg(&s, 0, 0, 0, LANE, &open))), Outcome::Reply(_)));
+        assert!(matches!(s.handle(&req(lanes_msg(&s, 1, 0, 1, LANE, &open))), Outcome::Reply(_)));
+        assert!(matches!(
+            s.handle(&req(swap_msg(&silv(), 100_000_000, &asset(), 40_000_000))),
+            Outcome::Reply(r) if r[2] == 1
+        ));
+        let local_a = lanes_split(&s, 40_000, LANE - 100_000, LANE);
+        assert!(matches!(s.handle(&req(lanes_msg(&s, 0, 1, 2, LANE, &local_a))), Outcome::Reply(_)));
+        assert_eq!(st(&s).swaps[0].used, [true, false]);
+        assert!(matches!(
+            s.handle(&req(swap_msg(&silv(), 80_000_000, &asset(), 50_000_000))),
+            Outcome::Reply(r) if r[2] == 1
+        ));
+        // Remote applies B (80k -> 50k) before A (100k -> 40k).
+        let remote_b = lanes_split(&s, 50_000, LANE - 80_000, LANE);
+        assert!(matches!(s.handle(&req(lanes_msg(&s, 1, 1, 3, LANE, &remote_b))), Outcome::Reply(_)));
+        assert_eq!(st(&s).swaps[0].used, [true, false], "in-flight A must not be consumed by narrower B");
+        assert_eq!(st(&s).swaps[1].used, [false, true], "exact-matching B must be consumed on remote");
+        let remote_ba = lanes_split(&s, 90_000, LANE - 180_000, LANE);
+        assert!(matches!(s.handle(&req(lanes_msg(&s, 1, 2, 5, LANE, &remote_ba))), Outcome::Reply(_)));
+        assert_eq!(st(&s).swaps.len(), 1);
+        assert_eq!(st(&s).swaps[0].give_msat, 80_000_000);
+        assert_eq!(st(&s).swaps[0].used, [false, true]);
+        // Local finishes B.
+        let local_ab = lanes_split(&s, 90_000, LANE - 180_000, LANE);
+        assert!(matches!(s.handle(&req(lanes_msg(&s, 0, 2, 4, LANE, &local_ab))), Outcome::Reply(_)));
+        assert!(st(&s).swaps.is_empty());
+
+        // 3. Equal slack (identical approvals): finishes the in-flight one first.
+        assert!(matches!(
+            s.handle(&req(swap_msg(&silv(), 50_000_000, &asset(), 25_000_000))),
+            Outcome::Reply(r) if r[2] == 1
+        ));
+        let local_c = lanes_split(&s, 115_000, LANE - 230_000, LANE);
+        assert!(matches!(s.handle(&req(lanes_msg(&s, 0, 3, 6, LANE, &local_c))), Outcome::Reply(_)));
+        assert!(matches!(
+            s.handle(&req(swap_msg(&silv(), 50_000_000, &asset(), 25_000_000))),
+            Outcome::Reply(r) if r[2] == 1
+        ));
+        assert_eq!(st(&s).swaps.len(), 2);
+        assert_eq!(st(&s).swaps[0].used, [true, false]);
+        assert_eq!(st(&s).swaps[1].used, [false, false]);
+        assert!(matches!(s.handle(&req(lanes_msg(&s, 1, 3, 7, LANE, &local_c))), Outcome::Reply(_)));
+        assert_eq!(st(&s).swaps.len(), 1);
+        assert_eq!(st(&s).swaps[0].used, [false, false], "in-flight duplicate must finish first");
+    }
+
+    /// Permissive mode still consumes applied swap approvals so switching to
+    /// enforce mode later cannot replay them, and skips recording swaps on
+    /// closed or predates_validation channels.
+    #[test]
+    fn permissive_mode_consumes_swaps_and_skips_retired_channels() {
+        let mut s = signer();
+        s.set_policy(Policy::Permissive);
+        s.set_now(1_000);
+        track_lanes(&mut s);
+        let open = lanes_split(&s, 0, LANE, LANE);
+        assert!(matches!(s.handle(&req(lanes_msg(&s, 0, 0, 0, LANE, &open))), Outcome::Reply(_)));
+        assert!(matches!(s.handle(&req(lanes_msg(&s, 1, 0, 1, LANE, &open))), Outcome::Reply(_)));
+
+        // Approve and apply a swap in permissive mode.
+        assert!(matches!(
+            s.handle(&req(swap_msg(&silv(), 100_000_000, &asset(), 50_000_000))),
+            Outcome::Reply(r) if r[2] == 1
+        ));
+        assert_eq!(st(&s).swaps.len(), 1);
+        let swapped = lanes_split(&s, 50_000, LANE - 100_000, LANE);
+        assert!(matches!(s.handle(&req(lanes_msg(&s, 0, 1, 2, LANE, &swapped))), Outcome::Reply(_)));
+        assert_eq!(st(&s).swaps[0].used, [true, false]);
+        assert!(matches!(s.handle(&req(lanes_msg(&s, 1, 1, 3, LANE, &swapped))), Outcome::Reply(_)));
+        assert!(st(&s).swaps.is_empty(), "permissive mode must consume applied swap");
+
+        // Switching to enforce mode must refuse replaying the already-applied swap.
+        s.set_policy(Policy::Enforce);
+        let replay = lanes_split(&s, 100_000, LANE - 200_000, LANE);
+        let r = refusal(s.handle(&req(lanes_msg(&s, 0, 2, 4, LANE, &replay))));
+        assert!(r.contains("SIGN_SYM_LANES_STATE refused: lane 1"), "{r}");
+
+        // In permissive mode, closed or predates_validation channels never record swaps.
+        s.set_policy(Policy::Permissive);
+        s.store.get_mut(&PEER, DBID).unwrap().predates_validation = true;
+        assert!(matches!(
+            s.handle(&req(swap_msg(&silv(), 10_000_000, &asset(), 5_000_000))),
+            Outcome::Reply(r) if r[2] == 1
+        ));
+        assert!(st(&s).swaps.is_empty(), "predates_validation channel must not record swaps");
+
+        s.store.get_mut(&PEER, DBID).unwrap().predates_validation = false;
+        s.store.get_mut(&PEER, DBID).unwrap().closed = true;
+        assert!(matches!(
+            s.handle(&req(swap_msg(&silv(), 10_000_000, &asset(), 5_000_000))),
+            Outcome::Reply(r) if r[2] == 1
+        ));
+        assert!(st(&s).swaps.is_empty(), "closed channel must not record swaps");
+    }
+
+    /// The `closed => swaps.is_empty()` invariant is enforced by `arm_channel`,
+    /// `ChannelStore::insert_if_absent` (Vacant), `encode_channel_store`, and
+    /// `decode_channel_store`.
+    #[test]
+    fn closed_channel_forbids_pending_swaps() {
+        let mut s = signer();
+        s.set_now(1_000);
+        track_lanes(&mut s);
+        let open = lanes_split(&s, 0, LANE, LANE);
+        assert!(matches!(s.handle(&req(lanes_msg(&s, 0, 0, 0, LANE, &open))), Outcome::Reply(_)));
+        assert!(matches!(
+            s.handle(&req(swap_msg(&silv(), 100_000_000, &asset(), 50_000_000))),
+            Outcome::Reply(r) if r[2] == 1
+        ));
+
+        let mut closed_with_swap = st(&s).clone();
+        closed_with_swap.closed = true;
+        assert!(!closed_with_swap.swaps.is_empty());
+
+        // arm_channel rejects closed channels carrying swaps.
+        let mut a = signer();
+        assert!(a.arm_channel(PEER, DBID, closed_with_swap.clone()).is_err());
+
+        // insert_if_absent's Vacant branch clears swaps on a closed channel.
+        let mut store = ChannelStore::new();
+        assert_eq!(store.insert_if_absent(PEER, DBID, closed_with_swap.clone()), policy::Imported::Added);
+        assert!(store.get(&PEER, DBID).unwrap().swaps.is_empty());
+
+        // encode_channel_store never emits swaps for a closed channel.
+        let mut raw = ChannelStore::new();
+        raw.insert(PEER, DBID, closed_with_swap);
+        let enc = policy::encode_channel_store(&raw);
+        let (dec, _, _) = policy::decode_channel_store(&enc).expect("encoder emits valid closed entry");
+        assert!(dec[0].1.closed);
+        assert!(dec[0].1.swaps.is_empty());
+
+        // decode_channel_store rejects a crafted v19 blob with closed == 1 and swaps > 0.
+        let mut live_blob = policy::encode_channel_store(&s.store);
+        assert_eq!(live_blob[4], 19);
+        // Locate the entry's swap count byte (1) right before the 1-swap payload + trailing sections.
+        let l = &s.store.ledger;
+        let tail = (2 + 32 * l.charged_txids.len())
+            + (2 + 32 * s.store.close_txids.len())
+            + (2 + 40 * l.approvals.len() + 2 + 49 * l.spends.len());
+        let swap_bytes = 33 + 8 + 33 + 8 + 8 + 1;
+        let swaps_count_pos = live_blob.len() - tail - swap_bytes - 1;
+        assert_eq!(live_blob[swaps_count_pos], 1);
+        // Right before swaps_count_pos: credit_enforceable(1=None), local_signed(1+40 or 1),
+        // option_sym_lanes(1), closed(1). Since local state 0 was signed:
+        // local_signed = 1 + 8 + 32 = 41 bytes, option_sym_lanes = 1 byte, credit_enforceable = 1 byte.
+        let closed_pos = swaps_count_pos - 1 - 41 - 1 - 1;
+        assert_eq!(live_blob[closed_pos], 0);
+        live_blob[closed_pos] = 1;
+        let err = match policy::decode_channel_store(&live_blob) {
+            Err(e) => e,
+            Ok(_) => panic!("expected closed channel with swaps to fail decode"),
+        };
+        assert!(err.contains("closed channel cannot carry swap approvals"), "{err}");
     }
 
 }

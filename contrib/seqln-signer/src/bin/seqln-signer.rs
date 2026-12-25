@@ -153,6 +153,7 @@ fn main() {
     let store = PathBuf::from(
         std::env::var("SEQLN_SIGNER_STORE").unwrap_or_else(|_| STORE_FILE.to_string()),
     );
+    signer.set_now(unix_now());
     load_store(&store, &mut signer, &mut log);
 
     match (listen_addr, connect_addr) {
@@ -581,11 +582,7 @@ fn serve<S: Read + Write>(
             );
         }
 
-        signer.set_now(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs()),
-        );
+        signer.set_now(unix_now());
         // Taken with the withdrawal it is for, so a session that ends
         // before that request (the signer restarts with each) loses none.
         if seqln_signer::wire::peektype(&req.hsmd_msg) == Some(seqln_signer::wire::msg::HSMD_SIGN_WITHDRAWAL) {
@@ -674,6 +671,12 @@ fn read_env_or_file(env_key: &str, file_key: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 fn rand32() -> [u8; 32] {

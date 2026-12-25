@@ -384,9 +384,9 @@ to take whole, until the channel closes.
 
 The channel store (each channel's parameters, dust limits and reserves, revocation counters,
 recorded balance, whether the peer has reached its reserve, the unrevoked commitments it validated,
-the number and txid of the peer's commitment it signed last, its payment tracking, whether it
-predates validation, whether the device signed a close of it and whether it is closed and
-forgotten, which anchor type it has, and the latest credit note it holds, the
+the number and txid of the peer's commitment it signed last, its payment tracking, its pending swap
+approvals, whether it predates validation, whether the device signed a close of it and whether it
+is closed and forgotten, which anchor type it has, and the latest credit note it holds, the
 approvals and charges against the payment limits, and the txids of the mutual closes the device
 signed) carries no secret and is authenticated by a MAC keyed from the seed. The native signer keeps it in
 `seqln-signer-channels` in its working directory (or the path in `SEQLN_SIGNER_STORE`): it
@@ -433,7 +433,7 @@ any channel.
 | `src/bin/ecdh_latency.rs` | ECDH hot-path latency probe (in-process vs transport round-trip). |
 | `src/bin/emit_elements_vector.rs` | Emits an Elements v2 PSET `sign_withdrawal` vector for the conformance harness's `SEQLN_WITHDRAWAL_VECTOR` mode. |
 | `tests/tamper.rs` | Enforce-mode theft-rejection test (skips without a captured corpus). |
-| `tests/chstore.rs` | Channel-store persistence contract (`export_channels`/`import_channels` round-trip, MAC refusal, merge semantics). The store carries each channel's opener, upfront shutdown scripts (and the local one's wallet index), dust limits and reserves, revocation counters, recorded balance, unrevoked validated commitments, the peer's commitment signed last and the closed mark, and imports an older store without them. |
+| `tests/chstore.rs` | Channel-store persistence contract (`export_channels`/`import_channels` round-trip, MAC refusal, merge semantics). The store carries each channel's opener, upfront shutdown scripts (and the local one's wallet index), dust limits and reserves, revocation counters, recorded balance, unrevoked validated commitments, the peer's commitment signed last, pending swap approvals and the closed mark, and imports an older store without them. |
 | `tests/native_store.rs` | The native binary keeps its store across a restart: a new process refuses a revoked commitment and a close below the recorded balance, which a signer with an empty store signs (the commitment once it has validated it itself). It refuses to start with its store missing, failing its MAC or written by a newer signer, and starts again once the store is back. With the store unwritable it refuses every request, a re-sent revocation included, until a write succeeds. |
 | `wasm/` | `wasm-bindgen` build of the same library for browsers/Node, plus SDK, relay, tests, demo page. |
 | `wasm/test/version_floor.mjs` | The WASM build refuses an INIT below version 6, first or later, and returns no secret with a commitment point. |
