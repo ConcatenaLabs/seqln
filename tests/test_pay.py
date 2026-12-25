@@ -285,8 +285,6 @@ def test_pay_disconnect(node_factory, bitcoind):
     l1.daemon.wait_for_log('ONCHAIN')
 
 
-@pytest.mark.xfail(TEST_NETWORK in SEQUENTIA_NETWORKS, strict=True,
-                   reason="ConcatenaLabs/seqln#151: pay retries a route hint at its stale fee")
 def test_pay_error_update_fees(node_factory):
     """We should process an update inside a temporary_channel_failure"""
     l1, l2, l3 = node_factory.line_graph(3, fundchannel=True, wait_for_announce=True)

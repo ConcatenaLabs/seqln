@@ -1606,6 +1606,7 @@ int main(int argc, char *argv[])
 	test_direct_fallback_stale_vs_updated_gossip(false);
 	test_direct_fallback_stale_vs_updated_gossip(true);
 
+	trace_cleanup();
 	common_shutdown();
 	return 0;
 }
