@@ -234,6 +234,46 @@ u8 *p2tr_for_keyidx(const tal_t *ctx, struct lightningd *ld, u64 keyidx)
 	return scriptpubkey_p2tr(ctx, &shutdownkey);
 }
 
+struct sign_last_tx_req {
+	struct channel *channel;
+	struct bitcoin_tx *tx;
+	struct bitcoin_signature last_sig;
+	void (*cb)(struct bitcoin_tx *tx, void *cb_arg);
+	void *cb_arg;
+};
+
+static void sign_last_tx_reply(const u8 *msg, struct sign_last_tx_req *req)
+{
+	struct channel *channel = req->channel;
+	struct bitcoin_signature sig;
+	u8 **witness;
+	void (*cb)(struct bitcoin_tx *tx, void *cb_arg) = req->cb;
+	void *cb_arg = req->cb_arg;
+
+	if (fromwire_hsmd_sign_commitment_tx_refused(msg)) {
+		tal_free(req);
+		cb(NULL, cb_arg);
+		return;
+	}
+	if (!fromwire_hsmd_sign_commitment_tx_reply(msg, &sig))
+		fatal("HSM gave bad sign_commitment_tx_reply %s",
+		      tal_hex(tmpctx, msg));
+
+	witness = bitcoin_witness_2of2(req->tx, &req->last_sig,
+				       &sig,
+				       &channel->channel_info.remote_fundingkey,
+				       &channel->local_funding_pubkey);
+	bitcoin_tx_input_set_witness(req->tx, 0, take(witness));
+
+	/* Callback may steal req->tx if it wants ownership beyond tmpctx. */
+	tal_steal(tmpctx, req->tx);
+	{
+		struct bitcoin_tx *tx = req->tx;
+		tal_free(req);
+		cb(tx, cb_arg);
+	}
+}
+
 /* BOLT #2:
  * A node:
  *   - MUST NOT broadcast old (revoked) commitment transactions,
@@ -242,75 +282,82 @@ u8 *p2tr_for_keyidx(const tal_t *ctx, struct lightningd *ld, u64 keyidx)
  *   them (due to a failed connection),
  *     - Note: this is to reduce the above risk.
  */
-/* NULL when hsmd says the signing device refused: only a keyless node's
- * proxy says that, of a device whose store does not record this
+/* Passes NULL to @cb when hsmd says the signing device refused: only a keyless
+ * node's proxy says that, of a device whose store does not record this
  * transaction. */
-static struct bitcoin_tx *sign_last_tx_unless_refused(const tal_t *ctx,
-						      const struct channel *channel,
-						      const struct bitcoin_tx *last_tx,
-						      const struct bitcoin_signature *last_sig)
+static void sign_last_tx_async_(const tal_t *ctx,
+				struct channel *channel,
+				const struct bitcoin_tx *last_tx,
+				const struct bitcoin_signature *last_sig,
+				void (*cb)(struct bitcoin_tx *tx, void *cb_arg),
+				void *cb_arg)
 {
 	struct lightningd *ld = channel->peer->ld;
-	struct bitcoin_signature sig;
+	struct sign_last_tx_req *req;
 	const u8 *msg;
-	u8 **witness;
 	u64 commit_index = channel->next_index[LOCAL] - 1;
-	struct bitcoin_tx *tx = clone_bitcoin_tx(ctx, last_tx);
 
-	assert(!tx->wtx->inputs[0].witness);
+	req = tal(ctx, struct sign_last_tx_req);
+	req->channel = channel;
+	req->tx = clone_bitcoin_tx(req, last_tx);
+	req->last_sig = *last_sig;
+	req->cb = cb;
+	req->cb_arg = cb_arg;
+
+	assert(!req->tx->wtx->inputs[0].witness);
 	msg = towire_hsmd_sign_commitment_tx(NULL,
 					     &channel->peer->id,
 					     channel->dbid,
-					     tx,
+					     req->tx,
 					     &channel->channel_info
 					     .remote_fundingkey,
 					     commit_index);
-
-	msg = hsm_sync_req(tmpctx, ld, take(msg));
-	if (fromwire_hsmd_sign_commitment_tx_refused(msg))
-		return tal_free(tx);
-	if (!fromwire_hsmd_sign_commitment_tx_reply(msg, &sig))
-		fatal("HSM gave bad sign_commitment_tx_reply %s",
-		      tal_hex(tmpctx, msg));
-
-	witness =
-	    bitcoin_witness_2of2(tx, last_sig,
-				 &sig, &channel->channel_info.remote_fundingkey,
-				 &channel->local_funding_pubkey);
-
-	bitcoin_tx_input_set_witness(tx, 0, take(witness));
-	return tx;
+	hsm_req(req, ld, take(msg), sign_last_tx_reply, req);
 }
 
-bool device_signs_close(const struct channel *channel,
-			const struct bitcoin_tx *tx,
-			const struct bitcoin_signature *sig)
+#define sign_last_tx_async(ctx, channel, last_tx, last_sig, cb, cb_arg)	\
+	sign_last_tx_async_((ctx), (channel), (last_tx), (last_sig),	\
+			    typesafe_cb_preargs(void, void *,		\
+						(cb), (cb_arg),		\
+						struct bitcoin_tx *),	\
+			    (cb_arg))
+
+struct device_close_req {
+	void (*cb)(bool accepted, void *cb_arg);
+	void *cb_arg;
+};
+
+static void device_close_signed(struct bitcoin_tx *tx,
+				struct device_close_req *dreq)
+{
+	void (*cb)(bool accepted, void *cb_arg) = dreq->cb;
+	void *cb_arg = dreq->cb_arg;
+
+	tal_free(dreq);
+	cb(tx != NULL, cb_arg);
+}
+
+void device_signs_close_async_(const tal_t *ctx,
+			       struct channel *channel,
+			       const struct bitcoin_tx *tx,
+			       const struct bitcoin_signature *sig,
+			       void (*cb)(bool accepted, void *cb_arg),
+			       void *cb_arg)
 {
 	struct lightningd *ld = channel->peer->ld;
+	struct device_close_req *dreq;
 
 	/* An alternative hsmd is the keyless signer proxy (as for
 	 * --watchtower-store auto): no other hsmd refuses. */
-	if (!strmap_get(&ld->alt_subdaemons, "hsmd"))
-		return true;
-	return sign_last_tx_unless_refused(tmpctx, channel, tx, sig) != NULL;
-}
-
-struct bitcoin_tx *sign_last_tx(const tal_t *ctx,
-				const struct channel *channel,
-				const struct bitcoin_tx *last_tx,
-				const struct bitcoin_signature *last_sig)
-{
-	struct bitcoin_tx *tx = sign_last_tx_unless_refused(ctx, channel,
-							     last_tx, last_sig);
-	if (!tx) {
-		struct bitcoin_txid txid;
-		bitcoin_txid(last_tx, &txid);
-		fatal("The signing device refused to sign transaction %s"
-		      " of channel %s",
-		      fmt_bitcoin_txid(tmpctx, &txid),
-		      fmt_channel_id(tmpctx, &channel->cid));
+	if (!strmap_get(&ld->alt_subdaemons, "hsmd")) {
+		cb(true, cb_arg);
+		return;
 	}
-	return tx;
+
+	dreq = tal(ctx, struct device_close_req);
+	dreq->cb = cb;
+	dreq->cb_arg = cb_arg;
+	sign_last_tx_async(dreq, channel, tx, sig, device_close_signed, dreq);
 }
 
 bool invalid_last_tx(const struct bitcoin_tx *tx)
@@ -356,36 +403,63 @@ static bool is_commitment_shaped(const struct bitcoin_tx *tx)
 		&& (tx->wtx->inputs[0].sequence >> 24) == 0x80;
 }
 
-/* NULL when the signing device refused to sign it: nothing is sent, and
- * the channel stays in its state. */
-static struct bitcoin_tx *sign_and_send_last(const tal_t *ctx,
-					     struct lightningd *ld,
-					     struct channel *channel,
-					     const char *cmd_id,
-					     const struct bitcoin_tx *last_tx,
-					     const struct bitcoin_signature *last_sig)
+struct drop_to_chain_item {
+	struct bitcoin_tx *last_tx;
+	struct bitcoin_signature last_sig;
+};
+
+struct drop_to_chain_req {
+	struct channel *channel;
+	const char *cmd_id;
+	bool cooperative;
+	struct drop_to_chain_item *items;
+	size_t idx;
+	const struct bitcoin_tx **txs;
+	bool refused;
+};
+
+static void destroy_drop_to_chain_req(struct drop_to_chain_req *req)
 {
+	if (req->channel->drop_to_chain_req == req)
+		req->channel->drop_to_chain_req = NULL;
+}
+
+static void drop_to_chain_sign_next(struct drop_to_chain_req *req);
+
+static void drop_to_chain_item_signed(struct bitcoin_tx *tx,
+				      struct drop_to_chain_req *req)
+{
+	struct channel *channel = req->channel;
+	struct lightningd *ld = channel->peer->ld;
+	const struct bitcoin_tx *orig_tx = req->items[req->idx].last_tx;
 	struct bitcoin_txid txid;
 	struct anchor_details *adet;
-	struct bitcoin_tx *tx;
 
-	tx = sign_last_tx_unless_refused(ctx, channel, last_tx, last_sig);
+	/* If funding spend was already seen on chain while waiting for the
+	 * device, stop without broadcasting our own commitment. */
+	if (channel->state == FUNDING_SPEND_SEEN
+	    || channel->state == ONCHAIN
+	    || channel->state == CLOSED) {
+		tal_free(req);
+		return;
+	}
+
 	if (!tx) {
 		/* A keyless node's device that does not record this
 		 * transaction (a store an older device wrote, or a lost one)
 		 * refuses it, and is right to.  The node goes on: if the
 		 * funding is spent, the funding_spend_watch hands the close to
 		 * onchaind like any other. */
-		bitcoin_txid(last_tx, &txid);
+		bitcoin_txid(orig_tx, &txid);
 		log_broken(channel->log,
 			   "The signing device refused to sign our %s transaction"
 			   " %s%s in state %s: not broadcasting it. The channel%s%s"
 			   " stays in that state; once its funding is spent,"
 			   " onchaind resolves it from the chain.",
-			   is_commitment_shaped(last_tx)
+			   is_commitment_shaped(orig_tx)
 			   ? "commitment" : "mutual close",
 			   fmt_bitcoin_txid(tmpctx, &txid),
-			   is_commitment_shaped(last_tx)
+			   is_commitment_shaped(orig_tx)
 			   ? tal_fmt(tmpctx, " (number %"PRIu64")",
 				     channel->next_index[LOCAL] - 1)
 			   : "",
@@ -393,21 +467,48 @@ static struct bitcoin_tx *sign_and_send_last(const tal_t *ctx,
 			   channel->scid ? " " : "",
 			   channel->scid
 			   ? fmt_short_channel_id(tmpctx, *channel->scid) : "");
-		return NULL;
+		req->refused = true;
+	} else {
+		tx = tal_steal(req->txs, tx);
+		bitcoin_txid(tx, &txid);
+		wallet_transaction_add(ld->wallet, tx->wtx, 0, 0);
+		wallet_extract_owned_outputs(ld->wallet, tx->wtx, false, NULL, NULL);
+
+		/* Remember anchor information for commit_tx_boost */
+		adet = create_anchor_details(NULL, channel, tx);
+
+		/* Keep broadcasting until we say stop (can fail due to dup,
+		 * if they beat us to the broadcast). */
+		broadcast_tx(channel, ld->topology, channel, tx, req->cmd_id,
+			     false, 0, commit_tx_send_finished, NULL,
+			     take(adet));
+		tal_arr_expand(&req->txs, tx);
 	}
-	bitcoin_txid(tx, &txid);
-	wallet_transaction_add(ld->wallet, tx->wtx, 0, 0);
-	wallet_extract_owned_outputs(ld->wallet, tx->wtx, false, NULL, NULL);
 
-	/* Remember anchor information for commit_tx_boost */
-	adet = create_anchor_details(NULL, channel, tx);
+	req->idx++;
+	if (req->idx < tal_count(req->items)) {
+		drop_to_chain_sign_next(req);
+		return;
+	}
 
-	/* Keep broadcasting until we say stop (can fail due to dup,
-	 * if they beat us to the broadcast). */
-	broadcast_tx(channel, ld->topology, channel, tx, cmd_id, false, 0,
-		     commit_tx_send_finished, NULL, take(adet));
+	/* A `close` waiting on this gets an error, not a success
+	 * naming no transaction. */
+	if (req->refused && tal_count(req->txs) == 0)
+		fail_close_command(ld, channel,
+				   "The signing device refused to sign"
+				   " the closing transaction: it was not"
+				   " broadcast");
+	else
+		resolve_close_command(ld, channel, req->cooperative, req->txs);
+	tal_free(req);
+}
 
-	return tx;
+static void drop_to_chain_sign_next(struct drop_to_chain_req *req)
+{
+	struct drop_to_chain_item *item = &req->items[req->idx];
+
+	sign_last_tx_async(req, req->channel, item->last_tx, &item->last_sig,
+			   drop_to_chain_item_signed, req);
 }
 
 /* FIXME: reorder! */
@@ -535,6 +636,8 @@ void drop_to_chain(struct lightningd *ld, struct channel *channel,
 		const struct bitcoin_tx **txs = tal_arr(tmpctx, const struct bitcoin_tx *, 1);
 		bitcoin_txid(unilateral_tx, &txid);
 
+		tal_free(channel->drop_to_chain_req);
+
 		log_unusual(channel->log,
 			    "Not dropping our unilateral close onchain since "
 			    "we already saw %s confirm.",
@@ -546,7 +649,7 @@ void drop_to_chain(struct lightningd *ld, struct channel *channel,
 	} else {
 		const struct bitcoin_tx **txs = tal_arr(tmpctx, const struct bitcoin_tx*, 0);
 		bool refused = false;
-		struct bitcoin_tx *tx;
+		bool async_close = false;
 
 		/* SEQUENTIA: a symmetric channel goes to chain through its
 		 * kickoff, with a fee coin attached; onchaind then publishes
@@ -568,39 +671,59 @@ void drop_to_chain(struct lightningd *ld, struct channel *channel,
 		    && channel_type_has(channel->type, OPT_SEQ_SYMMETRIC)) {
 			if (!sym_broadcast_kickoff(ld, channel, cmd_id))
 				refused = true;
-		} else if (!cooperative && !list_empty(&channel->inflights)) {
-			list_for_each(&channel->inflights, inflight, list) {
-				if (!inflight->last_tx)
-					continue;
-				tx = sign_and_send_last(tmpctx, ld, channel,
-							cmd_id,
-							inflight->last_tx,
-							&inflight->last_sig);
-				if (tx)
-					tal_arr_expand(&txs, tx);
-				else
-					refused = true;
-			}
 		} else {
-			tx = sign_and_send_last(tmpctx, ld, channel,
-						cmd_id,
-						channel->last_tx,
-						&channel->last_sig);
-			if (tx)
-				tal_arr_expand(&txs, tx);
-			else
-				refused = true;
+			struct drop_to_chain_req *req;
+
+			/* Replace any prior in-flight drop_to_chain request. */
+			tal_free(channel->drop_to_chain_req);
+			req = tal(channel, struct drop_to_chain_req);
+			req->channel = channel;
+			req->cmd_id = tal_strdup_or_null(req, cmd_id);
+			req->cooperative = cooperative;
+			req->items = tal_arr(req, struct drop_to_chain_item, 0);
+			req->idx = 0;
+			req->txs = tal_arr(req, const struct bitcoin_tx *, 0);
+			req->refused = false;
+			tal_add_destructor(req, destroy_drop_to_chain_req);
+
+			if (!cooperative && !list_empty(&channel->inflights)) {
+				list_for_each(&channel->inflights, inflight, list) {
+					struct drop_to_chain_item item;
+					if (!inflight->last_tx)
+						continue;
+					item.last_tx = clone_bitcoin_tx(req->items,
+									inflight->last_tx);
+					item.last_sig = inflight->last_sig;
+					tal_arr_expand(&req->items, item);
+				}
+			} else {
+				struct drop_to_chain_item item;
+				item.last_tx = clone_bitcoin_tx(req->items,
+								channel->last_tx);
+				item.last_sig = channel->last_sig;
+				tal_arr_expand(&req->items, item);
+			}
+
+			if (tal_count(req->items) == 0) {
+				tal_free(req);
+			} else {
+				channel->drop_to_chain_req = req;
+				drop_to_chain_sign_next(req);
+				async_close = true;
+			}
 		}
 
 		/* A `close` waiting on this gets an error, not a success
 		 * naming no transaction. */
-		if (refused && tal_count(txs) == 0)
-			fail_close_command(ld, channel,
-					   "The signing device refused to sign"
-					   " the closing transaction: it was not"
-					   " broadcast");
-		else
-			resolve_close_command(ld, channel, cooperative, txs);
+		if (!async_close) {
+			if (refused && tal_count(txs) == 0)
+				fail_close_command(ld, channel,
+						   "The signing device refused to sign"
+						   " the closing transaction: it was not"
+						   " broadcast");
+			else
+				resolve_close_command(ld, channel, cooperative, txs);
+		}
 	}
 
 	/* In cooperative mode, we're assuming that we closed the right one:
@@ -4045,47 +4168,136 @@ static struct command_result *param_dev_channel(struct command *cmd,
 	return NULL;
 }
 
+struct dev_sign_last_tx_item {
+	struct bitcoin_tx *last_tx;
+	struct bitcoin_signature last_sig;
+	struct bitcoin_tx *signed_tx;
+	bool is_inflight;
+	struct bitcoin_txid funding_txid;
+};
+
+struct dev_sign_last_tx_req {
+	struct command *cmd;
+	struct channel *channel;
+	bool has_inflights;
+	struct dev_sign_last_tx_item *items;
+	size_t idx;
+};
+
+static void dev_sign_last_tx_channel_destroyed(struct channel *channel UNUSED,
+					       struct dev_sign_last_tx_req *req)
+{
+	req->channel = NULL;
+	was_pending(command_fail(req->cmd, LIGHTNINGD,
+				 "Channel destroyed while signing last tx"));
+}
+
+static void destroy_dev_sign_last_tx_req(struct dev_sign_last_tx_req *req)
+{
+	if (req->channel)
+		tal_del_destructor2(req->channel,
+				    dev_sign_last_tx_channel_destroyed, req);
+}
+
+static void dev_sign_last_tx_next(struct dev_sign_last_tx_req *req);
+
+static void dev_sign_last_tx_item_done(struct bitcoin_tx *tx,
+				       struct dev_sign_last_tx_req *req)
+{
+	struct dev_sign_last_tx_item *item = &req->items[req->idx];
+	struct json_stream *response;
+
+	if (!tx) {
+		struct bitcoin_txid txid;
+		bitcoin_txid(item->last_tx, &txid);
+		fatal("The signing device refused to sign transaction %s"
+		      " of channel %s",
+		      fmt_bitcoin_txid(tmpctx, &txid),
+		      fmt_channel_id(tmpctx, &req->channel->cid));
+	}
+
+	item->signed_tx = tal_steal(req->items, tx);
+	req->idx++;
+	if (req->idx < tal_count(req->items)) {
+		dev_sign_last_tx_next(req);
+		return;
+	}
+
+	response = json_stream_success(req->cmd);
+	json_add_tx(response, "tx", req->items[0].signed_tx);
+	if (req->has_inflights) {
+		json_array_start(response, "inflights");
+		for (size_t i = 1; i < tal_count(req->items); i++) {
+			json_object_start(response, NULL);
+			json_add_txid(response, "funding_txid",
+				      &req->items[i].funding_txid);
+			json_add_tx(response, "tx", req->items[i].signed_tx);
+			json_object_end(response);
+		}
+		json_array_end(response);
+	}
+	was_pending(command_success(req->cmd, response));
+}
+
+static void dev_sign_last_tx_next(struct dev_sign_last_tx_req *req)
+{
+	struct dev_sign_last_tx_item *item = &req->items[req->idx];
+
+	sign_last_tx_async(req, req->channel, item->last_tx, &item->last_sig,
+			   dev_sign_last_tx_item_done, req);
+}
+
 static struct command_result *json_sign_last_tx(struct command *cmd,
 						const char *buffer,
 						const jsmntok_t *obj UNNEEDED,
 						const jsmntok_t *params)
 {
-	struct json_stream *response;
 	struct channel *channel;
-	struct bitcoin_tx *tx;
+	struct dev_sign_last_tx_req *req;
+	struct dev_sign_last_tx_item item;
 
 	if (!param(cmd, buffer, params,
 		   p_req("id", param_dev_channel, &channel),
 		   NULL))
 		return command_param_failed();
 
-	response = json_stream_success(cmd);
 	log_debug(channel->log, "dev-sign-last-tx: signing tx with %zu outputs",
 		  channel->last_tx->wtx->num_outputs);
 
-	tx = sign_last_tx(cmd, channel, channel->last_tx, &channel->last_sig);
-	json_add_tx(response, "tx", tx);
+	req = tal(cmd, struct dev_sign_last_tx_req);
+	req->cmd = cmd;
+	req->channel = channel;
+	req->has_inflights = !list_empty(&channel->inflights);
+	req->items = tal_arr(req, struct dev_sign_last_tx_item, 0);
+	req->idx = 0;
+	tal_add_destructor(req, destroy_dev_sign_last_tx_req);
+	tal_add_destructor2(channel, dev_sign_last_tx_channel_destroyed, req);
 
-	/* If we've got inflights, return them */
-	if (!list_empty(&channel->inflights)) {
+	item.last_tx = clone_bitcoin_tx(req->items, channel->last_tx);
+	item.last_sig = channel->last_sig;
+	item.signed_tx = NULL;
+	item.is_inflight = false;
+	memset(&item.funding_txid, 0, sizeof(item.funding_txid));
+	tal_arr_expand(&req->items, item);
+
+	if (req->has_inflights) {
 		struct channel_inflight *inflight;
 
-		json_array_start(response, "inflights");
 		list_for_each(&channel->inflights, inflight, list) {
 			if (inflight->splice_locked_memonly)
 				continue;
-			tx = sign_last_tx(cmd, channel, inflight->last_tx,
-					  &inflight->last_sig);
-			json_object_start(response, NULL);
-			json_add_txid(response, "funding_txid",
-				      &inflight->funding->outpoint.txid);
-			json_add_tx(response, "tx", tx);
-			json_object_end(response);
+			item.last_tx = clone_bitcoin_tx(req->items,
+							inflight->last_tx);
+			item.last_sig = inflight->last_sig;
+			item.signed_tx = NULL;
+			item.is_inflight = true;
+			item.funding_txid = inflight->funding->outpoint.txid;
+			tal_arr_expand(&req->items, item);
 		}
-		json_array_end(response);
 	}
 
-	return command_success(cmd, response);
+	dev_sign_last_tx_next(req);
+	return command_still_pending(cmd);
 }
 
 static const struct json_command dev_sign_last_tx = {

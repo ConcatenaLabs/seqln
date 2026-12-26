@@ -101,7 +101,7 @@ void broadcast_tx_(const tal_t *ctx UNNEEDED,
 				    bool success UNNEEDED,
 				    const char *err UNNEEDED,
 				    void *) UNNEEDED,
-		   bool (*refresh)(struct channel * UNNEEDED, const struct bitcoin_tx ** UNNEEDED, void *) UNNEEDED,
+		   enum refresh_result (*refresh)(struct channel * UNNEEDED, struct outgoing_tx * UNNEEDED, void *) UNNEEDED,
 		   void *cbarg TAKES UNNEEDED)
 { fprintf(stderr, "broadcast_tx_ called!\n"); abort(); }
 /* Generated stub for channel_by_cid */
@@ -336,6 +336,13 @@ u32 get_block_height(const struct chain_topology *topo UNNEEDED)
 /* Generated stub for hash_cid */
 size_t hash_cid(const struct channel_id *cid UNNEEDED)
 { fprintf(stderr, "hash_cid called!\n"); abort(); }
+/* Generated stub for hsm_req_ */
+void hsm_req_(const tal_t *ctx UNNEEDED,
+	      struct lightningd *ld UNNEEDED,
+	      const u8 *msg TAKES UNNEEDED,
+	      void (*cb)(const u8 *reply UNNEEDED, void *cb_arg) UNNEEDED,
+	      void *cb_arg UNNEEDED)
+{ fprintf(stderr, "hsm_req_ called!\n"); abort(); }
 /* Generated stub for hsm_sync_req */
 const u8 *hsm_sync_req(const tal_t *ctx UNNEEDED,
 		       struct lightningd *ld UNNEEDED,

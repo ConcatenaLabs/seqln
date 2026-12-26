@@ -9,6 +9,7 @@
 #include <common/bip32.h>
 #include <common/memleak.h>
 #include <common/timeout.h>
+#include <db/exec.h>
 #include <hsmd/hsm_utxo.h>
 #include <hsmd/hsmd_wiregen.h>
 #include <lightningd/chaintopology.h>
@@ -150,6 +151,8 @@ bool sym_is_kickoff(const struct channel *channel, const struct bitcoin_tx *tx)
 		     spk, tal_bytelen(spk));
 }
 
+struct sym_build_req;
+
 /*~ A spend whose input 0 needs nothing from hsmd: the kickoff (both funding
  * signatures, from the open), an update (both update signatures), a settle
  * (no signature at all).  Only the fee coins are signed, by hsmd, as an
@@ -173,14 +176,28 @@ struct sym_spend {
 	u8 fee_asset[33];
 	struct bitcoin_outpoint *coins;
 	u64 *coin_reserve_gens;
+	u32 *coin_reserve_blocks;
+	/* Superseded RBF fee coins kept reserved until the output is spent */
+	struct bitcoin_outpoint *superseded_coins;
+	u64 *superseded_reserve_gens;
+	u32 *superseded_reserve_blocks;
 	/* The output is spent on chain, by this spend or another. */
 	bool spent;
+	/* True once owned by broadcast_tx() */
+	bool broadcasting;
+	/* True if proposed by onchaind (cancelled on reorg/onchaind reset) */
+	bool from_onchaind;
+	/* Active async signing request, if any */
+	struct sym_build_req *in_flight_req;
 };
 
 static struct sym_spend **sym_spends;
 
+static void sym_release_coins(struct sym_spend *ss);
+
 static void destroy_sym_spend(struct sym_spend *ss)
 {
+	sym_release_coins(ss);
 	for (size_t i = 0; i < tal_count(sym_spends); i++) {
 		if (sym_spends[i] == ss) {
 			tal_arr_remove(&sym_spends, i);
@@ -192,23 +209,71 @@ static void destroy_sym_spend(struct sym_spend *ss)
 /* The output @ss spends is spent: if not by @ss, its fee coins are free
  * again (a spend that lost a race must not keep them from the next). */
 static void sym_unreserve(const struct sym_spend *ss,
-			  const struct bitcoin_outpoint *op)
+			  const struct bitcoin_outpoint *op,
+			  u64 reserve_gen,
+			  u32 reserve_blocks)
 {
 	struct lightningd *ld = ss->channel->peer->ld;
 	struct utxo *u = wallet_utxo_get(tmpctx, ld->wallet, op);
 
-	if (u && u->status == OUTPUT_STATE_RESERVED)
+	if (reserve_blocks == 0)
+		return;
+	if (u && !u->spendheight && u->status == OUTPUT_STATE_RESERVED
+	    && wallet_utxo_reserve_gen(ld->wallet, op) == reserve_gen)
 		wallet_unreserve_utxo(ld->wallet, u,
 				      get_block_height(ld->topology),
-				      u->reserved_til);
+				      reserve_blocks);
 }
 
 static void sym_release_coins(struct sym_spend *ss)
 {
-	for (size_t i = 0; i < tal_count(ss->coins); i++)
-		sym_unreserve(ss, &ss->coins[i]);
+	struct lightningd *ld = ss->channel->peer->ld;
+	bool outer_tx;
+
+	if (tal_count(ss->coins) == 0 && tal_count(ss->superseded_coins) == 0)
+		return;
+
+	if (ld->wallet && ld->wallet->db) {
+		outer_tx = db_in_transaction(ld->wallet->db);
+		if (!outer_tx)
+			db_begin_transaction(ld->wallet->db);
+		for (size_t i = 0; i < tal_count(ss->coins); i++) {
+			if (ss->coin_reserve_gens && ss->coin_reserve_blocks)
+				sym_unreserve(ss, &ss->coins[i],
+					      ss->coin_reserve_gens[i],
+					      ss->coin_reserve_blocks[i]);
+		}
+		for (size_t i = 0; i < tal_count(ss->superseded_coins); i++) {
+			if (ss->superseded_reserve_gens
+			    && ss->superseded_reserve_blocks)
+				sym_unreserve(ss, &ss->superseded_coins[i],
+					      ss->superseded_reserve_gens[i],
+					      ss->superseded_reserve_blocks[i]);
+		}
+		if (!outer_tx)
+			db_commit_transaction(ld->wallet->db);
+	}
 	ss->coins = tal_free(ss->coins);
 	ss->coin_reserve_gens = tal_free(ss->coin_reserve_gens);
+	ss->coin_reserve_blocks = tal_free(ss->coin_reserve_blocks);
+	ss->superseded_coins = tal_free(ss->superseded_coins);
+	ss->superseded_reserve_gens = tal_free(ss->superseded_reserve_gens);
+	ss->superseded_reserve_blocks = tal_free(ss->superseded_reserve_blocks);
+}
+
+void sym_cancel_onchaind(struct channel *channel)
+{
+	for (size_t i = tal_count(sym_spends); i-- > 0; ) {
+		struct sym_spend *ss = sym_spends[i];
+
+		if (ss->channel != channel || !ss->from_onchaind || ss->spent)
+			continue;
+		ss->spent = true;
+		tal_free(ss->in_flight_req);
+		sym_release_coins(ss);
+		if (!ss->broadcasting)
+			tal_free(ss);
+	}
 }
 
 static bool sym_seen_spent(const struct channel *channel,
@@ -236,13 +301,17 @@ void sym_note_spent(struct channel *channel,
 {
 	bool ours = false;
 
-	for (size_t i = 0; i < tal_count(sym_spends); i++) {
-		if (sym_spends[i]->channel == channel
-		    && sym_spends_out(sym_spends[i], out)) {
+	for (size_t i = tal_count(sym_spends); i-- > 0; ) {
+		struct sym_spend *ss = sym_spends[i];
+
+		if (ss->channel == channel && sym_spends_out(ss, out)) {
 			ours = true;
-			if (!sym_spends[i]->spent) {
-				sym_spends[i]->spent = true;
-				sym_release_coins(sym_spends[i]);
+			if (!ss->spent) {
+				ss->spent = true;
+				tal_free(ss->in_flight_req);
+				sym_release_coins(ss);
+				if (!ss->broadcasting)
+					tal_free(ss);
 			}
 		}
 	}
@@ -381,32 +450,53 @@ static int cmp_coin_desc(struct utxo *const *a, struct utxo *const *b,
 	return 0;
 }
 
+static void sym_renew_coin_list(struct lightningd *ld,
+				struct bitcoin_outpoint *coins,
+				u64 *reserve_gens,
+				u32 *reserve_blocks,
+				u32 height,
+				u32 target_til)
+{
+	if (!reserve_gens || !reserve_blocks)
+		return;
+
+	for (size_t i = 0; i < tal_count(coins); i++) {
+		struct utxo *u = wallet_utxo_get(tmpctx, ld->wallet, &coins[i]);
+		if (!u || u->spendheight || u->status == OUTPUT_STATE_SPENT)
+			continue;
+		if (!utxo_is_reserved(u, height)) {
+			u32 added = target_til - height;
+			if (wallet_reserve_utxo(ld->wallet, u, height, added)) {
+				reserve_gens[i] =
+					wallet_utxo_reserve_gen(ld->wallet,
+								&coins[i]);
+				reserve_blocks[i] = added;
+			}
+		} else if (wallet_utxo_reserve_gen(ld->wallet, &coins[i])
+			   == reserve_gens[i]
+			   && u->reserved_til < target_til) {
+			u32 added = target_til - u->reserved_til;
+			if (wallet_reserve_utxo(ld->wallet, u, height, added)) {
+				u32 old_b = reserve_blocks[i];
+				reserve_blocks[i]
+					= (added > UINT32_MAX - old_b)
+					? UINT32_MAX : old_b + added;
+			}
+		}
+	}
+}
+
 static void sym_renew_coin_reservations(struct lightningd *ld,
 					struct sym_spend *ss,
 					u32 height)
 {
-	u32 target_til = (ss->minblock > height ? ss->minblock : height) + 12;
+	u32 target_til = (ss->minblock > height ? ss->minblock : height) + 72;
 
-	for (size_t i = 0; i < tal_count(ss->coins); i++) {
-		struct utxo *u = wallet_utxo_get(tmpctx, ld->wallet,
-						 &ss->coins[i]);
-		if (!u || u->spendheight || u->status == OUTPUT_STATE_SPENT)
-			continue;
-		if (u->status != OUTPUT_STATE_RESERVED
-		    || u->reserved_til < height) {
-			wallet_reserve_utxo(ld->wallet, u, height,
-					    target_til - height);
-			ss->coin_reserve_gens[i] =
-				wallet_utxo_reserve_gen(ld->wallet,
-							&ss->coins[i]);
-		} else if (u->reserved_til < target_til) {
-			wallet_reserve_utxo(ld->wallet, u, height,
-					    target_til - u->reserved_til);
-			ss->coin_reserve_gens[i] =
-				wallet_utxo_reserve_gen(ld->wallet,
-							&ss->coins[i]);
-		}
-	}
+	sym_renew_coin_list(ld, ss->coins, ss->coin_reserve_gens,
+			    ss->coin_reserve_blocks, height, target_til);
+	sym_renew_coin_list(ld, ss->superseded_coins,
+			    ss->superseded_reserve_gens,
+			    ss->superseded_reserve_blocks, height, target_til);
 }
 
 static bool sym_coins_still_usable(struct wallet *w,
@@ -428,13 +518,215 @@ static bool sym_coins_still_usable(struct wallet *w,
 	return true;
 }
 
-/* Build and sign at @feerate (reference atoms per kw); NULL if no coin in an
- * asset this node accepts for fees covers it now, or if @only_if_fee_higher
- * and the fee has not increased over the existing spend.  The fee coin is in
- * the channel's asset if the node accepts it for fees and holds enough of it,
+struct sym_build_req {
+	struct sym_spend *ss;
+	/* Non-NULL for RBF refresh, NULL for initial spend */
+	struct outgoing_tx *otx;
+	struct amount_sat fee;
+	u32 feerate;
+	u8 fee_asset[33];
+	struct bitcoin_outpoint *coins;
+	u64 *reserve_gens;
+	u32 *reserve_blocks;
+	bool coins_committed;
+};
+
+static enum refresh_result sym_rebroadcast(struct channel *channel,
+					   struct outgoing_tx *otx,
+					   struct sym_spend *ss);
+static void sym_retry(struct sym_spend *ss);
+
+static void sym_schedule_retry(struct sym_spend *ss)
+{
+	struct lightningd *ld = ss->channel->peer->ld;
+
+	if (ss->spent || ss->broadcasting)
+		return;
+	notleak(new_reltimer(ld->timers, ss, time_from_sec(10),
+			     sym_retry, ss));
+}
+
+static void destroy_sym_build_req(struct sym_build_req *req)
+{
+	struct sym_spend *ss = req->ss;
+	struct lightningd *ld = ss->channel->peer->ld;
+
+	if (!req->coins_committed && tal_count(req->coins) > 0
+	    && ld->wallet && ld->wallet->db) {
+		bool outer_tx = db_in_transaction(ld->wallet->db);
+		if (!outer_tx)
+			db_begin_transaction(ld->wallet->db);
+		for (size_t i = 0; i < tal_count(req->coins); i++) {
+			if (req->reserve_blocks[i] > 0)
+				sym_unreserve(ss, &req->coins[i],
+					      req->reserve_gens[i],
+					      req->reserve_blocks[i]);
+		}
+		if (!outer_tx)
+			db_commit_transaction(ld->wallet->db);
+	}
+	if (ss && ss->in_flight_req == req)
+		ss->in_flight_req = NULL;
+}
+
+static bool sym_req_coins_still_ours(struct wallet *w,
+				     const struct sym_build_req *req,
+				     u32 height)
+{
+	for (size_t i = 0; i < tal_count(req->coins); i++) {
+		struct utxo *u = wallet_utxo_get(tmpctx, w, &req->coins[i]);
+		if (!u || u->spendheight || u->status == OUTPUT_STATE_SPENT
+		    || !u->blockheight || u->close_info
+		    || utxo_is_csv_locked(u, height)
+		    || utxo_is_immature(chainparams, u, height)
+		    || !utxo_is_reserved(u, height)
+		    || wallet_utxo_reserve_gen(w, &req->coins[i])
+		       != req->reserve_gens[i])
+			return false;
+	}
+	return true;
+}
+
+static void sym_mingle_signed(const u8 *msg, struct sym_build_req *req)
+{
+	struct sym_spend *ss = req->ss;
+	struct channel *channel = ss->channel;
+	struct lightningd *ld = channel->peer->ld;
+	struct outgoing_tx *otx = req->otx;
+	struct wally_psbt *psbt;
+	struct bitcoin_tx *tx;
+	u32 height = get_block_height(ld->topology);
+
+	if (!fromwire_hsmd_sign_htlc_tx_mingle_reply(tmpctx, msg, &psbt))
+		fatal("Reading sign_htlc_tx_mingle_reply: %s",
+		      tal_hex(tmpctx, msg));
+
+	if (ss->spent
+	    || (otx && outgoing_tx_confirmed(ld->topology, otx))) {
+		tal_free(req);
+		if (!otx && ss->spent && !ss->broadcasting)
+			tal_free(ss);
+		return;
+	}
+
+	if (!sym_req_coins_still_ours(ld->wallet, req, height)) {
+		log_debug(channel->log,
+			  "symmetric spend of %s: fee coins changed while signing",
+			  fmt_bitcoin_outpoint(tmpctx, &ss->out));
+		tal_free(req);
+		if (!otx)
+			sym_schedule_retry(ss);
+		return;
+	}
+
+	if (!psbt_finalize(psbt)) {
+		log_broken(channel->log, "symmetric spend: cannot finalize %s",
+			   fmt_wally_psbt(tmpctx, psbt));
+		tal_free(req);
+		if (!otx)
+			sym_schedule_retry(ss);
+		return;
+	}
+
+	tx = tal(tmpctx, struct bitcoin_tx);
+	tx->chainparams = chainparams;
+	memcpy(tx->output_asset, channel->channel_asset,
+	       sizeof(tx->output_asset));
+	tx->wtx = psbt_final_tx(tx, psbt);
+	if (!tx->wtx) {
+		tal_free(tx);
+		tal_free(req);
+		if (!otx)
+			sym_schedule_retry(ss);
+		return;
+	}
+	tx->psbt = tal_steal(tx, psbt);
+
+	/* Transfer coin reservation ownership to ss, preserving any superseded
+	 * fee coins from prior RBF versions so sym_release_coins releases them
+	 * once the output is spent. */
+	req->coins_committed = true;
+	ss->fee = req->fee;
+	memcpy(ss->fee_asset, req->fee_asset, sizeof(ss->fee_asset));
+	{
+		u32 *new_blocks = tal_arr(ss, u32, tal_count(req->coins));
+
+		for (size_t i = 0; i < tal_count(req->coins); i++) {
+			u32 b = req->reserve_blocks[i];
+			for (size_t j = 0; j < tal_count(ss->coins); j++) {
+				if (bitcoin_outpoint_eq(&ss->coins[j],
+							&req->coins[i])
+				    && ss->coin_reserve_gens
+				    && ss->coin_reserve_blocks
+				    && ss->coin_reserve_gens[j]
+				       == req->reserve_gens[i]) {
+					u32 old_b = ss->coin_reserve_blocks[j];
+					b = (b > UINT32_MAX - old_b)
+						? UINT32_MAX : b + old_b;
+					break;
+				}
+			}
+			new_blocks[i] = b;
+		}
+		for (size_t j = 0; j < tal_count(ss->coins); j++) {
+			bool kept = false;
+			for (size_t i = 0; i < tal_count(req->coins); i++) {
+				if (bitcoin_outpoint_eq(&ss->coins[j],
+							&req->coins[i])) {
+					kept = true;
+					break;
+				}
+			}
+			if (!kept && ss->coin_reserve_gens
+			    && ss->coin_reserve_blocks) {
+				if (!ss->superseded_coins) {
+					ss->superseded_coins
+						= tal_arr(ss, struct bitcoin_outpoint, 0);
+					ss->superseded_reserve_gens
+						= tal_arr(ss, u64, 0);
+					ss->superseded_reserve_blocks
+						= tal_arr(ss, u32, 0);
+				}
+				tal_arr_expand(&ss->superseded_coins,
+					       ss->coins[j]);
+				tal_arr_expand(&ss->superseded_reserve_gens,
+					       ss->coin_reserve_gens[j]);
+				tal_arr_expand(&ss->superseded_reserve_blocks,
+					       ss->coin_reserve_blocks[j]);
+			}
+		}
+		tal_free(ss->coins);
+		tal_free(ss->coin_reserve_gens);
+		tal_free(ss->coin_reserve_blocks);
+		ss->coins = tal_steal(ss, req->coins);
+		ss->coin_reserve_gens = tal_steal(ss, req->reserve_gens);
+		ss->coin_reserve_blocks = new_blocks;
+	}
+	log_debug(channel->log, "symmetric spend of %s: fee %s of asset %s at"
+		  " %u/kw, %zu fee coin(s)",
+		  fmt_bitcoin_outpoint(tmpctx, &ss->out),
+		  fmt_amount_sat(tmpctx, ss->fee),
+		  fmt_asset_id(tmpctx, ss->fee_asset),
+		  req->feerate, tal_count(ss->coins));
+
+	tal_free(req);
+	if (!otx) {
+		ss->broadcasting = true;
+		broadcast_tx(channel, ld->topology, channel, take(tx), NULL,
+			     false, ss->minblock, NULL, sym_rebroadcast,
+			     take(ss));
+	} else {
+		outgoing_tx_replace(otx, take(tx));
+	}
+}
+
+/* Build and asynchronously sign at @feerate (reference atoms per kw).
+ * Reserves fee UTXOs before sending hsm_req().  The fee coin is in the
+ * channel's asset if the node accepts it for fees and holds enough of it,
  * else in the accepted asset whose coins are worth the most to it. */
-static struct bitcoin_tx *sym_build(const tal_t *ctx, struct sym_spend *ss,
-				    u32 feerate, bool only_if_fee_higher)
+static void sym_build_start(struct sym_spend *ss,
+			    struct outgoing_tx *otx,
+			    u32 feerate, bool only_if_fee_higher)
 {
 	struct channel *channel = ss->channel;
 	struct lightningd *ld = channel->peer->ld;
@@ -444,8 +736,12 @@ static struct bitcoin_tx *sym_build(const tal_t *ctx, struct sym_spend *ss,
 	const u8 *fee_asset = NULL;
 	struct amount_sat fee, change, sum = AMOUNT_SAT(0);
 	struct wally_psbt *psbt;
-	struct bitcoin_tx *tx;
+	struct sym_build_req *req;
+	u32 height, target_til;
 	const u8 *msg;
+
+	if (ss->spent || ss->in_flight_req)
+		return;
 
 	for (size_t i = 0; i < tal_count(ld->topology->asset_fee_rates) + 1; i++) {
 		const u8 *asset;
@@ -485,7 +781,7 @@ static struct bitcoin_tx *sym_build(const tal_t *ctx, struct sym_spend *ss,
 		}
 	}
 	if (!fee_asset) {
-		u32 height = get_block_height(ld->topology);
+		height = get_block_height(ld->topology);
 
 		if (only_if_fee_higher
 		    && tal_count(ss->coins) > 0
@@ -495,7 +791,9 @@ static struct bitcoin_tx *sym_build(const tal_t *ctx, struct sym_spend *ss,
 			    " asset this node accepts for fees covers it;"
 			    " trying again",
 			    fmt_bitcoin_outpoint(tmpctx, &ss->out));
-		return NULL;
+		if (!otx)
+			sym_schedule_retry(ss);
+		return;
 	}
 
 	/* Fewest coins: largest first, until the fee is covered. */
@@ -507,33 +805,36 @@ static struct bitcoin_tx *sym_build(const tal_t *ctx, struct sym_spend *ss,
 		sum = AMOUNT_SAT(0);
 		for (size_t i = 0; i < tal_count(coins); i++) {
 			tal_arr_expand(&use, coins[i]);
-			if (!amount_sat_add(&sum, sum, coins[i]->amount))
-				return NULL;
+			if (!amount_sat_add(&sum, sum, coins[i]->amount)) {
+				if (!otx)
+					sym_schedule_retry(ss);
+				return;
+			}
 			fee = amount_tx_fee(feerate_in_asset(feerate, rate),
 					    sym_weight(ss, use, change_spk));
 			if (amount_sat_greater_eq(sum, fee))
 				break;
 		}
 		coins = use;
-		if (!amount_sat_sub(&change, sum, fee))
-			return NULL;
+		if (!amount_sat_sub(&change, sum, fee)) {
+			if (!otx)
+				sym_schedule_retry(ss);
+			return;
+		}
 		if (amount_sat_less(change, chainparams->dust_limit)) {
 			fee = sum;
 			change = AMOUNT_SAT(0);
 		}
 	}
 
-	{
-		u32 height = get_block_height(ld->topology);
-
-		if (only_if_fee_higher
-		    && memcmp(ss->fee_asset, fee_asset,
-			      sizeof(ss->fee_asset)) == 0
-		    && amount_sat_less_eq(fee, ss->fee)
-		    && sym_coins_still_usable(ld->wallet, ss, height)) {
-			sym_renew_coin_reservations(ld, ss, height);
-			return NULL;
-		}
+	height = get_block_height(ld->topology);
+	if (only_if_fee_higher
+	    && memcmp(ss->fee_asset, fee_asset,
+		      sizeof(ss->fee_asset)) == 0
+	    && amount_sat_less_eq(fee, ss->fee)
+	    && sym_coins_still_usable(ld->wallet, ss, height)) {
+		sym_renew_coin_reservations(ld, ss, height);
+		return;
 	}
 
 	psbt = sym_psbt_base(tmpctx, ss);
@@ -559,6 +860,65 @@ static struct bitcoin_tx *sym_build(const tal_t *ctx, struct sym_spend *ss,
 	}
 	tal_wally_end(psbt);
 
+	/* Reserve fee coins BEFORE sending async HSM request. */
+	req = tal(ss, struct sym_build_req);
+	req->ss = ss;
+	req->otx = otx;
+	req->fee = fee;
+	req->feerate = feerate;
+	memcpy(req->fee_asset, fee_asset, sizeof(req->fee_asset));
+	req->coins = tal_arr(req, struct bitcoin_outpoint, 0);
+	req->reserve_gens = tal_arr(req, u64, 0);
+	req->reserve_blocks = tal_arr(req, u32, 0);
+	req->coins_committed = false;
+	tal_add_destructor(req, destroy_sym_build_req);
+
+	target_til = (ss->minblock > height ? ss->minblock : height) + 72;
+	for (size_t i = 0; i < tal_count(coins); i++) {
+		bool owned = sym_own_coin(ld->wallet, ss, &coins[i]->outpoint);
+		u32 added_blocks = 0;
+
+		if (owned) {
+			if (!utxo_is_reserved(coins[i], height)) {
+				added_blocks = target_til - height;
+				if (!wallet_reserve_utxo(ld->wallet, coins[i],
+							 height,
+							 added_blocks)) {
+					tal_free(req);
+					if (!otx)
+						sym_schedule_retry(ss);
+					return;
+				}
+			} else if (coins[i]->reserved_til < target_til) {
+				added_blocks = target_til - coins[i]->reserved_til;
+				if (!wallet_reserve_utxo(ld->wallet, coins[i],
+							 height,
+							 added_blocks)) {
+					tal_free(req);
+					if (!otx)
+						sym_schedule_retry(ss);
+					return;
+				}
+			}
+		} else {
+			added_blocks = target_til - height;
+			if (!wallet_reserve_utxo(ld->wallet, coins[i], height,
+						 added_blocks)) {
+				tal_free(req);
+				if (!otx)
+					sym_schedule_retry(ss);
+				return;
+			}
+		}
+		tal_arr_expand(&req->coins, coins[i]->outpoint);
+		tal_arr_expand(&req->reserve_gens,
+			       wallet_utxo_reserve_gen(ld->wallet,
+						       &coins[i]->outpoint));
+		tal_arr_expand(&req->reserve_blocks, added_blocks);
+	}
+
+	ss->in_flight_req = req;
+
 	/* The signer learns each fee coin's asset from the transaction that
 	 * made it: without it, a coin that could be another lane's asset is
 	 * refused. */
@@ -567,46 +927,7 @@ static struct bitcoin_tx *sym_build(const tal_t *ctx, struct sym_spend *ss,
 					      channel->dbid,
 					      utxos_to_hsm_utxos(tmpctx, coins),
 					      psbt);
-	msg = hsm_sync_req(tmpctx, ld, take(msg));
-	if (!fromwire_hsmd_sign_htlc_tx_mingle_reply(tmpctx, msg, &psbt))
-		fatal("Reading sign_htlc_tx_mingle_reply: %s",
-		      tal_hex(tmpctx, msg));
-	for (size_t i = 0; i < tal_count(coins); i++)
-		wallet_reserve_utxo(ld->wallet, coins[i],
-				    get_block_height(ld->topology),
-				    (ss->minblock > get_block_height(ld->topology)
-				     ? ss->minblock - get_block_height(ld->topology)
-				     : 0) + 12);
-	if (!psbt_finalize(psbt)) {
-		log_broken(channel->log, "symmetric spend: cannot finalize %s",
-			   fmt_wally_psbt(tmpctx, psbt));
-		return NULL;
-	}
-	tx = tal(ctx, struct bitcoin_tx);
-	tx->chainparams = chainparams;
-	memcpy(tx->output_asset, chan_asset, sizeof(tx->output_asset));
-	tx->wtx = psbt_final_tx(tx, psbt);
-	if (!tx->wtx)
-		return tal_free(tx);
-	tx->psbt = tal_steal(tx, psbt);
-	ss->fee = fee;
-	memcpy(ss->fee_asset, fee_asset, sizeof(ss->fee_asset));
-	tal_free(ss->coins);
-	tal_free(ss->coin_reserve_gens);
-	ss->coins = tal_arr(ss, struct bitcoin_outpoint, tal_count(coins));
-	ss->coin_reserve_gens = tal_arr(ss, u64, tal_count(coins));
-	for (size_t i = 0; i < tal_count(coins); i++) {
-		ss->coins[i] = coins[i]->outpoint;
-		ss->coin_reserve_gens[i] =
-			wallet_utxo_reserve_gen(ld->wallet,
-						&coins[i]->outpoint);
-	}
-	log_debug(channel->log, "symmetric spend of %s: fee %s of asset %s at"
-		  " %u/kw, %zu fee coin(s)",
-		  fmt_bitcoin_outpoint(tmpctx, &ss->out),
-		  fmt_amount_sat(tmpctx, fee), fmt_asset_id(tmpctx, ss->fee_asset),
-		  feerate, tal_count(coins));
-	return tx;
+	hsm_req(req, ld, take(msg), sym_mingle_signed, req);
 }
 
 static u32 sym_feerate(const struct sym_spend *ss)
@@ -617,40 +938,31 @@ static u32 sym_feerate(const struct sym_spend *ss)
 
 /* Each block: rebuild at the deadline's feerate, and replace the one out
  * there if the new one pays more. */
-static bool sym_rebroadcast(struct channel *channel,
-			    const struct bitcoin_tx **tx,
-			    struct sym_spend *ss)
+static enum refresh_result sym_rebroadcast(struct channel *channel,
+					   struct outgoing_tx *otx,
+					   struct sym_spend *ss)
 {
-	struct bitcoin_tx *newtx;
+	struct lightningd *ld = channel->peer->ld;
+	u32 height = get_block_height(ld->topology);
+	bool coins_ok;
 
 	if (ss->spent)
-		return false;
-	newtx = sym_build(tal_parent(*tx), ss, sym_feerate(ss), true);
-	if (!newtx)
-		return true;
-	tal_free(*tx);
-	*tx = newtx;
-	return true;
+		return REFRESH_DELETE;
+	coins_ok = (tal_count(ss->coins) == 0)
+		|| sym_coins_still_usable(ld->wallet, ss, height);
+	sym_build_start(ss, otx, sym_feerate(ss), true);
+	if (!coins_ok)
+		return REFRESH_DEFER;
+	return REFRESH_SEND;
 }
 
 static void sym_retry(struct sym_spend *ss)
 {
-	struct channel *channel = ss->channel;
-	struct lightningd *ld = channel->peer->ld;
-	struct bitcoin_tx *tx;
-
 	if (ss->spent) {
 		tal_free(ss);
 		return;
 	}
-	tx = sym_build(ss, ss, sym_feerate(ss), false);
-	if (!tx) {
-		notleak(new_reltimer(ld->timers, ss, time_from_sec(10),
-				     sym_retry, ss));
-		return;
-	}
-	broadcast_tx(channel, ld->topology, channel, take(tx), NULL,
-		     false, ss->minblock, NULL, sym_rebroadcast, take(ss));
+	sym_build_start(ss, NULL, sym_feerate(ss), false);
 }
 
 void sym_spend_start(struct channel *channel,
@@ -676,14 +988,14 @@ void sym_spend_start_lanes(struct channel *channel,
 			     witness, outs, sequence, 0, minblock, deadline);
 }
 
-void sym_spend_start_full(struct channel *channel,
-			  const struct bitcoin_outpoint *out,
-			  struct amount_sat amount, const u8 *asset,
-			  const struct sym_spend_in *extra,
-			  const u8 *spent_spk, u8 **witness TAKES,
-			  const struct sym_state_out *outs,
-			  u32 sequence, u32 locktime, u32 minblock,
-			  u32 deadline)
+static void sym_spend_start_internal(struct channel *channel,
+				     const struct bitcoin_outpoint *out,
+				     struct amount_sat amount, const u8 *asset,
+				     const struct sym_spend_in *extra,
+				     const u8 *spent_spk, u8 **witness TAKES,
+				     const struct sym_state_out *outs,
+				     u32 sequence, u32 locktime, u32 minblock,
+				     u32 deadline, bool from_onchaind)
 {
 	struct sym_spend *ss;
 	bool spent = sym_seen_spent(channel, out);
@@ -702,7 +1014,7 @@ void sym_spend_start_full(struct channel *channel,
 	/* A spend of ours of the same output still under way is superseded:
 	 * onchaind proposes another over an output once it holds a newer
 	 * state to move it to, and the two must not outbid each other. */
-	for (size_t i = 0; i < tal_count(sym_spends); i++) {
+	for (size_t i = tal_count(sym_spends); i-- > 0; ) {
 		struct sym_spend *old = sym_spends[i];
 		bool same = sym_spends_out(old, out);
 
@@ -713,7 +1025,10 @@ void sym_spend_start_full(struct channel *channel,
 		log_debug(channel->log, "symmetric spend of %s: superseded",
 			  fmt_bitcoin_outpoint(tmpctx, &old->out));
 		old->spent = true;
+		tal_free(old->in_flight_req);
 		sym_release_coins(old);
+		if (!old->broadcasting)
+			tal_free(old);
 	}
 	ss = talz(channel, struct sym_spend);
 	ss->channel = channel;
@@ -758,11 +1073,40 @@ void sym_spend_start_full(struct channel *channel,
 	ss->coins = NULL;
 	ss->coin_reserve_gens = NULL;
 	ss->spent = false;
+	ss->from_onchaind = from_onchaind;
 	if (!sym_spends)
 		sym_spends = notleak(tal_arr(NULL, struct sym_spend *, 0));
 	tal_arr_expand(&sym_spends, ss);
 	tal_add_destructor(ss, destroy_sym_spend);
 	sym_retry(ss);
+}
+
+void sym_spend_start_full(struct channel *channel,
+			  const struct bitcoin_outpoint *out,
+			  struct amount_sat amount, const u8 *asset,
+			  const struct sym_spend_in *extra,
+			  const u8 *spent_spk, u8 **witness TAKES,
+			  const struct sym_state_out *outs,
+			  u32 sequence, u32 locktime, u32 minblock,
+			  u32 deadline)
+{
+	sym_spend_start_internal(channel, out, amount, asset, extra, spent_spk,
+				 witness, outs, sequence, locktime, minblock,
+				 deadline, false);
+}
+
+void sym_spend_start_onchaind(struct channel *channel,
+			      const struct bitcoin_outpoint *out,
+			      struct amount_sat amount, const u8 *asset,
+			      const struct sym_spend_in *extra,
+			      const u8 *spent_spk, u8 **witness TAKES,
+			      const struct sym_state_out *outs,
+			      u32 sequence, u32 locktime, u32 minblock,
+			      u32 deadline)
+{
+	sym_spend_start_internal(channel, out, amount, asset, extra, spent_spk,
+				 witness, outs, sequence, locktime, minblock,
+				 deadline, true);
 }
 
 bool sym_broadcast_kickoff(struct lightningd *ld, struct channel *channel,

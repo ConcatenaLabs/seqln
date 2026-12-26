@@ -50,7 +50,7 @@ void broadcast_tx_(const tal_t *ctx UNNEEDED,
 				    bool success UNNEEDED,
 				    const char *err UNNEEDED,
 				    void *) UNNEEDED,
-		   bool (*refresh)(struct channel * UNNEEDED, const struct bitcoin_tx ** UNNEEDED, void *) UNNEEDED,
+		   enum refresh_result (*refresh)(struct channel * UNNEEDED, struct outgoing_tx * UNNEEDED, void *) UNNEEDED,
 		   void *cbarg TAKES UNNEEDED)
 { fprintf(stderr, "broadcast_tx_ called!\n"); abort(); }
 /* Generated stub for channel_by_cid */

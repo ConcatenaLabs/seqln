@@ -414,6 +414,95 @@ static bool point_lock_open_in(const struct htlc_in *hin,
 	return point_lock_opens(hin->lock_point, opens);
 }
 
+struct fulfill_htlc_presign_req {
+	struct channel *channel;
+	struct subd *owner;
+	struct htlc_in *hin;
+	struct preimage preimage;
+};
+
+static void fulfill_htlc_presign_hin_destroyed(struct htlc_in *hin UNUSED,
+					       struct fulfill_htlc_presign_req *req)
+{
+	req->hin = NULL;
+	tal_free(req);
+}
+
+static void fulfill_htlc_presign_owner_destroyed(struct subd *owner UNUSED,
+						 struct fulfill_htlc_presign_req *req)
+{
+	req->owner = NULL;
+}
+
+static void destroy_fulfill_htlc_presign_req(struct fulfill_htlc_presign_req *req)
+{
+	if (req->hin)
+		tal_del_destructor2(req->hin, fulfill_htlc_presign_hin_destroyed,
+				    req);
+	if (req->owner)
+		tal_del_destructor2(req->owner,
+				    fulfill_htlc_presign_owner_destroyed, req);
+}
+
+static void fulfill_htlc_commit(struct htlc_in *hin,
+				const struct preimage *preimage)
+{
+	struct channel *channel = hin->key.channel;
+
+	hin->preimage = tal_dup(hin, struct preimage, preimage);
+
+	/* We update state now to signal it's in progress, for persistence. */
+	htlc_in_update_state(channel, hin, SENT_REMOVE_HTLC);
+
+	htlc_in_check(hin, __func__);
+
+	/* Update channel stats */
+	channel_stats_incr_in_fulfilled(channel, hin->msat);
+}
+
+static void fulfill_htlc_presign_done(bool ok,
+				      struct fulfill_htlc_presign_req *req)
+{
+	struct channel *channel = req->channel;
+	struct htlc_in *hin = req->hin;
+	struct preimage preimage = req->preimage;
+	struct subd *owner = req->owner;
+	u8 *msg;
+
+	tal_free(req);
+
+	if (hin->hstate != SENT_REMOVE_HTLC)
+		return;
+
+	/* On-chain we always hand the preimage to onchaind to claim our HTLC
+	 * directly, even if off-chain watchtower presigning was refused. */
+	if (channel->owner && streq(channel->owner->name, "onchaind")) {
+		msg = towire_onchaind_known_preimage(hin, &preimage);
+		subd_send_msg(channel->owner, take(msg));
+		return;
+	}
+
+	if (!ok) {
+		log_debug(channel->log,
+			  "HTLC %"PRIu64" fulfil deferred: success sweep "
+			  "not yet durable", hin->key.id);
+		return;
+	}
+
+	/* If channeld is still the same live owner, notify it now; otherwise
+	 * peer_htlcs() will replay it safely on reconnect now that the sweep
+	 * is durable in the watchtower store (peer_start_channeld waits for
+	 * onchain_presign_when_idle). */
+	if (owner && channel->owner == owner) {
+		struct fulfilled_htlc fulfilled_htlc;
+
+		fulfilled_htlc.id = hin->key.id;
+		fulfilled_htlc.payment_preimage = preimage;
+		msg = towire_channeld_fulfill_htlc(hin, &fulfilled_htlc);
+		subd_send_msg(channel->owner, take(msg));
+	}
+}
+
 void fulfill_htlc(struct htlc_in *hin, const struct preimage *preimage)
 {
 	u8 *msg;
@@ -443,15 +532,46 @@ void fulfill_htlc(struct htlc_in *hin, const struct preimage *preimage)
 		preimage = &opens;
 	}
 
-	hin->preimage = tal_dup(hin, struct preimage, preimage);
+	/* Record the preimage and SENT_REMOVE_HTLC immediately so deadline
+	 * force-close checks, crash recovery, and on-chain claims never lose
+	 * a learned preimage while async watchtower presigning is in flight. */
+	fulfill_htlc_commit(hin, preimage);
 
-	/* We update state now to signal it's in progress, for persistence. */
-	htlc_in_update_state(channel, hin, SENT_REMOVE_HTLC);
+	/* On-chain claims go directly to onchaind without off-chain presign. */
+	if (channel->owner && streq(channel->owner->name, "onchaind")) {
+		msg = towire_onchaind_known_preimage(hin, preimage);
+		subd_send_msg(channel->owner, take(msg));
+		return;
+	}
 
-	htlc_in_check(hin, __func__);
+	/* Specula Phase E (seam #1): JBA fulfill hard-gate -- pre-sign +
+	 * store the HTLC-success sweep for this incoming HTLC BEFORE we
+	 * release its preimage to channeld.  Parent to channel so a peer
+	 * disconnect does not cancel the store write; peer_start_channeld
+	 * waits until presign drains before replaying peer_htlcs(). */
+	if (wt_store_enabled(channel->peer->ld)
+	    && !channel_has(channel, OPT_SEQ_TAPROOT_COVENANT)
+	    && !channel_has(channel, OPT_SEQ_SYMMETRIC)) {
+		struct fulfill_htlc_presign_req *req;
 
-	/* Update channel stats */
-	channel_stats_incr_in_fulfilled(channel, hin->msat);
+		req = tal(channel, struct fulfill_htlc_presign_req);
+		req->channel = channel;
+		req->owner = channel->owner;
+		req->hin = hin;
+		req->preimage = *preimage;
+		tal_add_destructor(req, destroy_fulfill_htlc_presign_req);
+		tal_add_destructor2(hin, fulfill_htlc_presign_hin_destroyed,
+				    req);
+		if (req->owner)
+			tal_add_destructor2(req->owner,
+					    fulfill_htlc_presign_owner_destroyed,
+					    req);
+		onchain_presign_htlc_success_async(req, channel, hin,
+						   &req->preimage,
+						   fulfill_htlc_presign_done,
+						   req);
+		return;
+	}
 
 	/* No owner?  We'll either send to channeld in peer_htlcs, or
 	 * onchaind in onchaind_tell_fulfill. */
@@ -460,23 +580,9 @@ void fulfill_htlc(struct htlc_in *hin, const struct preimage *preimage)
 		return;
 	}
 
-	if (streq(channel->owner->name, "onchaind")) {
-		msg = towire_onchaind_known_preimage(hin, preimage);
-	} else {
+	{
 		struct fulfilled_htlc fulfilled_htlc;
 
-		/* Specula Phase E (seam #1): JBA fulfill hard-gate -- pre-sign +
-		 * store the HTLC-success sweep for this incoming HTLC BEFORE we
-		 * release its preimage to the peer.  Best-effort on testnet until
-		 * the local keyset is threaded up (returns true); once wired, a
-		 * false return must defer this preimage release. */
-		if (wt_store_enabled(channel->peer->ld)
-		    && !onchain_presign_htlc_success(channel, hin)) {
-			log_debug(channel->log,
-				  "HTLC %"PRIu64" fulfil deferred: success sweep "
-				  "not yet durable", hin->key.id);
-			return;
-		}
 		fulfilled_htlc.id = hin->key.id;
 		fulfilled_htlc.payment_preimage = *preimage;
 		msg = towire_channeld_fulfill_htlc(hin, &fulfilled_htlc);
@@ -2508,7 +2614,14 @@ static void adjust_channel_feerate_bounds(struct channel *channel, u32 feerate)
 		channel->min_possible_feerate = feerate;
 }
 
-void peer_sending_commitsig(struct channel *channel, const u8 *msg)
+struct sending_commitsig_presign_req {
+	struct channel *channel;
+	struct subd *owner;
+	u8 *msg;
+};
+
+static void peer_sending_commitsig_commit(struct channel *channel,
+					  const u8 *msg)
 {
 	u64 commitnum;
 	struct fee_states *fee_states;
@@ -2517,13 +2630,11 @@ void peer_sending_commitsig(struct channel *channel, const u8 *msg)
 	size_t i, maxid = 0, num_local_added = 0;
 	struct lightningd *ld = channel->peer->ld;
 	struct penalty_base *pbase;
-	/* Watchtower Phase F (kind 6): REMOTE keyset ingredient for the
-	 * remote_htlc_to_us pre-sign off the PEER commitment. */
 	struct pubkey remote_per_commit;
 	struct sym_state *sym_remote;
 	struct sym_swap *sym_swap;
 
-	if (!fromwire_channeld_sending_commitsig(msg, msg,
+	if (!fromwire_channeld_sending_commitsig(tmpctx, msg,
 						&commitnum,
 						&remote_per_commit,
 						&pbase,
@@ -2598,18 +2709,73 @@ void peer_sending_commitsig(struct channel *channel, const u8 *msg)
 	if (pbase)
 		wallet_penalty_base_add(ld->wallet, channel->dbid, pbase);
 
-	/* Specula Phase F (kind 6): the peer's new commitment (which they may now
-	 * broadcast) is described by pbase (txid + per-HTLC metadata) with keyset
-	 * point remote_per_commit -- pre-sign the remote_htlc_to_us sweeps of OUR
-	 * HTLC outputs on it so a PEER honest force-close is defended while the
-	 * device is offline. */
-	if (pbase && wt_store_enabled(ld))
-		onchain_presign_remote_htlc_sweeps(channel, &remote_per_commit,
-						   pbase);
-
 	/* Tell it we've got it, and to go ahead with commitment_signed. */
 	subd_send_msg(channel->owner,
-		      take(towire_channeld_sending_commitsig_reply(msg)));
+		      take(towire_channeld_sending_commitsig_reply(NULL)));
+}
+
+static void sending_commitsig_presign_done(
+	struct sending_commitsig_presign_req *req)
+{
+	struct channel *channel = req->channel;
+	struct subd *owner = req->owner;
+	u8 *msg = tal_steal(tmpctx, req->msg);
+
+	tal_free(req);
+	if (channel->owner != owner)
+		return;
+	peer_sending_commitsig_commit(channel, msg);
+}
+
+void peer_sending_commitsig(struct channel *channel, const u8 *msg)
+{
+	u64 commitnum;
+	struct fee_states *fee_states;
+	struct height_states *blockheight_states;
+	struct changed_htlc *changed_htlcs;
+	struct lightningd *ld = channel->peer->ld;
+	struct penalty_base *pbase;
+	/* Watchtower Phase F (kind 6): REMOTE keyset ingredient for the
+	 * remote_htlc_to_us pre-sign off the PEER commitment. */
+	struct pubkey remote_per_commit;
+	struct sym_state *sym_remote;
+	struct sym_swap *sym_swap;
+
+	if (!fromwire_channeld_sending_commitsig(tmpctx, msg,
+						&commitnum,
+						&remote_per_commit,
+						&pbase,
+						&fee_states,
+						&blockheight_states,
+						&changed_htlcs,
+						&sym_remote,
+						&sym_swap)
+	    || !fee_states_valid(fee_states, channel->opener)
+	    || !height_states_valid(blockheight_states, channel->opener)) {
+		channel_internal_error(channel, "bad channel_sending_commitsig %s",
+				       tal_hex(channel, msg));
+		return;
+	}
+
+	/* Specula Phase F (kind 6): pre-sign and store remote_htlc_to_us sweeps
+	 * BEFORE persisting the commitment advance to DB so neither disconnect
+	 * nor crash/restart can leave the DB ahead of the watchtower store. */
+	if (pbase && wt_store_enabled(ld)
+	    && !channel_has(channel, OPT_SEQ_TAPROOT_COVENANT)
+	    && !channel_has(channel, OPT_SEQ_SYMMETRIC)) {
+		struct sending_commitsig_presign_req *req;
+
+		req = tal(channel->owner, struct sending_commitsig_presign_req);
+		req->channel = channel;
+		req->owner = channel->owner;
+		req->msg = tal_dup_talarr(req, u8, msg);
+		onchain_presign_remote_htlc_sweeps_async(
+			req, channel, &remote_per_commit, pbase, fee_states,
+			sending_commitsig_presign_done, req);
+		return;
+	}
+
+	peer_sending_commitsig_commit(channel, msg);
 }
 
 static bool channel_added_their_htlc(struct channel *channel,
@@ -2732,8 +2898,18 @@ static void retry_deferred_commitsig(struct chain_topology *topo,
 	tal_free(d);
 }
 
-/* This also implies we're sending revocation */
-void peer_got_commitsig(struct channel *channel, const u8 *msg)
+struct got_commitsig_presign_req {
+	struct channel *channel;
+	struct subd *owner;
+	u8 *msg;
+};
+
+static bool peer_got_commitsig_commit(
+	struct channel *channel,
+	const u8 *msg,
+	u64 *commitnum_out,
+	struct pubkey *local_per_commit_out,
+	struct got_commitsig_htlc_info **htlc_infos_out)
 {
 	u64 commitnum;
 	struct fee_states *fee_states;
@@ -2748,15 +2924,209 @@ void peer_got_commitsig(struct channel *channel, const u8 *msg)
 	struct channel_inflight *inflight;
 	size_t i;
 	struct lightningd *ld = channel->peer->ld;
+	struct pubkey local_per_commit;
+	struct got_commitsig_htlc_info *htlc_infos;
+	struct sym_state *sym_local;
+	struct sym_swap *sym_swap;
+
+	if (!fromwire_channeld_got_commitsig(tmpctx, msg,
+					    &commitnum,
+					    &fee_states,
+					    &blockheight_states,
+					    &commit_sig,
+					    &htlc_sigs,
+					    &added,
+					    &fulfilled,
+					    &failed,
+					    &changed,
+					    &tx,
+					    &inflight_commit_sigs,
+					    &local_per_commit,
+					    &htlc_infos,
+					    &sym_local,
+					    &sym_swap)
+	    || !fee_states_valid(fee_states, channel->opener)
+	    || !height_states_valid(blockheight_states, channel->opener)) {
+		channel_internal_error(channel,
+				    "bad fromwire_channeld_got_commitsig %s",
+				    tal_hex(channel, msg));
+		return false;
+	}
+
+	tx->chainparams = chainparams;
+
+	/* SEQUENTIA: a symmetric channel: our new state, whole, before
+	 * channeld revokes the one before (lightningd/symmetric.h). */
+	if (sym_local)
+		sym_record_local(channel, sym_local);
+	/* SEQUENTIA: a swap in flight (lightningd/sym_lanes.h). */
+	sym_lanes_swap_step(channel, sym_swap);
+
+	log_debug(channel->log,
+		  "got commitsig %"PRIu64
+		  ": feerate %u, blockheight: %u, %zu added, %zu fulfilled, "
+		  "%zu failed, %zu changed. %zu splice commitments.",
+		  commitnum, get_feerate(fee_states, channel->opener, LOCAL),
+		  get_blockheight(blockheight_states, channel->opener, LOCAL),
+		  tal_count(added), tal_count(fulfilled),
+		  tal_count(failed), tal_count(changed),
+		  tal_count(inflight_commit_sigs));
+
+	i = 0;
+	list_for_each(&channel->inflights, inflight, list) {
+		if (!inflight->splice_locked_memonly)
+			i++;
+	}
+	if (i != tal_count(inflight_commit_sigs)) {
+		channel_internal_error(channel, "Got commitsig with incorrect "
+				       "number of splice commitments. "
+				       "lightningd expects %zu but got %zu.",
+				       i, tal_count(inflight_commit_sigs));
+		return false;
+	}
+
+	/* New HTLCs */
+	for (i = 0; i < tal_count(added); i++) {
+		if (!channel_added_their_htlc(channel, added[i]))
+			return false;
+	}
+
+	/* Save information now for fulfilled & failed HTLCs */
+	for (i = 0; i < tal_count(fulfilled); i++) {
+		if (!peer_fulfilled_our_htlc(channel, &fulfilled[i]))
+			return false;
+	}
+
+	for (i = 0; i < tal_count(failed); i++) {
+		if (!peer_failed_our_htlc(channel, failed[i]))
+			return false;
+	}
+
+	for (i = 0; i < tal_count(changed); i++) {
+		if (!changed_htlc(channel, &changed[i])) {
+			channel_internal_error(channel,
+					    "got_commitsig: update failed");
+			return false;
+		}
+	}
+
+	tal_free(channel->fee_states);
+	channel->fee_states = tal_steal(channel, fee_states);
+	adjust_channel_feerate_bounds(channel,
+				      get_feerate(fee_states,
+						  channel->opener,
+						  LOCAL));
+	tal_free(channel->blockheight_states);
+	channel->blockheight_states = tal_steal(channel, blockheight_states);
+
+	/* Since we're about to send revoke, bump state again. */
+	if (!peer_sending_revocation(channel, added, fulfilled, failed, changed))
+		return false;
+
+	if (!peer_save_commitsig_received(channel, commitnum, tx, &commit_sig))
+		return false;
+
+	wallet_channel_save(ld->wallet, channel);
+
+	tal_free(channel->last_htlc_sigs);
+	channel->last_htlc_sigs = tal_steal(channel, htlc_sigs);
+	/* Delete all HTLCs and add last_htlc_sigs back in */
+	wallet_htlc_sigs_save(ld->wallet, channel->dbid,
+			      channel->last_htlc_sigs);
+
+	/* Now append htlc sigs for inflights */
+	i = 0;
+	list_for_each(&channel->inflights, inflight, list) {
+		struct commitsig *commit;
+
+		if (inflight->splice_locked_memonly)
+			continue;
+
+		commit = inflight_commit_sigs[i];
+
+		tal_free(inflight->last_tx);
+		inflight->last_tx = clone_bitcoin_tx(inflight, commit->tx);
+		inflight->last_tx->chainparams = chainparams;
+		inflight->last_sig = commit->commit_signature;
+		wallet_inflight_save(ld->wallet, inflight);
+
+		wallet_htlc_sigs_add(ld->wallet, channel->dbid,
+				     inflight->funding->outpoint,
+				     commit->htlc_signatures);
+		i++;
+	}
+
+	if (commitnum_out)
+		*commitnum_out = commitnum;
+	if (local_per_commit_out)
+		*local_per_commit_out = local_per_commit;
+	if (htlc_infos_out)
+		*htlc_infos_out = htlc_infos;
+	return true;
+}
+
+static void got_commitsig_presign_done(struct watchtower_blob **sweeps,
+				       struct got_commitsig_presign_req *req)
+{
+	struct channel *channel = req->channel;
+	struct lightningd *ld = channel->peer->ld;
+	struct subd *owner = req->owner;
+	u8 *msg = tal_steal(tmpctx, req->msg);
+	u64 commitnum;
+	struct pubkey local_per_commit;
+	struct got_commitsig_htlc_info *htlc_infos;
+
+	tal_free(req);
+	if (channel->owner != owner)
+		return;
+
+	if (!peer_got_commitsig_commit(channel, msg, &commitnum,
+				       &local_per_commit, &htlc_infos))
+		return;
+
+	onchain_presign_stash_local(channel, commitnum, &local_per_commit,
+				    htlc_infos);
+
+	/* The store holds no commitment of ours: the device signs one for
+	 * broadcast only to close, and never reveals the secret of a commitment
+	 * it signed so, so a fully signed commitment of ours is never a revoked
+	 * one (doc/seqln-design/seqln-device-broadcast-signature.md).
+	 * SEQUENTIA: a symmetric channel's store is the `sym` record, written
+	 * as its states advance (lightningd/symmetric.c). */
+	if (!channel_type_has(channel->type, OPT_SEQ_SYMMETRIC)
+	    && !wt_store_put_advance(ld, channel, commitnum, sweeps))
+		log_broken(channel->log,
+			   "watchtower: failed storing the state advance "
+			   "(sweeps%s) for commit %"PRIu64,
+			   sweeps ? "" : " unchanged", commitnum);
+
+	/* Tell it we've committed, and to go ahead with revoke. */
+	subd_send_msg(channel->owner,
+		      take(towire_channeld_got_commitsig_reply(NULL)));
+}
+
+/* This also implies we're sending revocation */
+void peer_got_commitsig(struct channel *channel, const u8 *msg)
+{
+	u64 commitnum;
+	struct fee_states *fee_states;
+	struct height_states *blockheight_states;
+	struct bitcoin_signature commit_sig, *htlc_sigs;
+	struct added_htlc **added;
+	struct fulfilled_htlc *fulfilled;
+	struct failed_htlc **failed;
+	struct changed_htlc *changed;
+	struct bitcoin_tx *tx;
+	struct commitsig **inflight_commit_sigs;
+	struct lightningd *ld = channel->peer->ld;
 	/* Watchtower Phase E (seam #1): LOCAL keyset ingredients for the
 	 * honest-close pre-sign. */
 	struct pubkey local_per_commit;
 	struct got_commitsig_htlc_info *htlc_infos;
-	struct watchtower_blob **sweeps;
 	struct sym_state *sym_local;
 	struct sym_swap *sym_swap;
 
-	if (!fromwire_channeld_got_commitsig(msg, msg,
+	if (!fromwire_channeld_got_commitsig(tmpctx, msg,
 					    &commitnum,
 					    &fee_states,
 					    &blockheight_states,
@@ -2800,135 +3170,39 @@ void peer_got_commitsig(struct channel *channel, const u8 *msg)
 
 	tx->chainparams = chainparams;
 
-	/* SEQUENTIA: a symmetric channel: our new state, whole, before
-	 * channeld revokes the one before (lightningd/symmetric.h). */
-	if (sym_local)
-		sym_record_local(channel, sym_local);
-	/* SEQUENTIA: a swap in flight (lightningd/sym_lanes.h). */
-	sym_lanes_swap_step(channel, sym_swap);
+	/* Specula Phase E (seam #1): pre-sign the current-state CLASS-B
+	 * honest-close sweeps BEFORE committing the advance to DB so neither
+	 * disconnect nor crash/restart can leave the DB ahead of the
+	 * watchtower store. */
+	if (wt_store_enabled(ld)
+	    && !channel_has(channel, OPT_SEQ_TAPROOT_COVENANT)
+	    && !channel_has(channel, OPT_SEQ_SYMMETRIC)) {
+		struct got_commitsig_presign_req *req;
 
-	log_debug(channel->log,
-		  "got commitsig %"PRIu64
-		  ": feerate %u, blockheight: %u, %zu added, %zu fulfilled, "
-		  "%zu failed, %zu changed. %zu splice commitments.",
-		  commitnum, get_feerate(fee_states, channel->opener, LOCAL),
-		  get_blockheight(blockheight_states, channel->opener, LOCAL),
-		  tal_count(added), tal_count(fulfilled),
-		  tal_count(failed), tal_count(changed),
-		  tal_count(inflight_commit_sigs));
-
-	i = 0;
-	list_for_each(&channel->inflights, inflight, list) {
-		if (!inflight->splice_locked_memonly)
-			i++;
-	}
-	if (i != tal_count(inflight_commit_sigs)) {
-		channel_internal_error(channel, "Got commitsig with incorrect "
-				       "number of splice commitments. "
-				       "lightningd expects %zu but got %zu.",
-				       i, tal_count(inflight_commit_sigs));
+		req = tal(channel->owner, struct got_commitsig_presign_req);
+		req->channel = channel;
+		req->owner = channel->owner;
+		req->msg = tal_dup_talarr(req, u8, msg);
+		onchain_presign_current_sweeps_async(
+			req, channel, commitnum, tx, htlc_sigs, fee_states,
+			&local_per_commit, htlc_infos,
+			got_commitsig_presign_done, req);
 		return;
 	}
 
-	/* New HTLCs */
-	for (i = 0; i < tal_count(added); i++) {
-		if (!channel_added_their_htlc(channel, added[i]))
-			return;
-	}
-
-	/* Save information now for fulfilled & failed HTLCs */
-	for (i = 0; i < tal_count(fulfilled); i++) {
-		if (!peer_fulfilled_our_htlc(channel, &fulfilled[i]))
-			return;
-	}
-
-	for (i = 0; i < tal_count(failed); i++) {
-		if (!peer_failed_our_htlc(channel, failed[i]))
-			return;
-	}
-
-	for (i = 0; i < tal_count(changed); i++) {
-		if (!changed_htlc(channel, &changed[i])) {
-			channel_internal_error(channel,
-					    "got_commitsig: update failed");
-			return;
-		}
-	}
-
-	tal_free(channel->fee_states);
-	channel->fee_states = tal_steal(channel, fee_states);
-	adjust_channel_feerate_bounds(channel,
-				      get_feerate(fee_states,
-						  channel->opener,
-						  LOCAL));
-	tal_free(channel->blockheight_states);
-	channel->blockheight_states = tal_steal(channel, blockheight_states);
-
-	/* Since we're about to send revoke, bump state again. */
-	if (!peer_sending_revocation(channel, added, fulfilled, failed, changed))
+	if (!peer_got_commitsig_commit(channel, msg, &commitnum, NULL, NULL))
 		return;
 
-	if (!peer_save_commitsig_received(channel, commitnum, tx, &commit_sig))
-		return;
-
-	wallet_channel_save(ld->wallet, channel);
-
-	tal_free(channel->last_htlc_sigs);
-	channel->last_htlc_sigs = tal_steal(channel, htlc_sigs);
-	/* Delete all HTLCs and add last_htlc_sigs back in */
-	wallet_htlc_sigs_save(ld->wallet, channel->dbid,
-			      channel->last_htlc_sigs);
-
-	/* Specula Phase E (seam #1): commitment-advance hook -- (re)pre-sign the
-	 * current-state CLASS-B honest-close sweeps to the watchtower store now
-	 * that last_tx + last_htlc_sigs are set for this new local commitment.
-	 * commitnum is the commitment number of local_per_commit (both name the
-	 * commitment that built `tx`), so hsmd re-derives the matching per-
-	 * commitment secret. */
-	sweeps = wt_store_enabled(ld)
-		? onchain_presign_current_sweeps(tmpctx, channel, commitnum,
-						 &local_per_commit, htlc_infos)
-		: NULL;
-
-	/* The store holds no commitment of ours: the device signs one for
-	 * broadcast only to close, and never reveals the secret of a commitment
-	 * it signed so, so a fully signed commitment of ours is never a revoked
-	 * one (doc/seqln-design/seqln-device-broadcast-signature.md).
-	 * SEQUENTIA: a symmetric channel's store is the `sym` record, written
-	 * as its states advance (lightningd/symmetric.c). */
 	if (wt_store_enabled(ld)
 	    && !channel_type_has(channel->type, OPT_SEQ_SYMMETRIC)
-	    && !wt_store_put_advance(ld, channel, commitnum, sweeps))
+	    && !wt_store_put_advance(ld, channel, commitnum, NULL))
 		log_broken(channel->log,
 			   "watchtower: failed storing the state advance "
-			   "(sweeps%s) for commit %"PRIu64,
-			   sweeps ? "" : " unchanged", commitnum);
-
-	/* Now append htlc sigs for inflights */
-	i = 0;
-	list_for_each(&channel->inflights, inflight, list) {
-		struct commitsig *commit;
-
-		if (inflight->splice_locked_memonly)
-			continue;
-
-		commit = inflight_commit_sigs[i];
-
-		tal_free(inflight->last_tx);
-		inflight->last_tx = clone_bitcoin_tx(inflight, commit->tx);
-		inflight->last_tx->chainparams = chainparams;
-		inflight->last_sig = commit->commit_signature;
-		wallet_inflight_save(ld->wallet, inflight);
-
-		wallet_htlc_sigs_add(ld->wallet, channel->dbid,
-				     inflight->funding->outpoint,
-				     commit->htlc_signatures);
-		i++;
-	}
+			   "(sweeps unchanged) for commit %"PRIu64, commitnum);
 
 	/* Tell it we've committed, and to go ahead with revoke. */
-	msg = towire_channeld_got_commitsig_reply(msg);
-	subd_send_msg(channel->owner, take(msg));
+	subd_send_msg(channel->owner,
+		      take(towire_channeld_got_commitsig_reply(NULL)));
 }
 
 /* Shuffle them over, forgetting the ancient one. */

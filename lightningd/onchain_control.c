@@ -196,6 +196,9 @@ static void onchain_tx_depth(struct channel *channel,
 /**
  * Entrypoint for the txwatch callback, calls onchain_tx_depth.
  */
+static void onchain_info_clear_spent(struct channel *channel);
+static void tcov_cancel_channel(struct channel *channel);
+
 static enum watch_result onchain_tx_watched(struct lightningd *ld,
 					    const struct bitcoin_txid *txid,
 					    const struct bitcoin_tx *tx,
@@ -218,6 +221,9 @@ static enum watch_result onchain_tx_watched(struct lightningd *ld,
 
 	if (depth == 0) {
 		log_unusual(channel->log, "Chain reorganization!");
+		onchain_info_clear_spent(channel);
+		tcov_cancel_channel(channel);
+		sym_cancel_onchaind(channel);
 		channel_set_owner(channel, NULL);
 
 		/* We will most likely be freed, so this is a noop */
@@ -281,6 +287,8 @@ out:
 	}
 }
 
+static void onchain_info_note_spent(struct channel *channel,
+				    const struct bitcoin_outpoint *out);
 static void tcov_note_spent(struct channel *channel,
 			    const struct bitcoin_outpoint *out);
 
@@ -300,6 +308,7 @@ static void onchain_txo_spent(struct channel *channel, const struct bitcoin_tx *
 	watch_tx_and_outputs(channel, tx);
 
 	bitcoin_tx_input_get_outpoint(tx, input_num, &spent);
+	onchain_info_note_spent(channel, &spent);
 	tcov_note_spent(channel, &spent);
 	sym_note_spent(channel, &spent);
 
@@ -659,7 +668,9 @@ struct onchain_signing_info {
 
 	/* Information for consider_onchain_rebroadcast */
 	struct amount_sat fee;
-	bool broadcast_once;
+	bool has_out;
+	bool spent;
+	void *rbf_in_flight;
 	struct bitcoin_outpoint out;
 	struct amount_sat out_sats;
 	u32 to_self_delay;
@@ -757,6 +768,42 @@ static u32 slow_sweep_deadline(const struct chain_topology *topo,
 	return deadline;
 }
 
+static struct onchain_signing_info **onchain_infos;
+
+static void destroy_onchain_signing_info(struct onchain_signing_info *info)
+{
+	for (size_t i = 0; i < tal_count(onchain_infos); i++) {
+		if (onchain_infos[i] == info) {
+			tal_arr_remove(&onchain_infos, i);
+			return;
+		}
+	}
+}
+
+static void onchain_info_clear_spent(struct channel *channel)
+{
+	for (size_t i = 0; i < tal_count(onchain_infos); i++) {
+		if (onchain_infos[i]->channel == channel)
+			onchain_infos[i]->spent = false;
+	}
+}
+
+static void onchain_info_note_spent(struct channel *channel,
+				    const struct bitcoin_outpoint *out)
+{
+	for (size_t i = tal_count(onchain_infos); i > 0; i--) {
+		struct onchain_signing_info *info = onchain_infos[i - 1];
+		if (info->channel == channel && info->has_out
+		    && bitcoin_outpoint_eq(&info->out, out)) {
+			info->spent = true;
+			/* Cancel any in-flight RBF request immediately so its
+			 * fee UTXOs are released right away. */
+			if (info->rbf_in_flight)
+				tal_free(info->rbf_in_flight);
+		}
+	}
+}
+
 static struct onchain_signing_info *new_signing_info(const tal_t *ctx,
 						     struct channel *channel,
 						     enum onchaind_wire msgtype)
@@ -764,6 +811,15 @@ static struct onchain_signing_info *new_signing_info(const tal_t *ctx,
 	struct onchain_signing_info *info = tal(ctx, struct onchain_signing_info);
 	info->channel = channel;
 	info->msgtype = msgtype;
+	info->has_out = false;
+	info->spent = false;
+	info->rbf_in_flight = NULL;
+	if (!onchain_infos)
+		onchain_infos = notleak(tal_arr(NULL,
+						struct onchain_signing_info *,
+						0));
+	tal_arr_expand(&onchain_infos, info);
+	tal_add_destructor(info, destroy_onchain_signing_info);
 	return info;
 }
 
@@ -1043,126 +1099,167 @@ static struct bitcoin_tx *onchaind_tx_unsigned(const tal_t *ctx,
 	return tx;
 }
 
-static u8 **sign_and_get_witness(const tal_t *ctx,
-				 const struct channel *channel,
-				 struct bitcoin_tx *tx,
-				 const struct onchain_signing_info *info)
-{
-	const u8 *msg;
-	struct bitcoin_signature sig;
-	struct lightningd *ld = channel->peer->ld;
+struct onchain_rbf_req {
+	struct outgoing_tx *otx;
+	struct onchain_signing_info *info;
+	struct bitcoin_tx *newtx;
+	struct amount_sat newfee;
+};
 
-	msg = hsm_sync_req(tmpctx, ld, take(info->sign(NULL, tx, info)));
+static void destroy_onchain_rbf_req(struct onchain_rbf_req *req)
+{
+	if (req->info->rbf_in_flight == req)
+		req->info->rbf_in_flight = NULL;
+}
+
+static void onchain_rbf_signed(const u8 *msg, struct onchain_rbf_req *req)
+{
+	struct onchain_signing_info *info = req->info;
+	struct channel *channel = info->channel;
+	struct lightningd *ld = channel->peer->ld;
+	struct outgoing_tx *otx = req->otx;
+	struct bitcoin_signature sig;
+	struct bitcoin_txid oldtxid, newtxid;
+	struct bitcoin_tx *newtx;
+	u8 **witness;
+
 	if (!fromwire_hsmd_sign_tx_reply(msg, &sig))
 		fatal("Reading sign_tx_reply: %s", tal_hex(tmpctx, msg));
 
-	return bitcoin_witness_sig_and_element(ctx, &sig, info->stack_elem,
-					       tal_bytelen(info->stack_elem),
-					       info->wscript);
-}
-
-/* Always sets *welements, returns tx.  Sets *worthwhile to false if
- * it wasn't worthwhile at the given feerate (and it had to drop feerate).
- * Returns NULL iff it called channel_internal_error().
- */
-static struct bitcoin_tx *onchaind_tx(const tal_t *ctx,
-				      struct channel *channel,
-				      const struct onchain_signing_info *info,
-				      struct amount_sat *fee,
-				      bool *worthwhile,
-				      const struct onchain_witness_element ***welements)
-{
-	struct bitcoin_tx *tx;
-	u8 **witness;
-
-	tx = onchaind_tx_unsigned(ctx, channel, info, fee, worthwhile);
-	if (!tx)
-		return NULL;
-
-	/* Now sign, and set witness */
-	witness = sign_and_get_witness(NULL, channel, tx, info);
-	*welements = onchain_witness_sig_and_element(ctx, witness);
-	bitcoin_tx_input_set_witness(tx, 0, take(witness));
-
-	return tx;
-}
-
-static bool consider_onchain_rebroadcast(struct channel *channel,
-					 const struct bitcoin_tx **tx,
-					 struct onchain_signing_info *info)
-{
-	struct bitcoin_tx *newtx;
-	struct amount_sat newfee, diff, min_bump;
-	struct bitcoin_txid oldtxid, newtxid;
-	u8 **witness;
-
-	newtx = onchaind_tx_unsigned(tmpctx, channel, info, &newfee, NULL);
-	if (!newtx)
-		return true;
-
-	/* If broadcast was deferred until minblock, this refresh runs before the
-	 * first submission to bitcoind, so only skip signing when the fee is
-	 * unchanged; otherwise require a full RBF incremental fee bump. */
-	if (!info->broadcast_once) {
-		info->broadcast_once = true;
-		if (amount_sat_eq(newfee, info->fee))
-			return true;
-	} else {
-		if (chainparams->is_elements) {
-			u32 floor_rate = channel_asset_feerate(channel->peer->ld->topology,
-							       channel->channel_asset,
-							       FEERATE_FLOOR);
-			if (!floor_rate)
-				floor_rate = FEERATE_FLOOR;
-			min_bump = amount_tx_fee(floor_rate, bitcoin_tx_weight(*tx));
-		} else {
-			min_bump = amount_sat((bitcoin_tx_weight(*tx) + 3) / 4);
-		}
-
-		if (!amount_sat_sub(&diff, newfee, info->fee)
-		    || amount_sat_less(diff, min_bump)) {
-			bitcoin_txid(*tx, &oldtxid);
-			log_debug(channel->log,
-				  "RBF onchain txid %s (fee %s) skipped: new fee %s",
-				  fmt_bitcoin_txid(tmpctx, &oldtxid),
-				  fmt_amount_sat(tmpctx, info->fee),
-				  fmt_amount_sat(tmpctx, newfee));
-			return true;
-		}
+	if (info->spent || outgoing_tx_confirmed(ld->topology, otx)) {
+		tal_free(req);
+		return;
 	}
 
-	/* OK!  RBF time! */
-	witness = sign_and_get_witness(NULL, channel, newtx, info);
-	bitcoin_tx_input_set_witness(newtx, 0, take(witness));
+	witness = bitcoin_witness_sig_and_element(NULL, &sig, info->stack_elem,
+						  tal_bytelen(info->stack_elem),
+						  info->wscript);
+	bitcoin_tx_input_set_witness(req->newtx, 0, take(witness));
 
-	bitcoin_txid(newtx, &newtxid);
-	bitcoin_txid(*tx, &oldtxid);
+	bitcoin_txid(req->newtx, &newtxid);
+	bitcoin_txid(otx->tx, &oldtxid);
 
 	/* Don't spam the logs! */
 	log_(channel->log,
-	     amount_sat_less_eq(newfee, info->fee) ? LOG_DBG : LOG_INFORM,
+	     amount_sat_less_eq(req->newfee, info->fee) ? LOG_DBG : LOG_INFORM,
 	     NULL, false,
 	     "RBF onchain txid %s (fee %s) with txid %s (fee %s)",
 	     fmt_bitcoin_txid(tmpctx, &oldtxid),
 	     fmt_amount_sat(tmpctx, info->fee),
 	     fmt_bitcoin_txid(tmpctx, &newtxid),
-	     fmt_amount_sat(tmpctx, newfee));
+	     fmt_amount_sat(tmpctx, req->newfee));
 
 	log_debug(channel->log,
 		  "RBF %s->%s",
-		  fmt_bitcoin_tx(tmpctx, *tx),
-		  fmt_bitcoin_tx(tmpctx, newtx));
+		  fmt_bitcoin_tx(tmpctx, otx->tx),
+		  fmt_bitcoin_tx(tmpctx, req->newtx));
 
-	/* FIXME: This is ugly, but we want the same parent as old tx. */
-	tal_steal(tal_parent(*tx), newtx);
-	tal_free(*tx);
-	*tx = newtx;
-	info->fee = newfee;
-	return true;
+	info->fee = req->newfee;
+	newtx = tal_steal(tmpctx, req->newtx);
+	tal_free(req);
+	outgoing_tx_replace(otx, take(newtx));
+}
+
+static enum refresh_result consider_onchain_rebroadcast(struct channel *channel,
+							struct outgoing_tx *otx,
+							struct onchain_signing_info *info)
+{
+	struct lightningd *ld = channel->peer->ld;
+	struct bitcoin_tx *newtx;
+	struct amount_sat newfee, diff, min_bump;
+	struct bitcoin_txid oldtxid;
+	struct onchain_rbf_req *req;
+
+	if (info->spent)
+		return REFRESH_DEFER;
+
+	/* Always broadcast the already-valid signed sweep immediately (never
+	 * withhold a valid single-input sweep while the device is offline) and
+	 * let any async RBF replacement supersede it once signed. */
+	if (info->rbf_in_flight)
+		return REFRESH_SEND;
+
+	newtx = onchaind_tx_unsigned(tmpctx, channel, info, &newfee, NULL);
+	if (!newtx)
+		return REFRESH_SEND;
+
+	if (chainparams->is_elements) {
+		u32 floor_rate = channel_asset_feerate(ld->topology,
+						       channel->channel_asset,
+						       FEERATE_FLOOR);
+		if (!floor_rate)
+			floor_rate = FEERATE_FLOOR;
+		min_bump = amount_tx_fee(floor_rate, bitcoin_tx_weight(otx->tx));
+	} else {
+		min_bump = amount_sat((bitcoin_tx_weight(otx->tx) + 3) / 4);
+	}
+
+	if (!amount_sat_sub(&diff, newfee, info->fee)
+	    || amount_sat_less(diff, min_bump)) {
+		bitcoin_txid(otx->tx, &oldtxid);
+		log_debug(channel->log,
+			  "RBF onchain txid %s (fee %s) skipped: new fee %s",
+			  fmt_bitcoin_txid(tmpctx, &oldtxid),
+			  fmt_amount_sat(tmpctx, info->fee),
+			  fmt_amount_sat(tmpctx, newfee));
+		return REFRESH_SEND;
+	}
+
+	/* OK!  RBF time! */
+	req = tal(info, struct onchain_rbf_req);
+	req->otx = otx;
+	req->info = info;
+	req->newtx = tal_steal(req, newtx);
+	req->newfee = newfee;
+	info->rbf_in_flight = req;
+	tal_add_destructor(req, destroy_onchain_rbf_req);
+
+	hsm_req(req, ld, take(info->sign(NULL, req->newtx, info)),
+		onchain_rbf_signed, req);
+	return REFRESH_SEND;
+}
+
+struct htlc_spend_init_req {
+	struct channel *channel;
+	struct onchain_signing_info *info;
+	struct bitcoin_tx *tx;
+	const struct onchain_witness_element **welements;
+	bool is_timeout;
+};
+
+#define HTLC_MINGLE_UTXO_RESERVE_BLOCKS 12
+
+struct htlc_mingle_req {
+	struct channel *channel;
+	struct onchain_signing_info *info;
+	/* Non-NULL for initial HTLC spend; NULL for RBF refresh */
+	struct htlc_spend_init_req *init_req;
+	/* Non-NULL for RBF refresh; NULL for initial HTLC spend */
+	struct outgoing_tx *otx;
+	struct bitcoin_outpoint *utxos;
+	u64 *reserve_gens;
+	u32 *reserve_blocks;
+	bool utxos_released;
+};
+
+static bool htlc_mingle_owns_utxo(struct wallet *w,
+				  const struct htlc_mingle_req *mreq,
+				  const struct bitcoin_outpoint *outpoint)
+{
+	if (!mreq || mreq->utxos_released)
+		return false;
+	for (size_t i = 0; i < tal_count(mreq->utxos); i++) {
+		if (bitcoin_outpoint_eq(&mreq->utxos[i], outpoint)
+		    && wallet_utxo_reserve_gen(w, outpoint)
+		       == mreq->reserve_gens[i])
+			return true;
+	}
+	return false;
 }
 
 static bool htlc_tx_fee_inputs_usable(struct wallet *w,
 				      const struct bitcoin_tx *tx,
+				      const struct htlc_mingle_req *mreq,
 				      u32 current_height)
 {
 	if (!tx->psbt || tx->psbt->num_inputs <= 1)
@@ -1175,7 +1272,8 @@ static bool htlc_tx_fee_inputs_usable(struct wallet *w,
 		wally_psbt_input_get_outpoint(&tx->psbt->inputs[i], &outpoint);
 		u = wallet_utxo_get(tmpctx, w, &outpoint);
 		if (!u || u->spendheight || u->status == OUTPUT_STATE_SPENT
-		    || utxo_is_reserved(u, current_height)
+		    || (utxo_is_reserved(u, current_height)
+			&& !htlc_mingle_owns_utxo(w, mreq, &outpoint))
 		    || !u->blockheight
 		    || utxo_is_csv_locked(u, current_height)
 		    || utxo_is_immature(chainparams, u, current_height))
@@ -1184,26 +1282,191 @@ static bool htlc_tx_fee_inputs_usable(struct wallet *w,
 	return true;
 }
 
-static bool consider_onchain_htlc_tx_rebroadcast(struct channel *channel,
-						 const struct bitcoin_tx **tx,
-						 struct onchain_signing_info *info)
+static enum refresh_result
+consider_onchain_htlc_tx_rebroadcast(struct channel *channel,
+				     struct outgoing_tx *otx,
+				     struct onchain_signing_info *info);
+
+static void htlc_mingle_release_utxos(struct htlc_mingle_req *mreq)
+{
+	struct lightningd *ld = mreq->channel->peer->ld;
+	u32 height;
+	bool outer_tx;
+
+	if (mreq->utxos_released)
+		return;
+	mreq->utxos_released = true;
+
+	if (!ld->wallet || !ld->wallet->db || tal_count(mreq->utxos) == 0)
+		return;
+
+	outer_tx = db_in_transaction(ld->wallet->db);
+	if (!outer_tx)
+		db_begin_transaction(ld->wallet->db);
+
+	height = get_block_height(ld->topology);
+	for (size_t i = 0; i < tal_count(mreq->utxos); i++) {
+		struct utxo *u = wallet_utxo_get(tmpctx, ld->wallet,
+						 &mreq->utxos[i]);
+		if (u && !u->spendheight
+		    && u->status == OUTPUT_STATE_RESERVED
+		    && wallet_utxo_reserve_gen(ld->wallet, &mreq->utxos[i])
+		       == mreq->reserve_gens[i])
+			wallet_unreserve_utxo(ld->wallet, u, height,
+					      mreq->reserve_blocks[i]);
+	}
+
+	if (!outer_tx)
+		db_commit_transaction(ld->wallet->db);
+}
+
+static void destroy_htlc_mingle_req(struct htlc_mingle_req *mreq)
+{
+	htlc_mingle_release_utxos(mreq);
+	if (!mreq->init_req && mreq->info->rbf_in_flight == mreq)
+		mreq->info->rbf_in_flight = NULL;
+}
+
+static bool htlc_mingle_utxos_still_ours(struct wallet *w,
+					 const struct htlc_mingle_req *mreq,
+					 u32 height)
+{
+	for (size_t i = 0; i < tal_count(mreq->utxos); i++) {
+		struct utxo *u = wallet_utxo_get(tmpctx, w, &mreq->utxos[i]);
+		if (!u || u->spendheight || u->status == OUTPUT_STATE_SPENT
+		    || utxo_is_csv_locked(u, height)
+		    || utxo_is_immature(chainparams, u, height)
+		    || !utxo_is_reserved(u, height)
+		    || wallet_utxo_reserve_gen(w, &mreq->utxos[i])
+		       != mreq->reserve_gens[i])
+			return false;
+	}
+	return true;
+}
+
+static void htlc_spend_init_finish(struct htlc_spend_init_req *req,
+				   struct bitcoin_tx *mingled_tx)
+{
+	struct channel *channel = req->channel;
+	struct onchain_signing_info *info = req->info;
+	u8 *msg;
+
+	if (!info->spent) {
+		if (mingled_tx) {
+			tal_free(req->tx);
+			req->tx = tal_steal(req, mingled_tx);
+		}
+
+		log_debug(channel->log, "Broadcast for onchaind tx %s",
+			  fmt_bitcoin_tx(tmpctx, req->tx));
+		broadcast_tx(channel, channel->peer->ld->topology,
+			     channel, take(req->tx), NULL, false,
+			     info->minblock, NULL,
+			     consider_onchain_htlc_tx_rebroadcast, take(info));
+	}
+
+	msg = towire_onchaind_spend_created(NULL, true, req->welements);
+	subd_send_msg(channel->owner, take(msg));
+	tal_free(req);
+}
+
+static void htlc_mingle_signed(const u8 *msg, struct htlc_mingle_req *mreq)
+{
+	struct channel *channel = mreq->channel;
+	struct lightningd *ld = channel->peer->ld;
+	struct htlc_spend_init_req *init_req = mreq->init_req;
+	struct outgoing_tx *otx = mreq->otx;
+	const struct bitcoin_tx *cur_tx = init_req ? init_req->tx : otx->tx;
+	struct wally_psbt *psbt;
+	struct bitcoin_tx *newtx;
+	struct bitcoin_txid oldtxid, newtxid;
+	struct amount_sat oldfee, newfee;
+	u32 height = get_block_height(ld->topology);
+
+	if (!fromwire_hsmd_sign_htlc_tx_mingle_reply(tmpctx, msg, &psbt))
+		fatal("Reading sign_htlc_tx_mingle_reply: %s",
+		      tal_hex(tmpctx, msg));
+
+	if (mreq->info->spent
+	    || (otx && outgoing_tx_confirmed(ld->topology, otx))) {
+		tal_free(mreq);
+		if (init_req)
+			htlc_spend_init_finish(init_req, NULL);
+		return;
+	}
+
+	if (!htlc_mingle_utxos_still_ours(ld->wallet, mreq, height)) {
+		log_debug(channel->log,
+			  "HTLC tx mingle UTXOs changed while signing; skipping");
+		tal_free(mreq);
+		if (init_req)
+			htlc_spend_init_finish(init_req, NULL);
+		return;
+	}
+
+	if (!psbt_finalize(psbt))
+		fatal("Non-final PSBT from hsm: %s",
+		      fmt_wally_psbt(tmpctx, psbt));
+
+	/* Release temporary in-flight reservations so future RBF ticks can
+	 * reuse these UTXOs via wallet_utxo_boost(). */
+	htlc_mingle_release_utxos(mreq);
+
+	newtx = tal(tmpctx, struct bitcoin_tx);
+	newtx->chainparams = chainparams;
+	memcpy(newtx->output_asset, cur_tx->output_asset,
+	       sizeof(newtx->output_asset));
+	newtx->wtx = psbt_final_tx(newtx, psbt);
+	assert(newtx->wtx);
+	newtx->psbt = tal_steal(newtx, psbt);
+
+	bitcoin_txid(cur_tx, &oldtxid);
+	bitcoin_txid(newtx, &newtxid);
+
+	oldfee = bitcoin_tx_compute_fee(cur_tx);
+	newfee = bitcoin_tx_compute_fee(newtx);
+
+	/* Don't spam the logs! */
+	log_(channel->log,
+	     amount_sat_less_eq(newfee, oldfee) ? LOG_DBG : LOG_INFORM,
+	     NULL, false,
+	     "RBF HTLC txid %s (fee %s) with txid %s (fee %s)",
+	     fmt_bitcoin_txid(tmpctx, &oldtxid),
+	     fmt_amount_sat(tmpctx, oldfee),
+	     fmt_bitcoin_txid(tmpctx, &newtxid),
+	     fmt_amount_sat(tmpctx, newfee));
+
+	tal_free(mreq);
+	if (init_req)
+		htlc_spend_init_finish(init_req, newtx);
+	else
+		outgoing_tx_replace(otx, take(newtx));
+}
+
+/* Returns true if an async sign_htlc_tx_mingle request was started. */
+static bool htlc_mingle_start(const tal_t *ctx,
+			      struct channel *channel,
+			      const struct bitcoin_tx *cur_tx,
+			      struct onchain_signing_info *info,
+			      struct htlc_spend_init_req *init_req,
+			      struct outgoing_tx *otx)
 {
 	struct amount_sat change, excess;
 	struct utxo **utxos;
 	const struct hsm_utxo **hsm_utxos;
-	u32 feerate;
+	u32 feerate, height;
 	size_t weight;
 	struct bitcoin_tx *newtx;
 	size_t locktime;
-	struct bitcoin_txid oldtxid, newtxid;
 	struct wally_psbt *psbt;
 	const u8 *msg;
-	struct amount_sat oldfee, newfee;
+	struct amount_sat oldfee;
+	struct htlc_mingle_req *mreq;
 	struct lightningd *ld = channel->peer->ld;
 
 	/* We can't do much without anchor outputs (we could CPFP?) */
 	if (!channel_type_has_anchors(channel->type))
-		return true;
+		return false;
 
 	/* Note that we can have UTXOs taken from us if there are a lot of
 	 * closes going on, so we re-fetch them every time.  This is messy,
@@ -1219,12 +1482,13 @@ static bool consider_onchain_htlc_tx_rebroadcast(struct channel *channel,
 	/* We'll need this to regenerate PSBT */
 	if (wally_psbt_get_locktime(newtx->psbt, &locktime) != WALLY_OK) {
 		log_broken(channel->log, "Cannot get psbt locktime?!");
-		return true;
+		return false;
 	}
 
+	height = get_block_height(ld->topology);
 	utxos = wallet_utxo_boost(tmpctx,
 				  ld->wallet,
-				  get_block_height(ld->topology),
+				  height,
 				  AMOUNT_SAT(0),
 				  bitcoin_tx_compute_fee(newtx),
 				  feerate,
@@ -1244,7 +1508,7 @@ static bool consider_onchain_htlc_tx_rebroadcast(struct channel *channel,
 		if (tal_count(utxos) == 0) {
 			log_unusual(channel->log,
 				    "We want to bump HTLC fee, but no funds!");
-			return true;
+			return false;
 		}
 		/* At least we got something! */
 		log_unusual(channel->log,
@@ -1255,7 +1519,7 @@ static bool consider_onchain_htlc_tx_rebroadcast(struct channel *channel,
 	/* We were happy with feerate already (can't happen with zero-fee
 	 * anchors!)? */
 	if (tal_count(utxos) == 0)
-		return true;
+		return false;
 
 	/* Maybe add change */
 	change = change_amount(excess, feerate, weight);
@@ -1279,16 +1543,44 @@ static bool consider_onchain_htlc_tx_rebroadcast(struct channel *channel,
 			    "Not spending %s in fees to get an HTLC worth %s!",
 			    fmt_amount_sat(tmpctx, psbt_compute_fee(psbt)),
 			    fmt_amount_sat(tmpctx, info->out_sats));
-		return true;
+		return false;
 	}
 
 	/* Skip re-signing if existing fee inputs are still usable and fee has
 	 * not increased over the current tx. */
-	oldfee = bitcoin_tx_compute_fee(*tx);
-	if (htlc_tx_fee_inputs_usable(ld->wallet, *tx,
-				      get_block_height(ld->topology))
+	oldfee = bitcoin_tx_compute_fee(cur_tx);
+	if (htlc_tx_fee_inputs_usable(ld->wallet, cur_tx, NULL, height)
 	    && amount_sat_less_eq(psbt_compute_fee(psbt), oldfee))
-		return true;
+		return false;
+
+	mreq = tal(ctx, struct htlc_mingle_req);
+	mreq->channel = channel;
+	mreq->info = info;
+	mreq->init_req = init_req;
+	mreq->otx = otx;
+	mreq->utxos = tal_arr(mreq, struct bitcoin_outpoint, 0);
+	mreq->reserve_gens = tal_arr(mreq, u64, 0);
+	mreq->reserve_blocks = tal_arr(mreq, u32, 0);
+	mreq->utxos_released = false;
+	if (!init_req)
+		info->rbf_in_flight = mreq;
+	tal_add_destructor(mreq, destroy_htlc_mingle_req);
+
+	/* Reserve fee UTXOs before sending async HSM request so concurrent
+	 * RPCs or sweeps cannot double-spend them while signing is in flight. */
+	for (size_t i = 0; i < tal_count(utxos); i++) {
+		if (!wallet_reserve_utxo(ld->wallet, utxos[i], height,
+					 HTLC_MINGLE_UTXO_RESERVE_BLOCKS)) {
+			tal_free(mreq);
+			return false;
+		}
+		tal_arr_expand(&mreq->utxos, utxos[i]->outpoint);
+		tal_arr_expand(&mreq->reserve_gens,
+			       wallet_utxo_reserve_gen(ld->wallet,
+						       &utxos[i]->outpoint));
+		tal_arr_expand(&mreq->reserve_blocks,
+			       (u32)HTLC_MINGLE_UTXO_RESERVE_BLOCKS);
+	}
 
 	/* Now, get HSM to sign off.  It learns each fee coin's asset from
 	 * the transaction that made it. */
@@ -1299,42 +1591,35 @@ static bool consider_onchain_htlc_tx_rebroadcast(struct channel *channel,
 					      channel->dbid,
 					      hsm_utxos,
 					      psbt);
-	msg = hsm_sync_req(tmpctx, ld, take(msg));
-	if (!fromwire_hsmd_sign_htlc_tx_mingle_reply(tmpctx, msg, &psbt))
-		fatal("Reading sign_htlc_tx_mingle_reply: %s",
-		      tal_hex(tmpctx, msg));
-
-	if (!psbt_finalize(psbt))
-		fatal("Non-final PSBT from hsm: %s",
-		      fmt_wally_psbt(tmpctx, psbt));
-
-	newtx = tal(tal_parent(*tx), struct bitcoin_tx);
-	newtx->chainparams = chainparams;
-	memcpy(newtx->output_asset, (*tx)->output_asset,
-	       sizeof(newtx->output_asset));
-	newtx->wtx = psbt_final_tx(newtx, psbt);
-	assert(newtx->wtx);
-	newtx->psbt = tal_steal(newtx, psbt);
-
-	bitcoin_txid(*tx, &oldtxid);
-	bitcoin_txid(newtx, &newtxid);
-
-	oldfee = bitcoin_tx_compute_fee(*tx);
-	newfee = bitcoin_tx_compute_fee(newtx);
-
-	/* Don't spam the logs! */
-	log_(channel->log,
-	     amount_sat_less_eq(newfee, oldfee) ? LOG_DBG : LOG_INFORM,
-	     NULL, false,
-	     "RBF HTLC txid %s (fee %s) with txid %s (fee %s)",
-	     fmt_bitcoin_txid(tmpctx, &oldtxid),
-	     fmt_amount_sat(tmpctx, oldfee),
-	     fmt_bitcoin_txid(tmpctx, &newtxid),
-	     fmt_amount_sat(tmpctx, newfee));
-
-	tal_free(*tx);
-	*tx = newtx;
+	hsm_req(mreq, ld, take(msg), htlc_mingle_signed, mreq);
 	return true;
+}
+
+static enum refresh_result
+consider_onchain_htlc_tx_rebroadcast(struct channel *channel,
+				     struct outgoing_tx *otx,
+				     struct onchain_signing_info *info)
+{
+	struct lightningd *ld = channel->peer->ld;
+	u32 height = get_block_height(ld->topology);
+	bool inputs_usable;
+
+	if (info->spent)
+		return REFRESH_DEFER;
+
+	inputs_usable = !(otx->tx->psbt && otx->tx->psbt->num_inputs > 1)
+		|| htlc_tx_fee_inputs_usable(ld->wallet, otx->tx,
+					     info->rbf_in_flight, height);
+
+	if (!info->rbf_in_flight)
+		htlc_mingle_start(info, channel, otx->tx, info, NULL, otx);
+
+	/* If this tx's wallet fee inputs are no longer usable (spent or
+	 * reserved by another op), defer sending it so it cannot conflict. */
+	if (!inputs_usable)
+		return REFRESH_DEFER;
+
+	return REFRESH_SEND;
 }
 
 /* We want to mine a success tx before they can timeout */
@@ -1374,6 +1659,51 @@ static u32 htlc_outgoing_incoming_deadline(const struct channel *channel, u64 ht
 	return hout->in->cltv_expiry - 6;
 }
 
+struct create_onchain_tx_req {
+	struct channel *channel;
+	struct onchain_signing_info *info;
+	struct bitcoin_tx *tx;
+	bool worthwhile;
+};
+
+static void create_onchain_tx_signed(const u8 *msg,
+				     struct create_onchain_tx_req *req)
+{
+	struct channel *channel = req->channel;
+	struct onchain_signing_info *info = req->info;
+	struct lightningd *ld = channel->peer->ld;
+	struct bitcoin_signature sig;
+	const struct onchain_witness_element **welements;
+	u8 **witness;
+
+	if (!fromwire_hsmd_sign_tx_reply(msg, &sig))
+		fatal("Reading sign_tx_reply: %s", tal_hex(tmpctx, msg));
+
+	witness = bitcoin_witness_sig_and_element(NULL, &sig, info->stack_elem,
+						  tal_bytelen(info->stack_elem),
+						  info->wscript);
+	welements = onchain_witness_sig_and_element(tmpctx, witness);
+	bitcoin_tx_input_set_witness(req->tx, 0, take(witness));
+
+	if (!info->spent) {
+		log_debug(channel->log, "Broadcast for onchaind tx %s%s",
+			  fmt_bitcoin_tx(tmpctx, req->tx),
+			  req->worthwhile ? "" : "(NOT WORTHWHILE, LOWBALL FEE!)");
+
+		/* We allow "excessive" fees, as we may be fighting with censors and
+		 * we'd rather spend fees than have our adversary win. */
+		broadcast_tx(channel, ld->topology,
+			     channel, take(req->tx), NULL, true, info->minblock,
+			     NULL, consider_onchain_rebroadcast, take(info));
+	}
+
+	subd_send_msg(channel->owner,
+		      take(towire_onchaind_spend_created(NULL,
+							 req->worthwhile,
+							 welements)));
+	tal_free(req);
+}
+
 /* Create the onchain tx and tell onchaind about it */
 static void create_onchain_tx(struct channel *channel,
 			      const struct bitcoin_outpoint *out,
@@ -1386,40 +1716,39 @@ static void create_onchain_tx(struct channel *channel,
 			      struct onchain_signing_info *info STEALS,
 			      const char *caller)
 {
+	struct create_onchain_tx_req *req;
 	struct bitcoin_tx *tx;
-	const struct onchain_witness_element **welements;
 	bool worthwhile;
 	struct lightningd *ld = channel->peer->ld;
 
 	/* Save these in case we need to RBF.  We could extract from
 	 * tx, but this is clearer and simpler. */
 	info->out = *out;
+	info->has_out = true;
 	info->out_sats = out_sats;
 	info->to_self_delay = to_self_delay;
 	info->locktime = locktime;
 	info->sign = sign;
-	info->broadcast_once = (get_block_height(ld->topology) + 1 >= info->minblock);
 
-	tx = onchaind_tx(tmpctx, channel, info, &info->fee, &worthwhile, &welements);
+	/* Build unsigned tx BEFORE allocating req on channel->owner, since
+	 * onchaind_tx_unsigned may fail via channel_internal_error (freeing
+	 * channel->owner). */
+	tx = onchaind_tx_unsigned(tmpctx, channel, info, &info->fee,
+				  &worthwhile);
 	if (!tx) {
 		tal_free(info);
 		return;
 	}
 
-	log_debug(channel->log, "Broadcast for onchaind tx %s%s",
-		  fmt_bitcoin_tx(tmpctx, tx),
-		  worthwhile ? "" : "(NOT WORTHWHILE, LOWBALL FEE!)");
+	/* Parent to channel->owner so onchaind death/restart cancels cleanly. */
+	req = tal(channel->owner, struct create_onchain_tx_req);
+	req->channel = channel;
+	req->info = tal_steal(req, info);
+	req->tx = tal_steal(req, tx);
+	req->worthwhile = worthwhile;
 
-	/* We allow "excessive" fees, as we may be fighting with censors and
-	 * we'd rather spend fees than have our adversary win. */
-	broadcast_tx(channel, ld->topology,
-		     channel, take(tx), NULL, true, info->minblock,
-		     NULL, consider_onchain_rebroadcast, take(info));
-
-	subd_send_msg(channel->owner,
-		      take(towire_onchaind_spend_created(NULL,
-							 worthwhile,
-							 welements)));
+	hsm_req(req, ld, take(info->sign(NULL, req->tx, info)),
+		create_onchain_tx_signed, req);
 }
 
 /* BOLT #5:
@@ -1578,19 +1907,55 @@ static void handle_onchaind_spend_fulfill(struct channel *channel,
 			  __func__);
 }
 
+static void htlc_spend_input0_signed(const u8 *msg,
+				     struct htlc_spend_init_req *req)
+{
+	struct channel *channel = req->channel;
+	struct onchain_signing_info *info = req->info;
+	struct bitcoin_signature sig;
+	u8 **witness;
+
+	if (!fromwire_hsmd_sign_tx_reply(msg, &sig))
+		fatal("Reading sign_tx_reply: %s", tal_hex(tmpctx, msg));
+
+	if (req->is_timeout)
+		witness = bitcoin_witness_htlc_timeout_tx(
+			NULL, &sig,
+			&info->u.htlc_timeout.remote_htlc_sig,
+			info->wscript);
+	else
+		witness = bitcoin_witness_htlc_success_tx(
+			NULL, &sig,
+			&info->u.htlc_success.remote_htlc_sig,
+			&info->u.htlc_success.preimage,
+			info->wscript);
+
+	req->welements = onchain_witness_htlc_tx(req, witness);
+	bitcoin_tx_input_set_witness(req->tx, 0, take(witness));
+
+	info->raw_htlc_tx = clone_bitcoin_tx(info, req->tx);
+
+	if (info->spent) {
+		htlc_spend_init_finish(req, NULL);
+		return;
+	}
+
+	/* Immediately consider RBF/fee-mingle asynchronously. */
+	if (!htlc_mingle_start(req, channel, req->tx, info, req, NULL))
+		htlc_spend_init_finish(req, NULL);
+}
+
 static void handle_onchaind_spend_htlc_success(struct channel *channel,
 					       const u8 *msg)
 {
 	struct lightningd *ld = channel->peer->ld;
 	struct onchain_signing_info *info;
+	struct htlc_spend_init_req *req;
 	struct bitcoin_outpoint out;
 	struct amount_sat out_sats, fee;
 	u64 htlc_id;
 	u8 *htlc_wscript;
 	struct bitcoin_tx *tx;
-	u8 **witness;
-	struct bitcoin_signature sig;
-	const struct onchain_witness_element **welements;
 	const bool option_anchor_outputs = channel_has(channel, OPT_ANCHOR_OUTPUTS_DEPRECATED);
 	const bool option_anchors_zero_fee_htlc_tx = channel_has(channel, OPT_ANCHORS_ZERO_FEE_HTLC_TX);
 
@@ -1627,36 +1992,20 @@ static void handle_onchaind_spend_htlc_success(struct channel *channel,
 	/* FIXME: tell onchaind if HTLC is too small for current
 	 * feerate! */
 	info->deadline_block = htlc_incoming_deadline(channel, htlc_id);
-
-	/* Now sign, and set witness */
-	msg = hsm_sync_req(tmpctx, ld, take(sign_htlc_success(NULL, tx, info)));
-	if (!fromwire_hsmd_sign_tx_reply(msg, &sig))
-		fatal("Reading sign_tx_reply: %s", tal_hex(tmpctx, msg));
-
-	witness = bitcoin_witness_htlc_success_tx(NULL, &sig,
-						  &info->u.htlc_success.remote_htlc_sig,
-						  &info->u.htlc_success.preimage,
-						  info->wscript);
-	welements = onchain_witness_htlc_tx(tmpctx, witness);
-	bitcoin_tx_input_set_witness(tx, 0, take(witness));
-
-	info->raw_htlc_tx = clone_bitcoin_tx(info, tx);
+	info->out = out;
+	info->has_out = true;
 	info->out_sats = out_sats;
 
-	/* Immediately consider RBF. */
-	consider_onchain_htlc_tx_rebroadcast(channel,
-					     cast_const2(const struct bitcoin_tx **, &tx),
-					     info);
+	req = tal(channel->owner, struct htlc_spend_init_req);
+	req->channel = channel;
+	req->info = tal_steal(req, info);
+	req->tx = tal_steal(req, tx);
+	req->welements = NULL;
+	req->is_timeout = false;
 
-	log_debug(channel->log, "Broadcast for onchaind tx %s",
-		  fmt_bitcoin_tx(tmpctx, tx));
-	broadcast_tx(channel, channel->peer->ld->topology,
-		     channel, take(tx), NULL, false,
-		     info->minblock, NULL,
-		     consider_onchain_htlc_tx_rebroadcast, take(info));
-
-	msg = towire_onchaind_spend_created(NULL, true, welements);
-	subd_send_msg(channel->owner, take(msg));
+	/* Now sign input 0 asynchronously. */
+	hsm_req(req, ld, take(sign_htlc_success(NULL, req->tx, info)),
+		htlc_spend_input0_signed, req);
 }
 
 static void handle_onchaind_spend_htlc_timeout(struct channel *channel,
@@ -1664,15 +2013,13 @@ static void handle_onchaind_spend_htlc_timeout(struct channel *channel,
 {
 	struct lightningd *ld = channel->peer->ld;
 	struct onchain_signing_info *info;
+	struct htlc_spend_init_req *req;
 	struct bitcoin_outpoint out;
 	struct amount_sat out_sats, fee;
 	u64 htlc_id;
 	u32 cltv_expiry;
 	u8 *htlc_wscript;
 	struct bitcoin_tx *tx;
-	u8 **witness;
-	struct bitcoin_signature sig;
-	const struct onchain_witness_element **welements;
 	const bool option_anchor_outputs = channel_has(channel, OPT_ANCHOR_OUTPUTS_DEPRECATED);
 	const bool option_anchors_zero_fee_htlc_tx = channel_has(channel, OPT_ANCHORS_ZERO_FEE_HTLC_TX);
 
@@ -1711,35 +2058,20 @@ static void handle_onchaind_spend_htlc_timeout(struct channel *channel,
 
 	/* nLocktime: we have to be *after* that block! */
 	info->minblock = cltv_expiry + 1;
-
-	/* Now sign, and set witness */
-	msg = hsm_sync_req(tmpctx, ld, take(sign_htlc_timeout(NULL, tx, info)));
-	if (!fromwire_hsmd_sign_tx_reply(msg, &sig))
-		fatal("Reading sign_tx_reply: %s", tal_hex(tmpctx, msg));
-
-	witness = bitcoin_witness_htlc_timeout_tx(NULL, &sig,
-						  &info->u.htlc_timeout.remote_htlc_sig,
-						  info->wscript);
-	welements = onchain_witness_htlc_tx(tmpctx, witness);
-	bitcoin_tx_input_set_witness(tx, 0, take(witness));
-
-	info->raw_htlc_tx = clone_bitcoin_tx(info, tx);
+	info->out = out;
+	info->has_out = true;
 	info->out_sats = out_sats;
 
-	/* Immediately consider RBF. */
-	consider_onchain_htlc_tx_rebroadcast(channel,
-					     cast_const2(const struct bitcoin_tx **, &tx),
-					     info);
+	req = tal(channel->owner, struct htlc_spend_init_req);
+	req->channel = channel;
+	req->info = tal_steal(req, info);
+	req->tx = tal_steal(req, tx);
+	req->welements = NULL;
+	req->is_timeout = true;
 
-	log_debug(channel->log, "Broadcast for onchaind tx %s",
-		  fmt_bitcoin_tx(tmpctx, tx));
-	broadcast_tx(channel, channel->peer->ld->topology,
-		     channel, take(tx), NULL, false,
-		     info->minblock, NULL,
-		     consider_onchain_htlc_tx_rebroadcast, take(info));
-
-	msg = towire_onchaind_spend_created(NULL, true, welements);
-	subd_send_msg(channel->owner, take(msg));
+	/* Now sign input 0 asynchronously. */
+	hsm_req(req, ld, take(sign_htlc_timeout(NULL, req->tx, info)),
+		htlc_spend_input0_signed, req);
 }
 
 static void handle_onchaind_spend_htlc_expired(struct channel *channel,
@@ -1800,6 +2132,8 @@ static void handle_onchaind_spend_htlc_expired(struct channel *channel,
  * node accepts the channel's asset for fees, and from another input when it
  * does not.  Every spend is rebuilt and signed again at each block until
  * mined, at the feerate its deadline then calls for. */
+struct tcov_build_req;
+
 struct tcov_spend {
 	struct channel *channel;
 	enum tcov_spend_signer signer;
@@ -1821,8 +2155,17 @@ struct tcov_spend {
 	u8 fee_asset[33];
 	struct bitcoin_outpoint *coins;
 	u64 *coin_reserve_gens;
+	u32 *coin_reserve_blocks;
+	/* Superseded RBF fee coins kept reserved until the output is spent */
+	struct bitcoin_outpoint *superseded_coins;
+	u64 *superseded_reserve_gens;
+	u32 *superseded_reserve_blocks;
 	/* The output is spent on chain, by this spend or by the peer. */
 	bool spent;
+	/* True once owned by broadcast_tx() */
+	bool broadcasting;
+	/* Active async build/sign request, if any */
+	struct tcov_build_req *in_flight_req;
 	/* SEQUENTIA: the output's asset, or NULL: the channel's.  A channel
 	 * of several assets settles an HTLC in its lane's
 	 * (lightningd/sym_lanes.h). */
@@ -1845,8 +2188,11 @@ struct tcov_spend {
  * channel is forgotten. */
 static struct tcov_spend **tcov_spends;
 
+static void tcov_release_coins(struct tcov_spend *ts);
+
 static void destroy_tcov_spend(struct tcov_spend *ts)
 {
+	tcov_release_coins(ts);
 	for (size_t i = 0; i < tal_count(tcov_spends); i++) {
 		if (tcov_spends[i] == ts) {
 			tal_arr_remove(&tcov_spends, i);
@@ -1864,22 +2210,92 @@ static void tcov_spend_track(struct tcov_spend *ts)
 	tal_add_destructor(ts, destroy_tcov_spend);
 }
 
+static void tcov_unreserve_coin(struct lightningd *ld,
+				const struct bitcoin_outpoint *op,
+				u64 reserve_gen,
+				u32 reserve_blocks)
+{
+	struct utxo *u = wallet_utxo_get(tmpctx, ld->wallet, op);
+
+	if (reserve_blocks == 0)
+		return;
+	if (u && !u->spendheight && u->status == OUTPUT_STATE_RESERVED
+	    && wallet_utxo_reserve_gen(ld->wallet, op) == reserve_gen)
+		wallet_unreserve_utxo(ld->wallet, u,
+				      get_block_height(ld->topology),
+				      reserve_blocks);
+}
+
 /* The fee coins a spend that will never be mined reserved are free again,
  * for the next spend that needs one.  (If it was mined, they are spent.) */
 static void tcov_release_coins(struct tcov_spend *ts)
 {
 	struct lightningd *ld = ts->channel->peer->ld;
+	bool outer_tx;
 
-	for (size_t i = 0; i < tal_count(ts->coins); i++) {
-		struct utxo *u = wallet_utxo_get(tmpctx, ld->wallet,
-						 &ts->coins[i]);
-		if (u && u->status == OUTPUT_STATE_RESERVED)
-			wallet_unreserve_utxo(ld->wallet, u,
-					      get_block_height(ld->topology),
-					      u->reserved_til);
+	if (tal_count(ts->coins) == 0 && tal_count(ts->superseded_coins) == 0)
+		return;
+
+	if (ld->wallet && ld->wallet->db) {
+		outer_tx = db_in_transaction(ld->wallet->db);
+		if (!outer_tx)
+			db_begin_transaction(ld->wallet->db);
+		for (size_t i = 0; i < tal_count(ts->coins); i++) {
+			if (ts->coin_reserve_gens && ts->coin_reserve_blocks)
+				tcov_unreserve_coin(ld, &ts->coins[i],
+						    ts->coin_reserve_gens[i],
+						    ts->coin_reserve_blocks[i]);
+		}
+		for (size_t i = 0; i < tal_count(ts->superseded_coins); i++) {
+			if (ts->superseded_reserve_gens
+			    && ts->superseded_reserve_blocks)
+				tcov_unreserve_coin(ld, &ts->superseded_coins[i],
+						    ts->superseded_reserve_gens[i],
+						    ts->superseded_reserve_blocks[i]);
+		}
+		if (!outer_tx)
+			db_commit_transaction(ld->wallet->db);
 	}
 	ts->coins = tal_free(ts->coins);
 	ts->coin_reserve_gens = tal_free(ts->coin_reserve_gens);
+	ts->coin_reserve_blocks = tal_free(ts->coin_reserve_blocks);
+	ts->superseded_coins = tal_free(ts->superseded_coins);
+	ts->superseded_reserve_gens = tal_free(ts->superseded_reserve_gens);
+	ts->superseded_reserve_blocks = tal_free(ts->superseded_reserve_blocks);
+}
+
+static void tcov_supersede(struct channel *channel,
+			   const struct bitcoin_outpoint *out)
+{
+	for (size_t i = tal_count(tcov_spends); i-- > 0; ) {
+		struct tcov_spend *old = tcov_spends[i];
+
+		if (old->channel != channel || old->spent
+		    || !bitcoin_outpoint_eq(&old->out, out))
+			continue;
+		log_debug(channel->log, "tcov spend of %s: superseded",
+			  fmt_bitcoin_outpoint(tmpctx, &old->out));
+		old->spent = true;
+		tal_free(old->in_flight_req);
+		tcov_release_coins(old);
+		if (!old->broadcasting)
+			tal_free(old);
+	}
+}
+
+static void tcov_cancel_channel(struct channel *channel)
+{
+	for (size_t i = tal_count(tcov_spends); i-- > 0; ) {
+		struct tcov_spend *ts = tcov_spends[i];
+
+		if (ts->channel != channel || ts->spent)
+			continue;
+		ts->spent = true;
+		tal_free(ts->in_flight_req);
+		tcov_release_coins(ts);
+		if (!ts->broadcasting)
+			tal_free(ts);
+	}
 }
 
 static bool tcov_seen_spent(const struct channel *channel,
@@ -1901,13 +2317,18 @@ static void tcov_note_spent(struct channel *channel,
 {
 	bool ours = false;
 
-	for (size_t i = 0; i < tal_count(tcov_spends); i++) {
-		if (tcov_spends[i]->channel == channel
-		    && bitcoin_outpoint_eq(&tcov_spends[i]->out, out)) {
+	for (size_t i = tal_count(tcov_spends); i-- > 0; ) {
+		struct tcov_spend *ts = tcov_spends[i];
+
+		if (ts->channel == channel
+		    && bitcoin_outpoint_eq(&ts->out, out)) {
 			ours = true;
-			if (!tcov_spends[i]->spent) {
-				tcov_spends[i]->spent = true;
-				tcov_release_coins(tcov_spends[i]);
+			if (!ts->spent) {
+				ts->spent = true;
+				tal_free(ts->in_flight_req);
+				tcov_release_coins(ts);
+				if (!ts->broadcasting)
+					tal_free(ts);
 			}
 		}
 	}
@@ -1922,50 +2343,38 @@ static void tcov_note_spent(struct channel *channel,
 	}
 }
 
-/* The input 0 signature, from hsmd. */
-static bool tcov_sign_input0(const struct tcov_spend *ts,
-			     struct bitcoin_tx *tx,
-			     struct bip340sig *sig)
+/* Wire request for input 0's signature, from hsmd. */
+static u8 *tcov_sign_input0_msg(const struct tcov_spend *ts,
+				struct bitcoin_tx *tx)
 {
-	struct lightningd *ld = ts->channel->peer->ld;
 	const struct node_id *id = &ts->channel->peer->id;
 	u64 dbid = ts->channel->dbid;
-	const u8 *msg;
 
 	switch (ts->signer) {
 	case TCOV_SIGN_DELAYED:
-		msg = towire_hsmd_sign_tcov_delayed_to_us(NULL, ts->commit_num,
-							  tx, 0, ts->leaf,
-							  id, dbid);
-		break;
+		return towire_hsmd_sign_tcov_delayed_to_us(NULL, ts->commit_num,
+							   tx, 0, ts->leaf,
+							   id, dbid);
 	case TCOV_SIGN_LOCAL_HTLC:
-		msg = towire_hsmd_sign_tcov_local_htlc(NULL, ts->commit_num,
-						       tx, 0, ts->leaf,
-						       id, dbid);
-		break;
+		return towire_hsmd_sign_tcov_local_htlc(NULL, ts->commit_num,
+							tx, 0, ts->leaf,
+							id, dbid);
 	case TCOV_SIGN_REMOTE_HTLC:
-		msg = towire_hsmd_sign_tcov_remote_htlc_to_us(NULL,
-							      ts->remote_point,
-							      tx, 0, ts->leaf,
-							      id, dbid);
-		break;
+		return towire_hsmd_sign_tcov_remote_htlc_to_us(NULL,
+							       ts->remote_point,
+							       tx, 0, ts->leaf,
+							       id, dbid);
 	case TCOV_SIGN_PENALTY:
-		msg = towire_hsmd_sign_tcov_penalty(NULL, ts->revocation_secret,
-						    tx, 0, &ts->merkle_root,
-						    id, dbid);
-		break;
+		return towire_hsmd_sign_tcov_penalty(NULL, ts->revocation_secret,
+						     tx, 0, &ts->merkle_root,
+						     id, dbid);
 	case TCOV_SIGN_PAYMENT:
-		msg = towire_hsmd_sign_tcov_payment_to_us(NULL, tx, 0,
-							  ts->leaf, id, dbid);
-		break;
+		return towire_hsmd_sign_tcov_payment_to_us(NULL, tx, 0,
+							   ts->leaf, id, dbid);
 	case TCOV_SIGN_SYM_HTLC:
-		msg = towire_hsmd_sign_sym_htlc(NULL, tx, 0, ts->leaf, id, dbid);
-		break;
-	default:
-		return false;
+		return towire_hsmd_sign_sym_htlc(NULL, tx, 0, ts->leaf, id, dbid);
 	}
-	msg = hsm_sync_req(tmpctx, ld, take(msg));
-	return fromwire_hsmd_sign_tcov_reply(msg, sig);
+	return NULL;
 }
 
 /* SEQUENTIA: a credit claim's: <note sig> <credit, 8 LE> <preimage>
@@ -2156,32 +2565,53 @@ static int cmp_utxo_amount_desc(struct utxo *const *a, struct utxo *const *b,
 	return 0;
 }
 
+static void tcov_renew_coin_list(struct lightningd *ld,
+				 struct bitcoin_outpoint *coins,
+				 u64 *reserve_gens,
+				 u32 *reserve_blocks,
+				 u32 height,
+				 u32 target_til)
+{
+	if (!reserve_gens || !reserve_blocks)
+		return;
+
+	for (size_t i = 0; i < tal_count(coins); i++) {
+		struct utxo *u = wallet_utxo_get(tmpctx, ld->wallet, &coins[i]);
+		if (!u || u->spendheight || u->status == OUTPUT_STATE_SPENT)
+			continue;
+		if (!utxo_is_reserved(u, height)) {
+			u32 added = target_til - height;
+			if (wallet_reserve_utxo(ld->wallet, u, height, added)) {
+				reserve_gens[i] =
+					wallet_utxo_reserve_gen(ld->wallet,
+								&coins[i]);
+				reserve_blocks[i] = added;
+			}
+		} else if (wallet_utxo_reserve_gen(ld->wallet, &coins[i])
+			   == reserve_gens[i]
+			   && u->reserved_til < target_til) {
+			u32 added = target_til - u->reserved_til;
+			if (wallet_reserve_utxo(ld->wallet, u, height, added)) {
+				u32 old_b = reserve_blocks[i];
+				reserve_blocks[i]
+					= (added > UINT32_MAX - old_b)
+					? UINT32_MAX : old_b + added;
+			}
+		}
+	}
+}
+
 static void tcov_renew_coin_reservations(struct lightningd *ld,
 					 struct tcov_spend *ts,
 					 u32 height)
 {
-	u32 target_til = (ts->minblock > height ? ts->minblock : height) + 12;
+	u32 target_til = (ts->minblock > height ? ts->minblock : height) + 72;
 
-	for (size_t i = 0; i < tal_count(ts->coins); i++) {
-		struct utxo *u = wallet_utxo_get(tmpctx, ld->wallet,
-						 &ts->coins[i]);
-		if (!u || u->spendheight || u->status == OUTPUT_STATE_SPENT)
-			continue;
-		if (u->status != OUTPUT_STATE_RESERVED
-		    || u->reserved_til < height) {
-			wallet_reserve_utxo(ld->wallet, u, height,
-					    target_til - height);
-			ts->coin_reserve_gens[i] =
-				wallet_utxo_reserve_gen(ld->wallet,
-							&ts->coins[i]);
-		} else if (u->reserved_til < target_til) {
-			wallet_reserve_utxo(ld->wallet, u, height,
-					    target_til - u->reserved_til);
-			ts->coin_reserve_gens[i] =
-				wallet_utxo_reserve_gen(ld->wallet,
-							&ts->coins[i]);
-		}
-	}
+	tcov_renew_coin_list(ld, ts->coins, ts->coin_reserve_gens,
+			     ts->coin_reserve_blocks, height, target_til);
+	tcov_renew_coin_list(ld, ts->superseded_coins,
+			     ts->superseded_reserve_gens,
+			     ts->superseded_reserve_blocks, height, target_til);
 }
 
 static bool tcov_coins_still_usable(struct wallet *w,
@@ -2203,13 +2633,337 @@ static bool tcov_coins_still_usable(struct wallet *w,
 	return true;
 }
 
-/* Build and sign the spend at @feerate (reference atoms per kw).  NULL if
- * it cannot be paid for now, or if @only_if_fee_higher and the fee did not
- * increase over the existing spend. */
-static struct bitcoin_tx *tcov_build(const tal_t *ctx,
-				     struct tcov_spend *ts,
-				     u32 feerate,
-				     bool only_if_fee_higher)
+struct tcov_build_req {
+	struct tcov_spend *ts;
+	/* Non-NULL for RBF refresh, NULL for initial spend */
+	struct outgoing_tx *otx;
+	struct wally_psbt *psbt;
+	struct amount_sat fee;
+	u32 feerate;
+	u8 fee_asset[33];
+	const u8 *chan_asset;
+	struct bitcoin_outpoint *coins;
+	u64 *reserve_gens;
+	u32 *reserve_blocks;
+	bool coins_committed;
+};
+
+static enum refresh_result tcov_rebroadcast(struct channel *channel,
+					    struct outgoing_tx *otx,
+					    struct tcov_spend *ts);
+static void tcov_retry(struct tcov_spend *ts);
+
+static void tcov_schedule_retry(struct tcov_spend *ts)
+{
+	struct lightningd *ld = ts->channel->peer->ld;
+
+	if (ts->spent || ts->broadcasting)
+		return;
+	notleak(new_reltimer(ld->timers, ts, time_from_sec(10),
+			     tcov_retry, ts));
+}
+
+static void destroy_tcov_build_req(struct tcov_build_req *req)
+{
+	struct tcov_spend *ts = req->ts;
+	struct lightningd *ld = ts->channel->peer->ld;
+
+	if (!req->coins_committed && tal_count(req->coins) > 0
+	    && ld->wallet && ld->wallet->db) {
+		bool outer_tx = db_in_transaction(ld->wallet->db);
+		if (!outer_tx)
+			db_begin_transaction(ld->wallet->db);
+		for (size_t i = 0; i < tal_count(req->coins); i++) {
+			if (req->reserve_blocks[i] > 0)
+				tcov_unreserve_coin(ld, &req->coins[i],
+						    req->reserve_gens[i],
+						    req->reserve_blocks[i]);
+		}
+		if (!outer_tx)
+			db_commit_transaction(ld->wallet->db);
+	}
+	if (ts && ts->in_flight_req == req)
+		ts->in_flight_req = NULL;
+}
+
+static struct utxo **tcov_req_fetch_coins(const tal_t *ctx,
+					  struct wallet *w,
+					  const struct tcov_build_req *req,
+					  u32 height)
+{
+	struct utxo **utxos = tal_arr(ctx, struct utxo *, tal_count(req->coins));
+
+	for (size_t i = 0; i < tal_count(req->coins); i++) {
+		struct utxo *u = wallet_utxo_get(utxos, w, &req->coins[i]);
+		if (!u || u->spendheight || u->status == OUTPUT_STATE_SPENT
+		    || !u->blockheight || u->close_info
+		    || utxo_is_csv_locked(u, height)
+		    || utxo_is_immature(chainparams, u, height)
+		    || !utxo_is_reserved(u, height)
+		    || wallet_utxo_reserve_gen(w, &req->coins[i])
+		       != req->reserve_gens[i])
+			return tal_free(utxos);
+		utxos[i] = u;
+	}
+	return utxos;
+}
+
+static void tcov_finalize_and_broadcast(struct tcov_build_req *req,
+					struct wally_psbt *psbt)
+{
+	struct tcov_spend *ts = req->ts;
+	struct channel *channel = ts->channel;
+	struct lightningd *ld = channel->peer->ld;
+	struct outgoing_tx *otx = req->otx;
+	struct bitcoin_tx *tx;
+	struct amount_sat oldfee = ts->fee;
+	struct bitcoin_txid oldtxid, newtxid;
+	u32 height = get_block_height(ld->topology);
+
+	if (ts->spent
+	    || (otx && outgoing_tx_confirmed(ld->topology, otx))) {
+		tal_free(req);
+		if (!otx && ts->spent && !ts->broadcasting)
+			tal_free(ts);
+		return;
+	}
+
+	if (tal_count(req->coins) > 0
+	    && !tcov_req_fetch_coins(tmpctx, ld->wallet, req, height)) {
+		log_debug(channel->log,
+			  "tcov spend of %s: fee coins changed while signing",
+			  fmt_bitcoin_outpoint(tmpctx, &ts->out));
+		tal_free(req);
+		if (!otx)
+			tcov_schedule_retry(ts);
+		return;
+	}
+
+	if (!psbt_finalize(psbt)) {
+		log_broken(channel->log, "tcov spend: cannot finalize %s",
+			   fmt_wally_psbt(tmpctx, psbt));
+		tal_free(req);
+		if (!otx)
+			tcov_schedule_retry(ts);
+		return;
+	}
+
+	tx = tal(tmpctx, struct bitcoin_tx);
+	tx->chainparams = chainparams;
+	memcpy(tx->output_asset, req->chan_asset, sizeof(tx->output_asset));
+	tx->wtx = psbt_final_tx(tx, psbt);
+	if (!tx->wtx) {
+		tal_free(tx);
+		tal_free(req);
+		if (!otx)
+			tcov_schedule_retry(ts);
+		return;
+	}
+	tx->psbt = tal_steal(tx, psbt);
+
+	/* Transfer coin reservation ownership to ts, preserving any superseded
+	 * fee coins from prior RBF versions so tcov_release_coins releases them
+	 * once the output is spent. */
+	req->coins_committed = true;
+	ts->fee = req->fee;
+	memcpy(ts->fee_asset, req->fee_asset, sizeof(ts->fee_asset));
+	{
+		u32 *new_blocks = tal_arr(ts, u32, tal_count(req->coins));
+
+		for (size_t i = 0; i < tal_count(req->coins); i++) {
+			u32 b = req->reserve_blocks[i];
+			for (size_t j = 0; j < tal_count(ts->coins); j++) {
+				if (bitcoin_outpoint_eq(&ts->coins[j],
+							&req->coins[i])
+				    && ts->coin_reserve_gens
+				    && ts->coin_reserve_blocks
+				    && ts->coin_reserve_gens[j]
+				       == req->reserve_gens[i]) {
+					u32 old_b = ts->coin_reserve_blocks[j];
+					b = (b > UINT32_MAX - old_b)
+						? UINT32_MAX : b + old_b;
+					break;
+				}
+			}
+			new_blocks[i] = b;
+		}
+		for (size_t j = 0; j < tal_count(ts->coins); j++) {
+			bool kept = false;
+			for (size_t i = 0; i < tal_count(req->coins); i++) {
+				if (bitcoin_outpoint_eq(&ts->coins[j],
+							&req->coins[i])) {
+					kept = true;
+					break;
+				}
+			}
+			if (!kept && ts->coin_reserve_gens
+			    && ts->coin_reserve_blocks) {
+				if (!ts->superseded_coins) {
+					ts->superseded_coins
+						= tal_arr(ts, struct bitcoin_outpoint, 0);
+					ts->superseded_reserve_gens
+						= tal_arr(ts, u64, 0);
+					ts->superseded_reserve_blocks
+						= tal_arr(ts, u32, 0);
+				}
+				tal_arr_expand(&ts->superseded_coins,
+					       ts->coins[j]);
+				tal_arr_expand(&ts->superseded_reserve_gens,
+					       ts->coin_reserve_gens[j]);
+				tal_arr_expand(&ts->superseded_reserve_blocks,
+					       ts->coin_reserve_blocks[j]);
+			}
+		}
+		tal_free(ts->coins);
+		tal_free(ts->coin_reserve_gens);
+		tal_free(ts->coin_reserve_blocks);
+		ts->coins = tal_steal(ts, req->coins);
+		ts->coin_reserve_gens = tal_steal(ts, req->reserve_gens);
+		ts->coin_reserve_blocks = new_blocks;
+	}
+	log_debug(channel->log, "tcov spend of %s (%s): fee %s of asset %s at"
+		  " %u/kw, %zu fee coin(s)",
+		  fmt_bitcoin_outpoint(tmpctx, &ts->out),
+		  ts->credit_claim ? "credit claim"
+		  : ts->cov_program ? "by covenant" : "to our wallet",
+		  fmt_amount_sat(tmpctx, ts->fee),
+		  fmt_asset_id(tmpctx, ts->fee_asset),
+		  req->feerate, tal_count(ts->coins));
+
+	tal_free(req);
+	if (!otx) {
+		ts->broadcasting = true;
+		if (ts->credit_claim)
+			log_info(channel->log,
+				 "Claiming credit note %"PRIu64" from %s",
+				 ts->credit,
+				 fmt_bitcoin_outpoint(tmpctx, &ts->out));
+		else
+			log_debug(channel->log, "Broadcast for onchaind tx %s",
+				  fmt_bitcoin_tx(tmpctx, tx));
+		/* The outgoing tx owns the spend from here, and frees it. */
+		broadcast_tx(channel, ld->topology, channel, take(tx), NULL,
+			     false, ts->minblock, NULL, tcov_rebroadcast,
+			     take(ts));
+	} else {
+		bitcoin_txid(otx->tx, &oldtxid);
+		bitcoin_txid(tx, &newtxid);
+		log_(channel->log,
+		     LOG_INFORM, NULL, false,
+		     "RBF tcov spend %s (fee %s) with %s (fee %s of %s)",
+		     fmt_bitcoin_txid(tmpctx, &oldtxid),
+		     fmt_amount_sat(tmpctx, oldfee),
+		     fmt_bitcoin_txid(tmpctx, &newtxid),
+		     fmt_amount_sat(tmpctx, ts->fee),
+		     fmt_asset_id(tmpctx, ts->fee_asset));
+		outgoing_tx_replace(otx, take(tx));
+	}
+}
+
+static void tcov_mingle_signed(const u8 *msg, struct tcov_build_req *req)
+{
+	struct wally_psbt *psbt;
+
+	if (!fromwire_hsmd_sign_htlc_tx_mingle_reply(tmpctx, msg, &psbt))
+		fatal("Reading sign_htlc_tx_mingle_reply: %s",
+		      tal_hex(tmpctx, msg));
+
+	tcov_finalize_and_broadcast(req, psbt);
+}
+
+static void tcov_start_stage2(struct tcov_build_req *req)
+{
+	struct tcov_spend *ts = req->ts;
+	struct channel *channel = ts->channel;
+	struct lightningd *ld = channel->peer->ld;
+	struct utxo **utxos;
+	const struct hsm_utxo **hsm_utxos;
+	const u8 *msg;
+	u32 height;
+
+	if (tal_count(req->coins) == 0) {
+		tcov_finalize_and_broadcast(req, req->psbt);
+		return;
+	}
+
+	height = get_block_height(ld->topology);
+	utxos = tcov_req_fetch_coins(tmpctx, ld->wallet, req, height);
+	if (!utxos) {
+		bool is_init = (req->otx == NULL);
+
+		log_debug(channel->log,
+			  "tcov spend of %s: fee coins changed before mingle",
+			  fmt_bitcoin_outpoint(tmpctx, &ts->out));
+		tal_free(req);
+		if (is_init)
+			tcov_schedule_retry(ts);
+		return;
+	}
+
+	/* The signer learns each fee coin's asset from the
+	 * transaction that made it. */
+	wallet_psbt_add_prevtxs(ld->wallet, req->psbt, utxos);
+	hsm_utxos = utxos_to_hsm_utxos(tmpctx, utxos);
+	msg = towire_hsmd_sign_htlc_tx_mingle(NULL, &channel->peer->id,
+					      channel->dbid, hsm_utxos,
+					      req->psbt);
+	hsm_req(req, ld, take(msg), tcov_mingle_signed, req);
+}
+
+static void tcov_attach_input0_witness(struct tcov_build_req *req,
+				       const struct bip340sig *sig)
+{
+	u8 **wit = tcov_witness(tmpctx, req->ts, sig);
+	struct wally_tx_witness_stack *stack;
+
+	tal_wally_start();
+	wally_tx_witness_stack_init_alloc(tal_count(wit), &stack);
+	for (size_t i = 0; i < tal_count(wit); i++)
+		wally_tx_witness_stack_add(stack, wit[i],
+					   tal_bytelen(wit[i]));
+	wally_psbt_input_set_final_witness(&req->psbt->inputs[0], stack);
+	wally_tx_witness_stack_free(stack);
+	tal_wally_end(req->psbt);
+}
+
+static void tcov_input0_signed(const u8 *msg, struct tcov_build_req *req)
+{
+	struct tcov_spend *ts = req->ts;
+	struct channel *channel = ts->channel;
+	struct lightningd *ld = channel->peer->ld;
+	struct bip340sig sig;
+
+	if (ts->spent
+	    || (req->otx
+		&& outgoing_tx_confirmed(ld->topology, req->otx))) {
+		bool is_init = (req->otx == NULL);
+		tal_free(req);
+		if (is_init && ts->spent && !ts->broadcasting)
+			tal_free(ts);
+		return;
+	}
+
+	if (!fromwire_hsmd_sign_tcov_reply(msg, &sig)) {
+		bool is_init = (req->otx == NULL);
+
+		log_broken(channel->log, "tcov spend: hsmd did not sign %s",
+			   fmt_bitcoin_outpoint(tmpctx, &ts->out));
+		tal_free(req);
+		if (is_init)
+			tcov_schedule_retry(ts);
+		return;
+	}
+
+	tcov_attach_input0_witness(req, &sig);
+	tcov_start_stage2(req);
+}
+
+/* Build and asynchronously sign the spend at @feerate (reference atoms per kw).
+ * Reserves fee UTXOs before sending any hsm_req(). */
+static void tcov_build_start(struct tcov_spend *ts,
+			     struct outgoing_tx *otx,
+			     u32 feerate,
+			     bool only_if_fee_higher)
 {
 	struct channel *channel = ts->channel;
 	struct lightningd *ld = channel->peer->ld;
@@ -2221,15 +2975,19 @@ static struct bitcoin_tx *tcov_build(const tal_t *ctx,
 	const u8 *fee_asset = NULL;
 	struct amount_sat fee, change = AMOUNT_SAT(0), sum = AMOUNT_SAT(0);
 	struct bitcoin_tx *tx;
-	struct bip340sig sig;
-	const struct hsm_utxo **hsm_utxos;
-	const u8 *msg;
+	struct tcov_build_req *req;
+	u32 height, target_til;
 	u64 chan_rate = topo_asset_fee_rate(ld->topology, chan_asset);
+
+	if (ts->spent || ts->in_flight_req)
+		return;
 
 	wallet_spk = tcov_wallet_spk(tmpctx, channel, &ext);
 	if (!wallet_spk) {
 		log_broken(channel->log, "tcov spend: no wallet key");
-		return NULL;
+		if (!otx)
+			tcov_schedule_retry(ts);
+		return;
 	}
 	if (ts->credit_claim) {
 		/* Output 0 returns the remainder to the same script. */
@@ -2312,7 +3070,7 @@ static struct bitcoin_tx *tcov_build(const tal_t *ctx,
 		}
 	}
 	if (!fee_asset) {
-		u32 height = get_block_height(ld->topology);
+		height = get_block_height(ld->topology);
 
 		if (only_if_fee_higher
 		    && tal_count(ts->coins) > 0
@@ -2322,7 +3080,9 @@ static struct bitcoin_tx *tcov_build(const tal_t *ctx,
 			    " this node accepts for fees covers it; trying"
 			    " again",
 			    fmt_bitcoin_outpoint(tmpctx, &ts->out));
-		return NULL;
+		if (!otx)
+			tcov_schedule_retry(ts);
+		return;
 	}
 
 	/* Fewest coins: largest first, until the fee and a change output
@@ -2335,16 +3095,22 @@ static struct bitcoin_tx *tcov_build(const tal_t *ctx,
 		sum = AMOUNT_SAT(0);
 		for (size_t i = 0; i < tal_count(coins); i++) {
 			tal_arr_expand(&use, coins[i]);
-			if (!amount_sat_add(&sum, sum, coins[i]->amount))
-				return NULL;
+			if (!amount_sat_add(&sum, sum, coins[i]->amount)) {
+				if (!otx)
+					tcov_schedule_retry(ts);
+				return;
+			}
 			fee = amount_tx_fee(feerate_in_asset(feerate, rate),
 					    tcov_weight(ts, dest_spk, use, true));
 			if (amount_sat_greater_eq(sum, fee))
 				break;
 		}
 		coins = use;
-		if (!amount_sat_sub(&change, sum, fee))
-			return NULL;
+		if (!amount_sat_sub(&change, sum, fee)) {
+			if (!otx)
+				tcov_schedule_retry(ts);
+			return;
+		}
 		/* Change below the chain's dust goes to the fee. */
 		if (amount_sat_less(change, chainparams->dust_limit)) {
 			fee = sum;
@@ -2363,7 +3129,9 @@ static struct bitcoin_tx *tcov_build(const tal_t *ctx,
 			log_broken(channel->log, "credit claim of %s: the note"
 				   " owes nothing more", fmt_bitcoin_outpoint(tmpctx,
 									    &ts->out));
-			return NULL;
+			if (!otx)
+				tcov_schedule_retry(ts);
+			return;
 		}
 		psbt_append_output_asset(psbt, ts->spent_spk, rem, chan_asset);
 		psbt_append_output_asset(psbt, ts->holder_spk, delta, chan_asset);
@@ -2380,95 +3148,103 @@ static struct bitcoin_tx *tcov_build(const tal_t *ctx,
 	psbt_append_output_asset(psbt, NULL, fee, fee_asset);
 
 sign:
-	{
-		u32 height = get_block_height(ld->topology);
-
-		if (only_if_fee_higher
-		    && memcmp(ts->fee_asset, fee_asset,
-			      sizeof(ts->fee_asset)) == 0
-		    && amount_sat_less_eq(fee, ts->fee)
-		    && tcov_coins_still_usable(ld->wallet, ts, height)) {
-			tcov_renew_coin_reservations(ld, ts, height);
-			return NULL;
-		}
+	height = get_block_height(ld->topology);
+	if (only_if_fee_higher
+	    && memcmp(ts->fee_asset, fee_asset,
+		      sizeof(ts->fee_asset)) == 0
+	    && amount_sat_less_eq(fee, ts->fee)
+	    && tcov_coins_still_usable(ld->wallet, ts, height)) {
+		tcov_renew_coin_reservations(ld, ts, height);
+		return;
 	}
 
-	tx = bitcoin_tx_with_psbt(tmpctx, psbt);
-	/* A credit claim's input 0 takes the note, no signature of ours. */
-	if (ts->credit_claim)
-		memset(&sig, 0, sizeof(sig));
-	else if (!tcov_sign_input0(ts, tx, &sig)) {
-		log_broken(channel->log, "tcov spend: hsmd did not sign %s",
-			   fmt_bitcoin_outpoint(tmpctx, &ts->out));
-		return NULL;
-	}
-	tal_wally_start();
-	{
-		u8 **wit = tcov_witness(tmpctx, ts, &sig);
-		struct wally_tx_witness_stack *stack;
+	req = tal(ts, struct tcov_build_req);
+	req->ts = ts;
+	req->otx = otx;
+	req->psbt = tal_steal(req, psbt);
+	req->fee = fee;
+	req->feerate = feerate;
+	memcpy(req->fee_asset, fee_asset, sizeof(req->fee_asset));
+	req->chan_asset = chan_asset;
+	req->coins = tal_arr(req, struct bitcoin_outpoint, 0);
+	req->reserve_gens = tal_arr(req, u64, 0);
+	req->reserve_blocks = tal_arr(req, u32, 0);
+	req->coins_committed = false;
+	tal_add_destructor(req, destroy_tcov_build_req);
 
-		wally_tx_witness_stack_init_alloc(tal_count(wit), &stack);
-		for (size_t i = 0; i < tal_count(wit); i++)
-			wally_tx_witness_stack_add(stack, wit[i],
-						   tal_bytelen(wit[i]));
-		wally_psbt_input_set_final_witness(&psbt->inputs[0], stack);
-		wally_tx_witness_stack_free(stack);
-	}
-	tal_wally_end(psbt);
-
-	if (tal_count(coins)) {
-		/* The signer learns each fee coin's asset from the
-		 * transaction that made it. */
-		wallet_psbt_add_prevtxs(ld->wallet, psbt, coins);
-		hsm_utxos = utxos_to_hsm_utxos(tmpctx, coins);
-		msg = towire_hsmd_sign_htlc_tx_mingle(NULL, &channel->peer->id,
-						      channel->dbid, hsm_utxos,
-						      psbt);
-		msg = hsm_sync_req(tmpctx, ld, take(msg));
-		if (!fromwire_hsmd_sign_htlc_tx_mingle_reply(tmpctx, msg, &psbt))
-			fatal("Reading sign_htlc_tx_mingle_reply: %s",
-			      tal_hex(tmpctx, msg));
-		/* Keep other spends off these coins until this one can
-		 * be mined, and a few blocks more. */
-		for (size_t i = 0; i < tal_count(coins); i++)
-			wallet_reserve_utxo(ld->wallet, coins[i],
-					    get_block_height(ld->topology),
-					    (ts->minblock > get_block_height(ld->topology)
-					     ? ts->minblock - get_block_height(ld->topology)
-					     : 0) + 12);
-	}
-	if (!psbt_finalize(psbt)) {
-		log_broken(channel->log, "tcov spend: cannot finalize %s",
-			   fmt_wally_psbt(tmpctx, psbt));
-		return NULL;
-	}
-	tx = tal(ctx, struct bitcoin_tx);
-	tx->chainparams = chainparams;
-	memcpy(tx->output_asset, chan_asset, sizeof(tx->output_asset));
-	tx->wtx = psbt_final_tx(tx, psbt);
-	if (!tx->wtx)
-		return tal_free(tx);
-	tx->psbt = tal_steal(tx, psbt);
-	ts->fee = fee;
-	memcpy(ts->fee_asset, fee_asset, sizeof(ts->fee_asset));
-	tal_free(ts->coins);
-	tal_free(ts->coin_reserve_gens);
-	ts->coins = tal_arr(ts, struct bitcoin_outpoint, tal_count(coins));
-	ts->coin_reserve_gens = tal_arr(ts, u64, tal_count(coins));
+	/* Reserve fee coins BEFORE sending any async HSM request (Stage 1 or 2)
+	 * so concurrent RPCs or sweeps cannot double-spend them while signing. */
+	target_til = (ts->minblock > height ? ts->minblock : height) + 72;
 	for (size_t i = 0; i < tal_count(coins); i++) {
-		ts->coins[i] = coins[i]->outpoint;
-		ts->coin_reserve_gens[i] =
-			wallet_utxo_reserve_gen(ld->wallet,
-						&coins[i]->outpoint);
+		bool owned = tcov_own_coin(ld->wallet, ts, &coins[i]->outpoint);
+		u32 added_blocks = 0;
+
+		if (owned) {
+			if (!utxo_is_reserved(coins[i], height)) {
+				added_blocks = target_til - height;
+				if (!wallet_reserve_utxo(ld->wallet, coins[i],
+							 height,
+							 added_blocks)) {
+					tal_free(req);
+					if (!otx)
+						tcov_schedule_retry(ts);
+					return;
+				}
+			} else if (coins[i]->reserved_til < target_til) {
+				added_blocks = target_til - coins[i]->reserved_til;
+				if (!wallet_reserve_utxo(ld->wallet, coins[i],
+							 height,
+							 added_blocks)) {
+					tal_free(req);
+					if (!otx)
+						tcov_schedule_retry(ts);
+					return;
+				}
+			}
+		} else {
+			added_blocks = target_til - height;
+			if (!wallet_reserve_utxo(ld->wallet, coins[i], height,
+						 added_blocks)) {
+				tal_free(req);
+				if (!otx)
+					tcov_schedule_retry(ts);
+				return;
+			}
+		}
+		tal_arr_expand(&req->coins, coins[i]->outpoint);
+		tal_arr_expand(&req->reserve_gens,
+			       wallet_utxo_reserve_gen(ld->wallet,
+						       &coins[i]->outpoint));
+		tal_arr_expand(&req->reserve_blocks, added_blocks);
 	}
-	log_debug(channel->log, "tcov spend of %s (%s): fee %s of asset %s at"
-		  " %u/kw, %zu fee coin(s)",
-		  fmt_bitcoin_outpoint(tmpctx, &ts->out),
-		  ts->credit_claim ? "credit claim"
-		  : ts->cov_program ? "by covenant" : "to our wallet",
-		  fmt_amount_sat(tmpctx, fee), fmt_asset_id(tmpctx, ts->fee_asset),
-		  feerate, tal_count(coins));
-	return tx;
+
+	ts->in_flight_req = req;
+
+	/* A credit claim's input 0 takes the note, no signature of ours. */
+	if (ts->credit_claim) {
+		struct bip340sig zero_sig;
+
+		memset(&zero_sig, 0, sizeof(zero_sig));
+		tcov_attach_input0_witness(req, &zero_sig);
+		tcov_start_stage2(req);
+		return;
+	}
+
+	tx = bitcoin_tx_with_psbt(tmpctx, req->psbt);
+	{
+		u8 *sign_msg = tcov_sign_input0_msg(ts, tx);
+		if (!sign_msg) {
+			log_broken(channel->log,
+				   "tcov spend: unknown signer %u for %s",
+				   ts->signer,
+				   fmt_bitcoin_outpoint(tmpctx, &ts->out));
+			tal_free(req);
+			if (!otx)
+				tcov_schedule_retry(ts);
+			return;
+		}
+		hsm_req(req, ld, take(sign_msg), tcov_input0_signed, req);
+	}
 }
 
 static u32 tcov_feerate(const struct tcov_spend *ts)
@@ -2479,60 +3255,34 @@ static u32 tcov_feerate(const struct tcov_spend *ts)
 
 /* Each block: rebuild at the deadline's feerate, and replace the one out
  * there if the new one pays more. */
-static bool tcov_rebroadcast(struct channel *channel,
-			     const struct bitcoin_tx **tx,
-			     struct tcov_spend *ts)
+static enum refresh_result tcov_rebroadcast(struct channel *channel,
+					    struct outgoing_tx *otx,
+					    struct tcov_spend *ts)
 {
-	struct amount_sat oldfee = ts->fee;
-	struct bitcoin_tx *newtx;
-	struct bitcoin_txid oldtxid, newtxid;
+	struct lightningd *ld = channel->peer->ld;
+	u32 height = get_block_height(ld->topology);
+	bool coins_ok;
 
 	if (ts->spent) {
 		log_debug(channel->log, "tcov spend of %s: output spent, done",
 			  fmt_bitcoin_outpoint(tmpctx, &ts->out));
-		return false;
+		return REFRESH_DELETE;
 	}
-	newtx = tcov_build(tal_parent(*tx), ts, tcov_feerate(ts), true);
-	if (!newtx)
-		return true;
-	bitcoin_txid(*tx, &oldtxid);
-	bitcoin_txid(newtx, &newtxid);
-	log_(channel->log,
-	     LOG_INFORM, NULL, false,
-	     "RBF tcov spend %s (fee %s) with %s (fee %s of %s)",
-	     fmt_bitcoin_txid(tmpctx, &oldtxid),
-	     fmt_amount_sat(tmpctx, oldfee),
-	     fmt_bitcoin_txid(tmpctx, &newtxid),
-	     fmt_amount_sat(tmpctx, ts->fee),
-	     fmt_asset_id(tmpctx, ts->fee_asset));
-	tal_free(*tx);
-	*tx = newtx;
-	return true;
+	coins_ok = (tal_count(ts->coins) == 0)
+		|| tcov_coins_still_usable(ld->wallet, ts, height);
+	tcov_build_start(ts, otx, tcov_feerate(ts), true);
+	if (!coins_ok)
+		return REFRESH_DEFER;
+	return REFRESH_SEND;
 }
 
 static void tcov_retry(struct tcov_spend *ts)
 {
-	/* broadcast_tx's macro names a type "struct channel": pass a plain
-	 * variable of that name. */
-	struct channel *channel = ts->channel;
-	struct lightningd *ld = channel->peer->ld;
-	struct bitcoin_tx *tx;
-
 	if (ts->spent) {
 		tal_free(ts);
 		return;
 	}
-	tx = tcov_build(ts, ts, tcov_feerate(ts), false);
-	if (!tx) {
-		notleak(new_reltimer(ld->timers, ts, time_from_sec(10),
-				     tcov_retry, ts));
-		return;
-	}
-	log_debug(channel->log, "Broadcast for onchaind tx %s",
-		  fmt_bitcoin_tx(tmpctx, tx));
-	/* The outgoing tx owns the spend from here, and frees it. */
-	broadcast_tx(channel, ld->topology, channel, take(tx), NULL,
-		     false, ts->minblock, NULL, tcov_rebroadcast, take(ts));
+	tcov_build_start(ts, NULL, tcov_feerate(ts), false);
 }
 
 static void handle_onchaind_spend_tcov(struct channel *channel,
@@ -2542,7 +3292,6 @@ static void handle_onchaind_spend_tcov(struct channel *channel,
 	struct tcov_spend *ts = talz(channel, struct tcov_spend);
 	u8 signer, deadline;
 	u64 htlc_id;
-	struct bitcoin_tx *tx;
 	bool already_spent;
 	struct onchain_witness_element **welements;
 	u8 **wit;
@@ -2553,7 +3302,6 @@ static void handle_onchaind_spend_tcov(struct channel *channel,
 	ts->credit_claim = false;
 	ts->asset = NULL;
 	ts->holder_spk = NULL;
-	tcov_spend_track(ts);
 	if (!fromwire_onchaind_spend_tcov(ts, msg, &ts->out, &ts->out_sats,
 					  &ts->spent_spk, &signer,
 					  &ts->commit_num, &ts->remote_point,
@@ -2607,9 +3355,7 @@ static void handle_onchaind_spend_tcov(struct channel *channel,
 		log_debug(channel->log, "tcov spend of %s: already spent on"
 			  " chain, not attempted",
 			  fmt_bitcoin_outpoint(tmpctx, &ts->out));
-		tx = NULL;
-	} else
-		tx = tcov_build(ts, ts, tcov_feerate(ts), false);
+	}
 
 	/* Elements to recognise our spend by: the signature changes with
 	 * every rebuild, the rest does not. */
@@ -2637,17 +3383,11 @@ static void handle_onchaind_spend_tcov(struct channel *channel,
 		tal_free(ts);
 		return;
 	}
-	if (!tx) {
-		/* Nothing to pay its fee with yet: try again later. */
-		notleak(new_reltimer(ld->timers, ts, time_from_sec(10),
-				     tcov_retry, ts));
-		return;
-	}
 
-	log_debug(channel->log, "Broadcast for onchaind tx %s",
-		  fmt_bitcoin_tx(tmpctx, tx));
-	broadcast_tx(channel, ld->topology, channel, take(tx), NULL, false,
-		     ts->minblock, NULL, tcov_rebroadcast, take(ts));
+	/* Supersede any older tcov_spend still active on this same outpoint. */
+	tcov_supersede(channel, &ts->out);
+	tcov_spend_track(ts);
+	tcov_retry(ts);
 }
 
 /* SEQUENTIA: an update or a settle of a symmetric channel
@@ -2705,9 +3445,9 @@ static void handle_onchaind_spend_sym(struct channel *channel, const u8 *msg)
 		extra = tal_arr(tmpctx, struct sym_spend_in, 1);
 		sym_clock_input(extra, channel, clock, &extra[0]);
 	}
-	sym_spend_start_full(channel, &out, amount, in_asset, extra, spent_spk,
-			     wit, outs->outs, sequence, locktime, minblock,
-			     deadline);
+	sym_spend_start_onchaind(channel, &out, amount, in_asset, extra,
+				 spent_spk, wit, outs->outs, sequence,
+				 locktime, minblock, deadline);
 }
 
 /* SEQUENTIA: the settle of a channel of several assets: every lane's state
@@ -2749,9 +3489,9 @@ static void handle_onchaind_spend_sym_lanes(struct channel *channel,
 		      take(towire_onchaind_spend_created(NULL, true,
 				cast_const2(const struct onchain_witness_element **,
 					    welements))));
-	sym_spend_start_lanes(channel, &ops[0], amounts[0], assets, extra,
-			      spent_spk, wit, outs->outs, sequence, minblock,
-			      deadline);
+	sym_spend_start_onchaind(channel, &ops[0], amounts[0], assets, extra,
+				 spent_spk, wit, outs->outs, sequence, 0,
+				 minblock, deadline);
 }
 
 void onchaind_lane_spent(struct channel *channel, const struct bitcoin_tx *tx,
@@ -2769,7 +3509,6 @@ static void handle_onchaind_spend_credit_claim(struct channel *channel,
 {
 	struct lightningd *ld = channel->peer->ld;
 	struct tcov_spend *ts = talz(channel, struct tcov_spend);
-	struct bitcoin_tx *tx;
 	struct onchain_witness_element **welements;
 	u8 **wit;
 	bool already_spent;
@@ -2788,7 +3527,6 @@ static void handle_onchaind_spend_credit_claim(struct channel *channel,
 	ts->sequence = 0xFFFFFFFF;
 	memset(&ts->merkle_root, 0, sizeof(ts->merkle_root));
 	ts->preimage = tal(ts, struct preimage);
-	tcov_spend_track(ts);
 	if (!fromwire_onchaind_spend_credit_claim(ts, msg, &ts->out,
 						  &ts->out_sats,
 						  &ts->spent_spk,
@@ -2812,9 +3550,7 @@ static void handle_onchaind_spend_credit_claim(struct channel *channel,
 		log_debug(channel->log, "credit claim of %s: already spent on"
 			  " chain, not attempted",
 			  fmt_bitcoin_outpoint(tmpctx, &ts->out));
-		tx = NULL;
-	} else
-		tx = tcov_build(ts, ts, tcov_feerate(ts), false);
+	}
 
 	/* Every element is fixed: none is a signature of ours. */
 	wit = credit_claim_witness(tmpctx, ts);
@@ -2833,15 +3569,11 @@ static void handle_onchaind_spend_credit_claim(struct channel *channel,
 		tal_free(ts);
 		return;
 	}
-	if (!tx) {
-		notleak(new_reltimer(ld->timers, ts, time_from_sec(10),
-				     tcov_retry, ts));
-		return;
-	}
-	log_info(channel->log, "Claiming credit note %"PRIu64" from %s",
-		 ts->credit, fmt_bitcoin_outpoint(tmpctx, &ts->out));
-	broadcast_tx(channel, ld->topology, channel, take(tx), NULL, false,
-		     ts->minblock, NULL, tcov_rebroadcast, take(ts));
+
+	/* Supersede any older tcov_spend still active on this same outpoint. */
+	tcov_supersede(channel, &ts->out);
+	tcov_spend_track(ts);
+	tcov_retry(ts);
 }
 
 static unsigned int onchain_msg(struct subd *sd, const u8 *msg, const int *fds UNUSED)
@@ -3103,15 +3835,19 @@ enum watch_result onchaind_funding_spent(struct channel *channel,
 				  feerate_min(ld, NULL));
 	subd_send_msg(channel->owner, take(msg));
 
-	/* SEQUENTIA: onchaind starts afresh (a restart, a reorg): the spends
-	 * it replays are noted again. */
+	/* SEQUENTIA: onchaind starts afresh (a restart, a reorg): cancel any
+	 * prior onchaind-originated spends so their fee coins are freed, and
+	 * let replayed spends be noted again. */
+	tcov_cancel_channel(channel);
 	channel->tcov_spent_seen = tal_free(channel->tcov_spent_seen);
 
 	/* SEQUENTIA: a symmetric channel's states (lightningd/symmetric.h);
 	 * its kickoff, which spent the funding, is broadcast no more. */
 	if (channel_has(channel, OPT_SEQ_SYMMETRIC)) {
-		/* onchaind starts afresh (a restart, a reorg): the spends it
-		 * replays are noted again. */
+		/* onchaind starts afresh (a restart, a reorg): cancel prior
+		 * onchaind-originated spends (leaving lane kickoffs intact)
+		 * and let replayed spends be noted again. */
+		sym_cancel_onchaind(channel);
 		channel->sym_spent_seen = tal_free(channel->sym_spent_seen);
 		sym_note_spent(channel, channel_is_sym_factory(channel)
 			       ? sym_factory_anchor(channel)

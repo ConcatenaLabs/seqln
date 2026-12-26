@@ -103,6 +103,21 @@ void sym_spend_start_full(struct channel *channel,
 			  u32 sequence, u32 locktime, u32 minblock,
 			  u32 deadline);
 
+/* Variant for spends proposed by onchaind (cancelled on onchaind reset/reorg,
+ * leaving lane/factory kickoff spends untouched). */
+void sym_spend_start_onchaind(struct channel *channel,
+			      const struct bitcoin_outpoint *out,
+			      struct amount_sat amount, const u8 *asset,
+			      const struct sym_spend_in *extra,
+			      const u8 *spent_spk, u8 **witness TAKES,
+			      const struct sym_state_out *outs,
+			      u32 sequence, u32 locktime, u32 minblock,
+			      u32 deadline);
+
+/* Cancel and release fee coins for all onchaind-originated symmetric spends
+ * of @channel (called when onchaind resets on reorg). */
+void sym_cancel_onchaind(struct channel *channel);
+
 /* An output of the channel is spent on chain: a spend of ours of it stops
  * and frees its fee coins, and one onchaind proposes later never starts. */
 void sym_note_spent(struct channel *channel,

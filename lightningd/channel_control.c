@@ -21,6 +21,7 @@
 #include <lightningd/feerate.h>
 #include <lightningd/hsm_control.h>
 #include <lightningd/notification.h>
+#include <lightningd/onchain_presign.h>
 #include <lightningd/peer_fd.h>
 #include <lightningd/peer_htlcs.h>
 #include <lightningd/sym_clock.h>
@@ -1883,10 +1884,91 @@ static void channel_control_errmsg(struct channel *channel,
 	channel_errmsg(channel, peer_fd, desc, err_for_them, disconnect, warning);
 }
 
+struct deferred_channeld_start {
+	struct channel *channel;
+	struct peer_fd *peer_fd;
+	const u8 *fwd_msg;
+	bool reconnected;
+	u64 connectd_counter;
+};
+
+static bool peer_start_channeld_now(struct channel *channel,
+				    struct peer_fd *peer_fd,
+				    const u8 *fwd_msg,
+				    bool reconnected);
+
+static void destroy_deferred_channeld_start(struct deferred_channeld_start *d)
+{
+	if (d->channel->deferred_channeld_start == d)
+		d->channel->deferred_channeld_start = NULL;
+}
+
+static void deferred_channeld_start_ready(struct deferred_channeld_start *d)
+{
+	struct channel *channel = d->channel;
+	struct peer_fd *pfd = tal_steal(tmpctx, d->peer_fd);
+	const u8 *fwd_msg = tal_steal(tmpctx, d->fwd_msg);
+	bool reconnected = d->reconnected;
+	u64 counter = d->connectd_counter;
+
+	channel->deferred_channeld_start = NULL;
+	tal_free(d);
+
+	if (channel->owner
+	    || channel->peer->connected != PEER_CONNECTED
+	    || channel->peer->connectd_counter != counter
+	    || (!channel_state_wants_peercomms(channel->state)
+		&& channel->state != CLOSINGD_COMPLETE))
+		return;
+
+	peer_start_channeld_now(channel, pfd, fwd_msg, reconnected);
+}
+
 bool peer_start_channeld(struct channel *channel,
 			 struct peer_fd *peer_fd,
 			 const u8 *fwd_msg,
 			 bool reconnected)
+{
+	/* If watchtower presigning from before a disconnect is still in flight
+	 * for this channel, wait for it to finish durably storing the sweeps
+	 * before handing channeld the peer fd (preventing resend_revoke,
+	 * resend_commitment, or HTLC fulfill replay before sweeps are durable). */
+	if (onchain_presign_has_pending(channel)) {
+		struct deferred_channeld_start *d;
+		const u8 *saved_fwd = fwd_msg
+			? tal_dup_talarr(tmpctx, u8, fwd_msg) : NULL;
+
+		/* Preserve peer_fd and fwd_msg across detaching any prior owner
+		 * (e.g. splice-abort restarting channeld), so the old owner
+		 * exiting does not cancel d and deferred_channeld_start_ready
+		 * sees channel->owner == NULL. */
+		peer_fd = tal_steal(tmpctx, peer_fd);
+		channel_set_owner(channel, NULL);
+		if (!onchain_presign_has_pending(channel))
+			return peer_start_channeld_now(channel, peer_fd,
+						       saved_fwd, reconnected);
+
+		tal_free(channel->deferred_channeld_start);
+		d = tal(channel, struct deferred_channeld_start);
+		d->channel = channel;
+		d->peer_fd = tal_steal(d, peer_fd);
+		d->fwd_msg = tal_steal(d, saved_fwd);
+		d->reconnected = reconnected;
+		d->connectd_counter = channel->peer->connectd_counter;
+		tal_add_destructor(d, destroy_deferred_channeld_start);
+		channel->deferred_channeld_start = d;
+		onchain_presign_when_idle(d, channel,
+					  deferred_channeld_start_ready, d);
+		return true;
+	}
+
+	return peer_start_channeld_now(channel, peer_fd, fwd_msg, reconnected);
+}
+
+static bool peer_start_channeld_now(struct channel *channel,
+				    struct peer_fd *peer_fd,
+				    const u8 *fwd_msg,
+				    bool reconnected)
 {
 	u8 *initmsg;
 	int hsmfd;

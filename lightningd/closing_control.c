@@ -261,6 +261,45 @@ static bool closing_fee_is_acceptable(struct lightningd *ld,
 	return true;
 }
 
+struct closing_sig_req {
+	struct channel *channel;
+	struct subd *owner;
+	struct bitcoin_tx *tx;
+	struct bitcoin_signature sig;
+};
+
+static void closing_sig_checked(bool accepted, struct closing_sig_req *req)
+{
+	struct channel *channel = req->channel;
+	struct lightningd *ld = channel->peer->ld;
+	struct bitcoin_txid tx_id;
+
+	if (channel->owner != req->owner) {
+		tal_free(req);
+		return;
+	}
+
+	if (accepted) {
+		channel_set_last_tx(channel, req->tx, &req->sig);
+		wallet_channel_save(ld->wallet, channel);
+	} else {
+		struct bitcoin_txid refused;
+		bitcoin_txid(req->tx, &refused);
+		log_unusual(channel->log,
+			    "The signing device refuses the peer's closing"
+			    " transaction %s: keeping our commitment as the"
+			    " transaction to broadcast",
+			    fmt_bitcoin_txid(tmpctx, &refused));
+	}
+
+	/* Send back the txid so we can update the billboard on selection. */
+	bitcoin_txid(channel->last_tx, &tx_id);
+	/* OK, you can continue now. */
+	subd_send_msg(channel->owner,
+		      take(towire_closingd_received_signature_reply(channel, &tx_id)));
+	tal_free(req);
+}
+
 static void peer_received_closing_signature(struct channel *channel,
 					    const u8 *msg)
 {
@@ -298,20 +337,19 @@ static void peer_received_closing_signature(struct channel *channel,
 	 * leave the channel in AWAITING_UNILATERAL with the commitment it
 	 * replaced gone. */
 	if (closing_fee_is_acceptable(ld, channel, tx)) {
-		if (device_signs_close(channel, tx, &sig)) {
-			channel_set_last_tx(channel, tx, &sig);
-			wallet_channel_save(ld->wallet, channel);
-		} else {
-			struct bitcoin_txid refused;
-			bitcoin_txid(tx, &refused);
-			log_unusual(channel->log,
-				    "The signing device refuses the peer's closing"
-				    " transaction %s: keeping our commitment as the"
-				    " transaction to broadcast",
-				    fmt_bitcoin_txid(tmpctx, &refused));
-		}
-	}
+		struct closing_sig_req *req;
 
+		/* Parent to channel->owner so peer disconnect / closingd
+		 * teardown cancels the in-flight HSM request cleanly. */
+		req = tal(channel->owner, struct closing_sig_req);
+		req->channel = channel;
+		req->owner = channel->owner;
+		req->tx = clone_bitcoin_tx(req, tx);
+		req->sig = sig;
+		device_signs_close_async(req, channel, req->tx, &req->sig,
+					 closing_sig_checked, req);
+		return;
+	}
 
 	// Send back the txid so we can update the billboard on selection.
 	bitcoin_txid(channel->last_tx, &tx_id);

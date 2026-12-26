@@ -12,7 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from fixtures import *  # noqa: F401,F403
 from pyln.client import RpcError
 from pyln.client.lightning import UnixSocket
-from utils import TEST_NETWORK, wait_for
+from utils import TEST_NETWORK, only_one, sync_blockheight, wait_for
 
 import json
 import os
@@ -54,6 +54,9 @@ class DelayingRelay(object):
         self.port = self.listen_sock.getsockname()[1]
         self.delay_sec = 0.0
         self.in_flight = threading.Event()
+        self.response_hold_when = None
+        self.response_held = threading.Event()
+        self.response_release = threading.Event()
         self.stopping = False
         self._conns = []
         self._lock = threading.Lock()
@@ -64,6 +67,8 @@ class DelayingRelay(object):
 
     def stop(self):
         self.stopping = True
+        self.response_hold_when = None
+        self.response_release.set()
         try:
             self.listen_sock.close()
         except OSError:
@@ -122,6 +127,11 @@ class DelayingRelay(object):
                     if delay > 0:
                         self.in_flight.set()
                         time.sleep(delay)
+                else:
+                    pred = self.response_hold_when
+                    if pred is not None and pred():
+                        self.response_held.set()
+                        self.response_release.wait(timeout=15)
                 dst.sendall(data)
         except OSError:
             pass
@@ -147,7 +157,10 @@ def keyless_node_with_relay(node_factory, directory, proxy_bin=kc.PROXY):
     device = kc.Device(directory, relay.port, dev_priv, host_pub, trace=True)
     device.start()
     options = {'subdaemon': 'hsmd:' + proxy_bin}
-    node = node_factory.get_node(start=False, may_fail=True, options=options)
+    slow = r"That's weird: Request \S+ took [0-9]+ milliseconds"
+    node = node_factory.get_node(
+        start=False, may_fail=True, options=options, broken_log=slow
+    )
     op_timeout = '120000' if kc.DEVICE == 'wasm' else '30000'
     node.daemon.env.update({
         'SEQLN_SIGNER_LISTEN': '127.0.0.1:{}'.format(proxy_port),
@@ -555,3 +568,160 @@ def test_keyless_async_hsm_responsiveness(node_factory, bitcoind, directory):
     finally:
         device2.stop()
         relay2.stop()
+
+
+@needs_device
+def test_keyless_async_hsm_close_and_sweep_responsiveness(
+    node_factory, bitcoind, directory
+):
+    """While the remote device takes seconds to sign a unilateral close
+    (`drop_to_chain`) or an on-chain sweep (`onchain_control` / `anchorspend`),
+    `lightningd` keeps answering `getinfo` and `listfunds` immediately and
+    leaves no memory leaks once the sweep settles."""
+    asset = bitcoind.POLICY_ASSET if SEQ else None
+    if SEQ:
+        bitcoind.set_fee_rates({bitcoind.POLICY_ASSET: kc.PAR})
+
+    relay, device, l1 = keyless_node_with_relay(node_factory, directory)
+    try:
+        l2 = node_factory.get_node(options={'watchtime-blocks': 6})
+        # Fund two UTXOs on l1: one for the channel and one spare fee coin
+        # (for anchor spends / covenant fee mingling if negotiated).
+        for _ in range(2):
+            ks.fund(bitcoind, l1, 5_000_000, asset)
+
+        l1.rpc.connect(l2.info['id'], 'localhost', l2.port)
+        fund_args = {
+            'id': l2.info['id'],
+            'amount': 2_000_000,
+            'announce': False,
+        }
+        if SEQ:
+            fund_args['asset'] = asset
+        fres = l1.rpc.call('fundchannel', fund_args)
+        bitcoind.generate_block(1, wait_for_mempool=fres['txid'])
+        for a, b in ((l1, l2), (l2, l1)):
+            wait_for(lambda: kc.channel(a, b)['state'] == 'CHANNELD_NORMAL')
+        to_self_delay = kc.channel(l1, l2)['their_to_self_delay']
+
+        # 1. Slow unilateral close (`drop_to_chain` -> async SIGN_COMMITMENT_TX):
+        #    peer is offline, so `close` falls back to unilateral after 1s.
+        #    Hold the response direction ONLY once the device has logged
+        #    SIGN_COMMITMENT_TX (5), guaranteeing we measure responsiveness
+        #    while that exact signing request is in flight.
+        l2.stop()
+        sign_commit_before = device.requests(5)
+        relay.response_held.clear()
+        relay.response_release.clear()
+        relay.response_hold_when = (
+            lambda: device.requests(5) > sign_commit_before
+        )
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            f_close = pool.submit(
+                l1.rpc.close, l2.info['id'], unilateraltimeout=1
+            )
+            assert relay.response_held.wait(timeout=15), (
+                'unilateral close SIGN_COMMITMENT_TX response never held'
+            )
+
+            t0 = time.monotonic()
+            info = l1.rpc.getinfo()
+            dt_info = time.monotonic() - t0
+
+            t0 = time.monotonic()
+            funds = l1.rpc.listfunds()
+            dt_funds = time.monotonic() - t0
+
+            assert info['id'] == l1.info['id']
+            assert len(funds['outputs']) >= 1
+            assert dt_info < 0.5, (
+                f'getinfo blocked for {dt_info:.3f}s during unilateral close'
+            )
+            assert dt_funds < 0.5, (
+                f'listfunds blocked for {dt_funds:.3f}s during unilateral close'
+            )
+            assert not f_close.done(), (
+                'close finished while SIGN_COMMITMENT_TX response was held'
+            )
+
+            relay.response_hold_when = None
+            relay.response_release.set()
+            cres = f_close.result(timeout=30)
+
+        assert cres['type'] == 'unilateral'
+        assert device.requests(5) > sign_commit_before
+        commitment = only_one(cres['txids'])
+        wait_for(lambda: commitment in bitcoind.rpc.getrawmempool())
+
+        # Identify the delayed to_local output on the commitment tx (value
+        # above the 330sat anchor output and non-fee script).
+        commit_decoded = bitcoind.rpc.getrawtransaction(commitment, True)
+        delayed_vouts = [
+            vout['n']
+            for vout in commit_decoded['vout']
+            if vout.get('scriptPubKey', {}).get('type') != 'fee'
+            and round(vout['value'] * 10**8) > 330
+        ]
+        assert delayed_vouts, f'no delayed to_local output in {commitment}'
+
+        # 2. Slow on-chain sweep (`onchain_control` -> async sweep signing):
+        #    hold the response direction ONLY once the device has logged
+        #    SIGN_ANY_DELAYED_PAYMENT_TO_US (142) or SIGN_TCOV_DELAYED_TO_US
+        #    (61), so any unrelated HSM op passes immediately and we measure
+        #    `getinfo` / `listfunds` while the exact sweep reply is held.
+        sweep_reqs_before = device.requests(142) + device.requests(61)
+        relay.response_held.clear()
+        relay.response_release.clear()
+        relay.response_hold_when = (
+            lambda: device.requests(142) + device.requests(61)
+            > sweep_reqs_before
+        )
+        bitcoind.generate_block(1, wait_for_mempool=commitment)
+        assert relay.response_held.wait(timeout=15), (
+            'on-chain sweep signing response never held'
+        )
+
+        t0 = time.monotonic()
+        info = l1.rpc.getinfo()
+        dt_info = time.monotonic() - t0
+
+        t0 = time.monotonic()
+        funds = l1.rpc.listfunds()
+        dt_funds = time.monotonic() - t0
+
+        relay.response_hold_when = None
+        relay.response_release.set()
+        assert info['id'] == l1.info['id']
+        assert len(funds['outputs']) >= 1
+        assert dt_info < 0.5, (
+            f'getinfo blocked for {dt_info:.3f}s during on-chain sweep signing'
+        )
+        assert dt_funds < 0.5, (
+            f'listfunds blocked for {dt_funds:.3f}s during on-chain sweep signing'
+        )
+        assert device.requests(142) + device.requests(61) > sweep_reqs_before
+
+        wait_for(
+            lambda: kc.channel(l1, l2)['state']
+            in ('FUNDING_SPEND_SEEN', 'ONCHAIN')
+        )
+        # Advance past to_self_delay so the delayed to_local sweep broadcasts
+        # (or confirms), then confirm it if still in mempool and verify no
+        # memory leaks remain.
+        if SEQ:
+            bitcoind.generate_block(to_self_delay, advance_parent=False)
+        else:
+            bitcoind.generate_block(to_self_delay)
+        wait_for(
+            lambda: all(
+                bitcoind.rpc.gettxout(commitment, vout, True) is None
+                for vout in delayed_vouts
+            )
+        )
+        if bitcoind.rpc.getrawmempool():
+            bitcoind.generate_block(1)
+        sync_blockheight(bitcoind, [l1])
+        assert l1.rpc.call('dev-memleak')['leaks'] == []
+    finally:
+        device.stop()
+        relay.stop()

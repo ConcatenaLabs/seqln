@@ -159,6 +159,19 @@ static void rebroadcast_done(struct bitcoind *bitcoind,
 	tal_free(txrb);
 }
 
+bool outgoing_tx_confirmed(const struct chain_topology *topo,
+			   const struct outgoing_tx *otx)
+{
+	if (wallet_transaction_height(topo->ld->wallet, &otx->txid) != 0)
+		return true;
+	for (size_t i = 0; i < tal_count(otx->prev_txids); i++) {
+		if (wallet_transaction_height(topo->ld->wallet,
+					      &otx->prev_txids[i]) != 0)
+			return true;
+	}
+	return false;
+}
+
 /* FIXME: This is dumb.  We can group txs and avoid bothering bitcoind
  * if any one tx is in the main chain. */
 static void rebroadcast_txs(struct chain_topology *topo)
@@ -174,7 +187,7 @@ static void rebroadcast_txs(struct chain_topology *topo)
 	     otx = outgoing_tx_map_next(topo->outgoing_txs, &it)) {
 		struct tx_rebroadcast *txrb;
 		/* Already sent? */
-		if (wallet_transaction_height(topo->ld->wallet, &otx->txid))
+		if (outgoing_tx_confirmed(topo, otx))
 			continue;
 
 		/* Don't send ones which aren't ready yet.  Note that if the
@@ -183,10 +196,15 @@ static void rebroadcast_txs(struct chain_topology *topo)
 			continue;
 
 		/* Don't free from txmap inside loop! */
-		if (otx->refresh
-		    && !otx->refresh(otx->channel, &otx->tx, otx->cbarg)) {
-			tal_steal(cleanup_ctx, otx);
-			continue;
+		if (otx->refresh) {
+			enum refresh_result res = otx->refresh(otx->channel,
+							       otx, otx->cbarg);
+			if (res == REFRESH_DELETE) {
+				tal_steal(cleanup_ctx, otx);
+				continue;
+			}
+			if (res == REFRESH_DEFER)
+				continue;
 		}
 
 		txrb = tal(otx, struct tx_rebroadcast);
@@ -213,7 +231,10 @@ static void rebroadcast_txs(struct chain_topology *topo)
 
 static void destroy_outgoing_tx(struct outgoing_tx *otx, struct chain_topology *topo)
 {
-	outgoing_tx_map_del(topo->outgoing_txs, otx);
+	if (otx->in_map) {
+		outgoing_tx_map_del(topo->outgoing_txs, otx);
+		otx->in_map = false;
+	}
 }
 
 static void broadcast_done(struct bitcoind *bitcoind,
@@ -239,7 +260,60 @@ static void broadcast_done(struct bitcoind *bitcoind,
 
 	/* For continual rebroadcasting, until context freed. */
 	outgoing_tx_map_add(bitcoind->ld->topology->outgoing_txs, otx);
+	otx->in_map = true;
 	tal_add_destructor2(otx, destroy_outgoing_tx, bitcoind->ld->topology);
+}
+
+static void outgoing_tx_replace_done(struct bitcoind *bitcoind,
+				     bool success, const char *msg,
+				     struct outgoing_tx *otx)
+{
+	if (!success)
+		log_debug(bitcoind->log,
+			  "Expected error broadcasting replacement tx %s: %s",
+			  fmt_bitcoin_tx(tmpctx, otx->tx), msg);
+}
+
+void outgoing_tx_replace(struct outgoing_tx *otx,
+			 const struct bitcoin_tx *newtx TAKES)
+{
+	struct chain_topology *topo = otx->channel->peer->ld->topology;
+	struct bitcoin_txid new_txid;
+
+	if (outgoing_tx_confirmed(topo, otx)) {
+		tal_free_if_taken(newtx);
+		return;
+	}
+
+	bitcoin_txid(newtx, &new_txid);
+	if (!bitcoin_txid_eq(&otx->txid, &new_txid)) {
+		if (!otx->prev_txids)
+			otx->prev_txids = tal_arr(otx, struct bitcoin_txid, 0);
+		tal_arr_expand(&otx->prev_txids, otx->txid);
+	}
+
+	tal_free(otx->tx);
+	if (taken(newtx))
+		otx->tx = tal_steal(otx, newtx);
+	else
+		otx->tx = clone_bitcoin_tx(otx, newtx);
+
+	if (otx->in_map)
+		outgoing_tx_map_del(topo->outgoing_txs, otx);
+	otx->txid = new_txid;
+	if (otx->in_map)
+		outgoing_tx_map_add(topo->outgoing_txs, otx);
+
+	if (get_block_height(topo) + 1 < otx->minblock)
+		return;
+
+	wallet_transaction_add(topo->ld->wallet, otx->tx->wtx, 0, 0);
+	bitcoind_sendrawtx(otx, topo->bitcoind,
+			   tal_strdup_or_null(tmpctx, otx->cmd_id),
+			   fmt_bitcoin_tx(tmpctx, otx->tx),
+			   otx->allowhighfees,
+			   outgoing_tx_replace_done,
+			   otx);
 }
 
 void broadcast_tx_(const tal_t *ctx,
@@ -251,15 +325,17 @@ void broadcast_tx_(const tal_t *ctx,
 				    bool success,
 				    const char *err,
 				    void *cbarg),
-		   bool (*refresh)(struct channel *channel,
-				   const struct bitcoin_tx **tx,
-				   void *cbarg),
+		   enum refresh_result (*refresh)(struct channel *channel,
+						  struct outgoing_tx *otx,
+						  void *cbarg),
 		   void *cbarg)
 {
 	struct outgoing_tx *otx = tal(ctx, struct outgoing_tx);
 
 	otx->channel = channel;
 	bitcoin_txid(tx, &otx->txid);
+	otx->prev_txids = NULL;
+	otx->in_map = false;
 	otx->tx = clone_bitcoin_tx(otx, tx);
 	otx->minblock = minblock;
 	otx->allowhighfees = allowhighfees;
@@ -280,6 +356,7 @@ void broadcast_tx_(const tal_t *ctx,
 		/* For continual rebroadcasting, until channel freed. */
 		tal_steal(otx->channel, otx);
 		outgoing_tx_map_add(topo->outgoing_txs, otx);
+		otx->in_map = true;
 		tal_add_destructor2(otx, destroy_outgoing_tx, topo);
 		return;
 	}
