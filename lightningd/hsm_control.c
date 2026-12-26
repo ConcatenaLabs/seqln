@@ -491,13 +491,17 @@ struct ext_key *hsm_init(struct lightningd *ld)
 
 static bool hsm_skip_sync_pubkey_check(const struct lightningd *ld)
 {
-	const char *alt_hsmd = strmap_get(&ld->alt_subdaemons, "hsmd");
+	const char *alt_hsmd;
+
+	if (!ld->hsm_async)
+		return false;
+
+	alt_hsmd = strmap_get(&ld->alt_subdaemons, "hsmd");
 
 	/* hsmd_proxy holds no secret (it derives from the same INIT_REPLY_V4
 	 * public base keys lightningd already holds), and its single-threaded
 	 * loop may be waiting on a slow or offline remote signer. */
-	return alt_hsmd && strends(alt_hsmd, "hsmd_proxy")
-		&& ld->hsm_async != NULL;
+	return alt_hsmd && strends(alt_hsmd, "hsmd_proxy");
 }
 
 /*~ There was a nasty LND bug report where the user issued an address which it
