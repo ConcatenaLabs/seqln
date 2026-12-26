@@ -19,6 +19,9 @@ struct wally_psbt;
 struct got_commitsig_htlc_info;
 struct penalty_base;
 struct pubkey;
+struct drop_to_chain_req;
+struct presign_queue;
+struct deferred_channeld_start;
 
 /* FIXME: Define serialization primitive for this? */
 struct channel_info {
@@ -284,6 +287,15 @@ struct channel {
 	struct bitcoin_tx *last_tx;
 	struct bitcoin_signature last_sig;
 	const struct bitcoin_signature *last_htlc_sigs;
+
+	/* Active async drop_to_chain signing request, if any. */
+	struct drop_to_chain_req *drop_to_chain_req;
+
+	/* Serialized per-channel watchtower presign queue (survives disconnects). */
+	struct presign_queue *presign_queue;
+
+	/* Deferred channeld startup while presign_queue drains on reconnect. */
+	struct deferred_channeld_start *deferred_channeld_start;
 
 	/* Specula watchtower Phase E (seam #1): the LOCAL commitment keyset
 	 * ingredients threaded up in the last WIRE_CHANNELD_GOT_COMMITSIG, so

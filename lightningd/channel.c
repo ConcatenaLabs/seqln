@@ -23,6 +23,8 @@ void channel_set_owner(struct channel *channel, struct subd *owner)
 {
 	struct subd *old_owner = channel->owner;
 	channel->owner = owner;
+	channel->deferred_channeld_start
+		= tal_free(channel->deferred_channeld_start);
 
 	if (old_owner)
 		subd_release_channel(old_owner, channel);
@@ -401,6 +403,9 @@ struct channel *new_unsaved_channel(struct peer *peer,
 	channel_set_default_asset(channel);
 
 	channel->last_htlc_sigs = NULL;
+	channel->drop_to_chain_req = NULL;
+	channel->presign_queue = NULL;
+	channel->deferred_channeld_start = NULL;
 	channel->presign_commit_num = 0;
 	channel->presign_local_per_commit = NULL;
 	channel->presign_htlc_infos = NULL;
@@ -682,6 +687,9 @@ struct channel *new_channel(struct peer *peer, u64 dbid,
 	if (last_sig)
 		channel->last_sig = *last_sig;
 	channel->last_htlc_sigs = tal_steal(channel, last_htlc_sigs);
+	channel->drop_to_chain_req = NULL;
+	channel->presign_queue = NULL;
+	channel->deferred_channeld_start = NULL;
 	channel->presign_commit_num = 0;
 	channel->presign_local_per_commit = NULL;
 	channel->presign_htlc_infos = NULL;

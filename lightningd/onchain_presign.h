@@ -1,6 +1,8 @@
 #ifndef LIGHTNING_LIGHTNINGD_ONCHAIN_PRESIGN_H
 #define LIGHTNING_LIGHTNINGD_ONCHAIN_PRESIGN_H
 #include "config.h"
+#include <ccan/tal/tal.h>
+#include <ccan/typesafe_cb/typesafe_cb.h>
 #include <stdbool.h>
 
 /* Specula keyless watchtower (Phase E, seam #1): the master-fd pre-sign
@@ -35,44 +37,107 @@
  * while the device is offline, completing the honest-close taxonomy.
  */
 
+struct bitcoin_signature;
+struct bitcoin_tx;
 struct channel;
+struct fee_states;
 struct htlc_in;
+struct preimage;
 struct pubkey;
 struct penalty_base;
 struct got_commitsig_htlc_info;
+struct watchtower_blob;
+
+/* Stash the local commitment's keyset ingredients on @channel for later
+ * fulfill-time (kind-5) HTLC-success sweep rebuilding. */
+void onchain_presign_stash_local(struct channel *channel,
+				 u64 commit_num,
+				 const struct pubkey *local_per_commit,
+				 const struct got_commitsig_htlc_info *htlc_infos);
 
 /* Pre-sign the current-state CLASS-B honest sweeps (kind 3 to_local-delayed +
- * kind 4 offered-HTLC-timeout) for the just-advanced local commitment
- * @commit_num (whose keyset is derived from @local_per_commit), and atomically
- * replace the store sweeps/ set.  @htlc_infos is the per-HTLC metadata aligned
- * 1:1 with channel->last_htlc_sigs.  Also stashes the keyset ingredients on the
- * channel for the fulfill-time kind-5 rebuild.  Call at commitment advance,
- * AFTER channel->last_htlc_sigs and channel->last_tx are set. */
-struct watchtower_blob **onchain_presign_current_sweeps(const tal_t *ctx,
-							struct channel *channel,
-							u64 commit_num,
-							const struct pubkey *local_per_commit,
-							const struct got_commitsig_htlc_info *htlc_infos);
+ * kind 4 offered-HTLC-timeout) asynchronously for local commitment @commit_num
+ * (@commit_tx, @htlc_sigs, @fee_states, @local_per_commit, @htlc_infos) before
+ * committing the advance to DB.  Cancelled cleanly if @ctx is freed. */
+#define onchain_presign_current_sweeps_async(ctx, channel, commit_num,	\
+					     commit_tx, htlc_sigs,	\
+					     fee_states,		\
+					     local_per_commit,		\
+					     htlc_infos, cb, cb_arg)	\
+	onchain_presign_current_sweeps_async_(				\
+		(ctx), (channel), (commit_num), (commit_tx),		\
+		(htlc_sigs), (fee_states), (local_per_commit),		\
+		(htlc_infos),						\
+		typesafe_cb_preargs(void, void *, (cb), (cb_arg),	\
+				    struct watchtower_blob **),		\
+		(cb_arg))
+void onchain_presign_current_sweeps_async_(
+	const tal_t *ctx,
+	struct channel *channel,
+	u64 commit_num,
+	const struct bitcoin_tx *commit_tx,
+	const struct bitcoin_signature *htlc_sigs,
+	const struct fee_states *fee_states,
+	const struct pubkey *local_per_commit,
+	const struct got_commitsig_htlc_info *htlc_infos,
+	void (*cb)(struct watchtower_blob **blobs, void *cb_arg),
+	void *cb_arg);
 
-/* Pre-sign + store the HTLC-success sweep (kind 5) for a just-fulfilled incoming
- * HTLC, using the preimage (only known now) + the stashed local keyset.  The JBA
- * fulfill hard-gate: returns true iff it is safe to release the preimage (a
- * durable success sweep is stored, or -- when the keyset stash is absent, e.g.
- * right after a restart -- best-effort on testnet).  Returns false when we HAVE
- * the ingredients but the sign or the durable store failed, so the caller defers
- * releasing the preimage this pass. */
-bool onchain_presign_htlc_success(struct channel *channel, struct htlc_in *hin);
+/* Pre-sign + store the HTLC-success sweep (kind 5) asynchronously for a
+ * just-fulfilled incoming HTLC, using @preimage + the stashed local keyset.
+ * Invokes @cb(true) iff it is safe to release @preimage.  Cancelled cleanly
+ * if @ctx or @hin is freed before completion. */
+#define onchain_presign_htlc_success_async(ctx, channel, hin, preimage,	\
+					   cb, cb_arg)			\
+	onchain_presign_htlc_success_async_(				\
+		(ctx), (channel), (hin), (preimage),			\
+		typesafe_cb_preargs(void, void *, (cb), (cb_arg),	\
+				    bool),				\
+		(cb_arg))
+void onchain_presign_htlc_success_async_(
+	const tal_t *ctx,
+	struct channel *channel,
+	struct htlc_in *hin,
+	const struct preimage *preimage,
+	void (*cb)(bool ok, void *cb_arg),
+	void *cb_arg);
 
-/* Phase F (kind 6): pre-sign the remote_htlc_to_us sweeps of OUR HTLC outputs on
- * the CURRENT peer commitment described by @pbase (its txid + per-HTLC metadata),
- * whose REMOTE keyset is derived from @remote_per_commit.  Builds the offered-by-us
- * (timeout, no preimage) legs now and stashes @pbase/@remote_per_commit on the
- * channel so onchain_presign_htlc_success() can add the received-by-us (preimage)
- * legs at fulfill time.  Merges kind 6 into the sweeps/ store WITHOUT clobbering
- * kinds 3/4/5.  Call at commitment advance (peer_sending_commitsig), when the
- * peer's new commitment (which they can broadcast) is known. */
-void onchain_presign_remote_htlc_sweeps(struct channel *channel,
-					const struct pubkey *remote_per_commit,
-					const struct penalty_base *pbase);
+/* Phase F (kind 6): pre-sign the remote_htlc_to_us sweeps asynchronously for
+ * OUR HTLC outputs on the CURRENT peer commitment described by @pbase.
+ * Merges kind 6 into the sweeps/ store WITHOUT clobbering kinds 3/4/5, then
+ * invokes @cb(@cb_arg).  Cancelled cleanly if @ctx is freed before completion. */
+#define onchain_presign_remote_htlc_sweeps_async(ctx, channel,		\
+						 remote_per_commit,	\
+						 pbase, fee_states,	\
+						 cb, cb_arg)		\
+	onchain_presign_remote_htlc_sweeps_async_(			\
+		(ctx), (channel), (remote_per_commit), (pbase),		\
+		(fee_states),						\
+		typesafe_cb(void, void *, (cb), (cb_arg)),		\
+		(cb_arg))
+void onchain_presign_remote_htlc_sweeps_async_(
+	const tal_t *ctx,
+	struct channel *channel,
+	const struct pubkey *remote_per_commit,
+	const struct penalty_base *pbase,
+	const struct fee_states *fee_states,
+	void (*cb)(void *cb_arg),
+	void *cb_arg);
+
+/* True if @channel has an in-flight or queued presign operation. */
+bool onchain_presign_has_pending(const struct channel *channel);
+
+/* Invoke @cb(@cb_arg) once all currently queued presign operations on
+ * @channel have completed (or immediately if none are pending).
+ * Cancelled cleanly if @ctx is freed first. */
+#define onchain_presign_when_idle(ctx, channel, cb, cb_arg)		\
+	onchain_presign_when_idle_((ctx), (channel),			\
+				   typesafe_cb(void, void *,		\
+					       (cb), (cb_arg)),		\
+				   (cb_arg))
+void onchain_presign_when_idle_(const tal_t *ctx,
+				struct channel *channel,
+				void (*cb)(void *cb_arg),
+				void *cb_arg);
 
 #endif /* LIGHTNING_LIGHTNINGD_ONCHAIN_PRESIGN_H */

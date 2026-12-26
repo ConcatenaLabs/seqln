@@ -23,6 +23,10 @@ bool hsm_capable(struct lightningd *ld, u32 msgtype);
 struct ext_key *hsm_init(struct lightningd *ld);
 void hsm_async_shutdown(struct lightningd *ld);
 
+/* If an async HSM request is pending when hsmd fails or closes, log the
+ * matching "EOF reading from HSM after <req>" diagnostic once. */
+void hsm_async_log_eof(struct lightningd *ld);
+
 /* Send request to hsmd, get response. */
 const u8 *hsm_sync_req(const tal_t *ctx,
 		       struct lightningd *ld,

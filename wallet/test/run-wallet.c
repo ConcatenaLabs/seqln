@@ -95,7 +95,7 @@ void broadcast_tx_(const tal_t *ctx UNNEEDED,
 				    bool success UNNEEDED,
 				    const char *err UNNEEDED,
 				    void *) UNNEEDED,
-		   bool (*refresh)(struct channel * UNNEEDED, const struct bitcoin_tx ** UNNEEDED, void *) UNNEEDED,
+		   enum refresh_result (*refresh)(struct channel * UNNEEDED, struct outgoing_tx * UNNEEDED, void *) UNNEEDED,
 		   void *cbarg TAKES UNNEEDED)
 { fprintf(stderr, "broadcast_tx_ called!\n"); abort(); }
 /* Generated stub for chain_mvt_index_created */
@@ -595,21 +595,45 @@ void notify_sendpay_failure(struct lightningd *ld UNNEEDED,
 void notify_sendpay_success(struct lightningd *ld UNNEEDED,
 			    const struct wallet_payment *payment UNNEEDED)
 { fprintf(stderr, "notify_sendpay_success called!\n"); abort(); }
-/* Generated stub for onchain_presign_current_sweeps */
-struct watchtower_blob **onchain_presign_current_sweeps(const tal_t *ctx UNNEEDED,
-							struct channel *channel UNNEEDED,
-							u64 commit_num UNNEEDED,
-							const struct pubkey *local_per_commit UNNEEDED,
-							const struct got_commitsig_htlc_info *htlc_infos UNNEEDED)
-{ fprintf(stderr, "onchain_presign_current_sweeps called!\n"); abort(); }
-/* Generated stub for onchain_presign_htlc_success */
-bool onchain_presign_htlc_success(struct channel *channel UNNEEDED, struct htlc_in *hin UNNEEDED)
-{ fprintf(stderr, "onchain_presign_htlc_success called!\n"); abort(); }
-/* Generated stub for onchain_presign_remote_htlc_sweeps */
-void onchain_presign_remote_htlc_sweeps(struct channel *channel UNNEEDED,
-					const struct pubkey *remote_per_commit UNNEEDED,
-					const struct penalty_base *pbase UNNEEDED)
-{ fprintf(stderr, "onchain_presign_remote_htlc_sweeps called!\n"); abort(); }
+/* Generated stub for onchain_presign_current_sweeps_async_ */
+void onchain_presign_current_sweeps_async_(
+	const tal_t *ctx UNNEEDED,
+	struct channel *channel UNNEEDED,
+	u64 commit_num UNNEEDED,
+	const struct bitcoin_tx *commit_tx UNNEEDED,
+	const struct bitcoin_signature *htlc_sigs UNNEEDED,
+	const struct fee_states *fee_states UNNEEDED,
+	const struct pubkey *local_per_commit UNNEEDED,
+	const struct got_commitsig_htlc_info *htlc_infos UNNEEDED,
+	void (*cb)(struct watchtower_blob **blobs, void *cb_arg) UNNEEDED,
+	void *cb_arg UNNEEDED)
+{ fprintf(stderr, "onchain_presign_current_sweeps_async_ called!\n"); abort(); }
+/* Generated stub for onchain_presign_htlc_success_async_ */
+void onchain_presign_htlc_success_async_(
+	const tal_t *ctx UNNEEDED,
+	struct channel *channel UNNEEDED,
+	struct htlc_in *hin UNNEEDED,
+	const struct preimage *preimage UNNEEDED,
+	void (*cb)(bool ok, void *cb_arg) UNNEEDED,
+	void *cb_arg UNNEEDED)
+{ fprintf(stderr, "onchain_presign_htlc_success_async_ called!\n"); abort(); }
+/* Generated stub for onchain_presign_remote_htlc_sweeps_async_ */
+void onchain_presign_remote_htlc_sweeps_async_(
+	const tal_t *ctx UNNEEDED,
+	struct channel *channel UNNEEDED,
+	const struct pubkey *remote_per_commit UNNEEDED,
+	const struct penalty_base *pbase UNNEEDED,
+	const struct fee_states *fee_states UNNEEDED,
+	void (*cb)(void *cb_arg) UNNEEDED,
+	void *cb_arg UNNEEDED)
+{ fprintf(stderr, "onchain_presign_remote_htlc_sweeps_async_ called!\n"); abort(); }
+/* Generated stub for onchain_presign_stash_local */
+void onchain_presign_stash_local(
+	struct channel *channel UNNEEDED,
+	u64 commit_num UNNEEDED,
+	const struct pubkey *local_per_commit UNNEEDED,
+	const struct got_commitsig_htlc_info *htlc_infos UNNEEDED)
+{ fprintf(stderr, "onchain_presign_stash_local called!\n"); abort(); }
 /* Generated stub for onchaind_funding_spent */
 enum watch_result onchaind_funding_spent(struct channel *channel UNNEEDED,
 					 const struct bitcoin_tx *tx UNNEEDED,

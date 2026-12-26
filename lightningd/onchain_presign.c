@@ -3,7 +3,7 @@
 #include <bitcoin/preimage.h>
 #include <bitcoin/script.h>
 #include <bitcoin/tx.h>
-#include <ccan/tal/tal.h>
+#include <ccan/list/list.h>
 #include <channeld/channeld_wiregen.h>
 #include <common/amount.h>
 #include <common/fee_states.h>
@@ -11,7 +11,9 @@
 #include <common/keyset.h>
 #include <common/penalty_base.h>
 #include <common/presign_templates.h>
+#include <common/timeout.h>
 #include <common/utils.h>
+#include <db/exec.h>
 #include <hsmd/hsmd_wiregen.h>
 #include <inttypes.h>
 #include <lightningd/channel.h>
@@ -89,65 +91,384 @@ static bool build_final_dest(struct channel *channel,
 	return true;
 }
 
-/* Master-fd (dbid 0) sign of an honest-close sweep; in keyless mode this
- * forwards to the browser device.  Returns false (fail-soft, never fatal --
- * B6) if the device REJECTs / returns a zero-length reply. */
-static bool master_sign_sweep(struct lightningd *ld,
-			      struct channel *channel,
-			      const u8 *sign_msg TAKES,
-			      struct bitcoin_signature *sig)
+/* Per-channel FIFO serialization queue for watchtower presign operations.
+ * Lives on struct channel (survives peer disconnects so durable watchtower
+ * store writes always complete) and ensures commitment advances and HTLC
+ * fulfill sweeps never interleave or clobber each other. */
+struct presign_waiter {
+	struct list_node list;
+	struct presign_queue *q;
+	void (*cb)(void *cb_arg);
+	void *cb_arg;
+};
+
+struct presign_item {
+	struct list_node list;
+	struct presign_queue *q;
+	bool started;
+	bool is_commit_advance;
+	void (*start)(struct presign_item *item);
+	void *req;
+};
+
+struct presign_queue {
+	struct channel *channel;
+	struct list_head items;
+	struct list_head waiters;
+	struct oneshot *kick_timer;
+};
+
+static void presign_queue_kick(struct presign_queue *q);
+
+static void presign_queue_kick_timer(struct presign_queue *q)
 {
-	const u8 *msg = hsm_sync_req(tmpctx, ld, sign_msg);
-	if (!msg || !fromwire_hsmd_sign_tx_reply(msg, sig))
-		return false;
-	return true;
+	struct lightningd *ld = q->channel->peer->ld;
+	bool outer_tx;
+
+	q->kick_timer = NULL;
+	if (!ld->wallet || !ld->wallet->db) {
+		presign_queue_kick(q);
+		return;
+	}
+	outer_tx = db_in_transaction(ld->wallet->db);
+	if (!outer_tx)
+		db_begin_transaction(ld->wallet->db);
+	presign_queue_kick(q);
+	if (!outer_tx)
+		db_commit_transaction(ld->wallet->db);
 }
 
-/* Build the current-state CLASS-B honest-close sweep set for @channel at
- * commitment @commit_num (whose LOCAL keyset is derived from @local_per_commit).
- *
- * IMPLEMENTED here (our own honest unilateral close):
- *   kind 3  WT_TMPL_TO_LOCAL_DELAYED_SWEEP  our to_local; witness <sig> <>, CSV
- *   kind 4  WT_TMPL_HTLC_TIMEOUT            offered HTLCs; 2-of-2 with the peer's
- *                                          stored remote_htlc_sig (last_htlc_sigs)
- * kind 5 (received-HTLC success) is preimage-gated and produced at fulfill time
- * (onchain_presign_htlc_success).
- *
- * kind 6 (WT_TMPL_REMOTE_HTLC_TO_US) -- defends when the PEER force-closes
- * honestly, sweeping OUR HTLC outputs on the REMOTE commitment -- is NOT built
- * here.  lightningd does not hold the remote commitment tx (channel->last_tx is
- * OURS); the remote commitment + its HTLC outpoints/amounts are built in
- * channeld's send_commit_part and threaded up via SENDING_COMMITSIG, so kind 6
- * is produced from that path (onchain_presign_remote_htlc_sweeps + the fulfill-
- * time received leg in onchain_presign_htlc_success), NOT from this GOT_COMMITSIG
- * path.  Split by leg, kind 6 is:
- *   - offered-by-us (times back to us, no preimage): built + master-signed +
- *     stored on EVERY advance in onchain_presign_remote_htlc_sweeps.
- *   - received-by-us (peer offered it TO us): PREIMAGE-GATED.  Before we hold the
- *     preimage there is no valid witness for the output (it just times back to
- *     the peer), so it is un-presignable keyless OR with keys -- inherently
- *     fulfill-time only, and IS built there (onchain_presign_htlc_success).
- * Two narrow fail-soft residual seams remain (both fall back to onchaind at real
- * force-close, device-online; neither is a fund-safety blocker):
- *   (a) the remote-commitment carrier is only threaded when the peer holds a
- *       non-dust to_local on their commitment (channeld.c: pbase requires
- *       direct_outputs[LOCAL]); in the degenerate case where the peer's balance
- *       is below dust no pbase is emitted, so no kind-6 is stashed for that
- *       advance.  The normal LSP-leaf topology (the peer/LSP holds routing
- *       capital) always has a non-dust peer to_local, so kind 6 fires on every
- *       advance there.
- *   (b) the REMOTE stash (presign_remote_pbase/_per_commit) is in-memory, so a
- *       fulfill in the window right after a restart, before the next advance
- *       re-stashes it, omits the received-by-us kind-6 leg (best-effort). */
-static struct watchtower_blob **build_current_sweeps(const tal_t *ctx,
-						     struct channel *channel,
-						     u64 commit_num,
-						     const struct pubkey *local_per_commit,
-						     const struct got_commitsig_htlc_info *htlc_infos)
+static void destroy_presign_queue(struct presign_queue *q)
 {
-	struct watchtower_blob **blobs
-		= tal_arr(ctx, struct watchtower_blob *, 0);
+	struct presign_item *item;
+	struct presign_waiter *w;
+
+	/* Detach all remaining items and waiters so their destructors never
+	 * touch freed list heads during reverse-order tal destruction. */
+	while ((item = list_pop(&q->items, struct presign_item, list)) != NULL)
+		item->q = NULL;
+	while ((w = list_pop(&q->waiters, struct presign_waiter, list)) != NULL)
+		w->q = NULL;
+	if (q->channel->presign_queue == q)
+		q->channel->presign_queue = NULL;
+}
+
+static struct presign_queue *presign_queue_get(struct channel *channel)
+{
+	if (!channel->presign_queue) {
+		struct presign_queue *q = tal(channel, struct presign_queue);
+		q->channel = channel;
+		list_head_init(&q->items);
+		list_head_init(&q->waiters);
+		q->kick_timer = NULL;
+		tal_add_destructor(q, destroy_presign_queue);
+		channel->presign_queue = q;
+	}
+	return channel->presign_queue;
+}
+
+static void destroy_presign_waiter(struct presign_waiter *w)
+{
+	if (w->q) {
+		list_del(&w->list);
+		w->q = NULL;
+	}
+}
+
+static void destroy_presign_item(struct presign_item *item)
+{
+	struct presign_queue *q = item->q;
+	bool was_started = item->started;
+
+	if (q) {
+		list_del(&item->list);
+		item->q = NULL;
+		/* If the active head item was cancelled (e.g., channeld died),
+		 * defer kicking the next queued item via a timer parented to q
+		 * so channel teardown cancels it automatically. */
+		if (was_started && !q->kick_timer
+		    && q->channel->peer->ld->state != LD_STATE_SHUTDOWN) {
+			q->kick_timer = new_reltimer(q->channel->peer->ld->timers,
+						     q, time_from_sec(0),
+						     presign_queue_kick_timer,
+						     q);
+		}
+	}
+}
+
+static void presign_queue_kick(struct presign_queue *q)
+{
+	struct presign_item *next;
+
+	q->kick_timer = tal_free(q->kick_timer);
+
+	next = list_top(&q->items, struct presign_item, list);
+	if (next) {
+		if (!next->started) {
+			next->started = true;
+			next->start(next);
+		}
+		return;
+	}
+
+	while (list_empty(&q->items)) {
+		struct presign_waiter *w = list_top(&q->waiters,
+						    struct presign_waiter,
+						    list);
+		void (*cb)(void *cb_arg);
+		void *cb_arg;
+
+		if (!w)
+			break;
+		cb = w->cb;
+		cb_arg = w->cb_arg;
+		tal_free(w);
+		cb(cb_arg);
+	}
+}
+
+static void presign_queue_enqueue(
+	const tal_t *ctx,
+	struct channel *channel,
+	bool is_commit_advance,
+	void (*start)(struct presign_item *item),
+	void *req,
+	struct presign_item **item_out)
+{
+	struct presign_queue *q = presign_queue_get(channel);
+	struct presign_item *item = tal(ctx, struct presign_item);
+	bool was_empty = list_empty(&q->items);
+
+	item->q = q;
+	item->started = false;
+	item->is_commit_advance = is_commit_advance;
+	item->start = start;
+	item->req = req;
+	*item_out = item;
+	list_add_tail(&q->items, &item->list);
+	tal_add_destructor(item, destroy_presign_item);
+
+	if (was_empty) {
+		q->kick_timer = tal_free(q->kick_timer);
+		item->started = true;
+		item->start(item);
+	}
+}
+
+static struct presign_queue *presign_item_detach(struct presign_item *item)
+{
+	struct presign_queue *q = item->q;
+
+	if (q) {
+		list_del(&item->list);
+		item->q = NULL;
+	}
+	return q;
+}
+
+static bool presign_queue_has_commit_advance(const struct presign_queue *q)
+{
+	const struct presign_item *item;
+
+	if (!q)
+		return false;
+	list_for_each(&q->items, item, list) {
+		if (item->is_commit_advance)
+			return true;
+	}
+	return false;
+}
+
+bool onchain_presign_has_pending(const struct channel *channel)
+{
+	return channel->presign_queue
+		&& !list_empty(&channel->presign_queue->items);
+}
+
+void onchain_presign_when_idle_(const tal_t *ctx,
+				struct channel *channel,
+				void (*cb)(void *cb_arg),
+				void *cb_arg)
+{
+	struct presign_queue *q;
+	struct presign_waiter *w;
+
+	if (!onchain_presign_has_pending(channel)) {
+		cb(cb_arg);
+		return;
+	}
+
+	q = presign_queue_get(channel);
+	w = tal(ctx, struct presign_waiter);
+	w->q = q;
+	w->cb = cb;
+	w->cb_arg = cb_arg;
+	list_add_tail(&q->waiters, &w->list);
+	tal_add_destructor(w, destroy_presign_waiter);
+}
+
+void onchain_presign_stash_local(struct channel *channel,
+				 u64 commit_num,
+				 const struct pubkey *local_per_commit,
+				 const struct got_commitsig_htlc_info *htlc_infos)
+{
+	channel->presign_commit_num = commit_num;
+	tal_free(channel->presign_local_per_commit);
+	channel->presign_local_per_commit
+		= tal_dup(channel, struct pubkey, local_per_commit);
+	tal_free(channel->presign_htlc_infos);
+	channel->presign_htlc_infos
+		= tal_dup_talarr(channel, struct got_commitsig_htlc_info,
+				 htlc_infos);
+}
+
+/* One pending async master-fd sweep signing job. */
+struct presign_job {
+	enum wt_tmpl_kind kind;
+	u64 commit_num;
+	u32 output_index;
+	struct amount_sat amount;
+	u32 deadline_delta;
+	u8 *wscript;
+	struct bitcoin_tx *tx;
+	u8 *sign_msg;
+	bool is_htlc_timeout;
+	struct bitcoin_signature remote_htlc_sig;
+	struct preimage *preimage;
+};
+
+struct current_sweeps_req {
+	struct channel *channel;
+	struct presign_item *item;
+	u64 commit_num;
+	struct presign_job *jobs;
+	size_t idx;
+	struct watchtower_blob **blobs;
+	void (*cb)(struct watchtower_blob **blobs, void *cb_arg);
+	void *cb_arg;
+};
+
+static void current_sweeps_sign_next(struct current_sweeps_req *req);
+
+static void current_sweeps_finish(struct current_sweeps_req *req)
+{
+	struct channel *channel = req->channel;
 	struct lightningd *ld = channel->peer->ld;
+	struct presign_queue *q = presign_item_detach(req->item);
+	void (*cb)(struct watchtower_blob **blobs, void *cb_arg) = req->cb;
+	void *cb_arg = req->cb_arg;
+	struct watchtower_blob **blobs;
+
+	if (tal_count(req->blobs) == 0) {
+		log_debug(channel->log,
+			  "onchain_presign: no CLASS-B current-state sweeps for "
+			  "commit %"PRIu64" (no to_local + no offered HTLCs); "
+			  "keeping prior stored set", req->commit_num);
+		tal_free(req);
+		cb(NULL, cb_arg);
+		if (q)
+			presign_queue_kick(q);
+		return;
+	}
+
+	/* The caller stores the set: kind-6 REMOTE_HTLC_TO_US sweeps and any
+	 * kind-5 HTLC_SUCCESS sweeps already stored for this commitment are
+	 * carried over. */
+	blobs = tal_steal(tmpctx, req->blobs);
+	{
+		struct watchtower_blob **stored
+			= wt_store_load_sweeps(tmpctx, ld, channel);
+		for (size_t i = 0; i < tal_count(stored); i++) {
+			if (stored[i]->kind == WT_TMPL_REMOTE_HTLC_TO_US
+			    || (stored[i]->kind == WT_TMPL_HTLC_SUCCESS
+				&& stored[i]->commit_num == req->commit_num))
+				tal_arr_expand(&blobs, tal_steal(blobs, stored[i]));
+		}
+	}
+	tal_free(req);
+	cb(blobs, cb_arg);
+	if (q)
+		presign_queue_kick(q);
+}
+
+static void current_sweeps_start(struct presign_item *item)
+{
+	struct current_sweeps_req *req = item->req;
+
+	if (tal_count(req->jobs) == 0) {
+		current_sweeps_finish(req);
+		return;
+	}
+	current_sweeps_sign_next(req);
+}
+
+static void current_sweeps_job_signed(const u8 *msg,
+				      struct current_sweeps_req *req)
+{
+	struct channel *channel = req->channel;
+	struct presign_job *job = &req->jobs[req->idx];
+	struct bitcoin_signature sig;
+
+	/* Fail-soft (B6): never fatal if device REJECTs. */
+	if (msg && fromwire_hsmd_sign_tx_reply(msg, &sig)) {
+		u8 **witness;
+
+		if (job->is_htlc_timeout)
+			witness = bitcoin_witness_htlc_timeout_tx(
+				job->tx, &sig, &job->remote_htlc_sig,
+				job->wscript);
+		else
+			witness = bitcoin_witness_sig_and_element(
+				job->tx, &sig, NULL, 0, job->wscript);
+		bitcoin_tx_input_set_witness(job->tx, 0, take(witness));
+		tal_arr_expand(&req->blobs,
+			       presign_blob(req->blobs, job->kind,
+					    job->commit_num,
+					    job->output_index,
+					    job->amount,
+					    job->deadline_delta,
+					    job->wscript, job->tx));
+	} else if (job->is_htlc_timeout) {
+		log_broken(channel->log,
+			   "onchain_presign: HTLC-timeout sign failed "
+			   "for output %u", job->output_index);
+	} else {
+		log_broken(channel->log,
+			   "onchain_presign: to_local sweep "
+			   "sign/build failed (commit %"PRIu64")",
+			   job->commit_num);
+	}
+
+	req->idx++;
+	if (req->idx < tal_count(req->jobs)) {
+		current_sweeps_sign_next(req);
+		return;
+	}
+	current_sweeps_finish(req);
+}
+
+static void current_sweeps_sign_next(struct current_sweeps_req *req)
+{
+	struct presign_job *job = &req->jobs[req->idx];
+	u8 *sign_msg = job->sign_msg;
+
+	job->sign_msg = NULL;
+	hsm_req(req, req->channel->peer->ld, take(sign_msg),
+		current_sweeps_job_signed, req);
+}
+
+/* Build the pending current-state CLASS-B honest-close sweep jobs for @channel
+ * at commitment @commit_num (whose LOCAL keyset is derived from
+ * @local_per_commit). */
+static void queue_current_sweep_jobs(struct current_sweeps_req *req,
+				     const struct bitcoin_tx *commit_tx,
+				     const struct bitcoin_signature *htlc_sigs,
+				     const struct fee_states *fee_states,
+				     const struct pubkey *local_per_commit,
+				     const struct got_commitsig_htlc_info *htlc_infos)
+{
+	struct channel *channel = req->channel;
+	u64 commit_num = req->commit_num;
 	struct keyset keyset;
 	struct bitcoin_txid our_last_txid;
 	u32 final_index;
@@ -171,11 +492,11 @@ static struct watchtower_blob **build_current_sweeps(const tal_t *ctx,
 	 * feerate is 0 for zero-fee-htlc anchors, else the LOCAL commitment
 	 * feerate. */
 	const u32 htlc_feerate = opt_anchors_zero_fee
-		? 0 : get_feerate(channel->fee_states, channel->opener, LOCAL);
+		? 0 : get_feerate(fee_states, channel->opener, LOCAL);
 
-	if (!channel->last_tx) {
-		log_debug(channel->log, "onchain_presign: no last_tx yet");
-		return blobs;
+	if (!commit_tx) {
+		log_debug(channel->log, "onchain_presign: no commit_tx yet");
+		return;
 	}
 
 	if (!derive_keyset(local_per_commit, &channel->local_basepoints,
@@ -184,17 +505,17 @@ static struct watchtower_blob **build_current_sweeps(const tal_t *ctx,
 		log_broken(channel->log,
 			   "onchain_presign: LOCAL keyset derivation failed for "
 			   "commit %"PRIu64, commit_num);
-		return blobs;
+		return;
 	}
 
 	if (!build_final_dest(channel, &final_index, &final_ext_key,
 			      &final_scriptpubkey)) {
 		log_broken(channel->log,
 			   "onchain_presign: final dest derivation failed");
-		return blobs;
+		return;
 	}
 
-	bitcoin_txid(channel->last_tx, &our_last_txid);
+	bitcoin_txid(commit_tx, &our_last_txid);
 
 	/* kind 3: our to_local delayed sweep (SINGLE|ACP so speculad fee-
 	 * attaches + RBFs).  Find the to_local output on our commitment by its
@@ -209,21 +530,14 @@ static struct watchtower_blob **build_current_sweeps(const tal_t *ctx,
 		struct amount_sat in_sats = AMOUNT_SAT(0);
 
 		outpoint.txid = our_last_txid;
-		for (size_t o = 0; o < channel->last_tx->wtx->num_outputs; o++) {
+		for (size_t o = 0; o < commit_tx->wtx->num_outputs; o++) {
 			const struct wally_tx_output *out
-				= &channel->last_tx->wtx->outputs[o];
+				= &commit_tx->wtx->outputs[o];
 			if (out->script_len == tal_bytelen(spk)
 			    && memcmp(out->script, spk, out->script_len) == 0) {
 				outpoint.n = o;
-				/* Asset-aware: read the raw to_local value WITHOUT asserting it is the
-				 * policy asset. On an asset-denominated channel the to_local output is in
-				 * channel->channel_asset, so the asserting bitcoin_tx_output_get_amount_sat()
-				 * would abort here — and this runs on EVERY commitsig (via
-				 * onchain_presign_current_sweeps), so it SIGABRTs BOTH sides of any asset
-				 * channel the instant a commitment is negotiated. presign_sweep_tx below is
-				 * handed channel->channel_asset, so the built sweep stays asset-correct. */
 				in_sats = amount_sat(bitcoin_tx_output_get_amount(
-					channel->last_tx, o).value);
+					commit_tx, o).value);
 				found = true;
 				break;
 			}
@@ -231,34 +545,30 @@ static struct watchtower_blob **build_current_sweeps(const tal_t *ctx,
 
 		if (found) {
 			struct bitcoin_tx *tx;
-			struct bitcoin_signature sig;
-			u8 **witness;
 
-			tx = presign_sweep_tx(tmpctx, &outpoint, in_sats, wscript,
+			tx = presign_sweep_tx(req->jobs, &outpoint, in_sats, wscript,
 					      /* CSV input sequence */
 					      our_to_self_delay, 0, 0, dust_limit,
 					      true /* SINGLE|ACP */,
 					      channel->channel_asset,
 					      &final_index, &final_ext_key,
 					      final_scriptpubkey);
-			if (tx
-			    && master_sign_sweep(ld, channel,
-						 take(towire_hsmd_sign_any_delayed_payment_to_us(
-							 NULL, commit_num, tx, wscript,
-							 0, &channel->peer->id,
-							 channel->dbid)),
-						 &sig)) {
-				/* to_local delayed branch: <local_delayedsig> <> */
-				witness = bitcoin_witness_sig_and_element(
-					tx, &sig, NULL, 0, wscript);
-				bitcoin_tx_input_set_witness(tx, 0, take(witness));
-				tal_arr_expand(&blobs,
-					       presign_blob(blobs,
-							    WT_TMPL_TO_LOCAL_DELAYED_SWEEP,
-							    commit_num, outpoint.n,
-							    in_sats,
-							    our_to_self_delay,
-							    wscript, tx));
+			if (tx) {
+				struct presign_job job;
+
+				memset(&job, 0, sizeof(job));
+				job.kind = WT_TMPL_TO_LOCAL_DELAYED_SWEEP;
+				job.commit_num = commit_num;
+				job.output_index = outpoint.n;
+				job.amount = in_sats;
+				job.deadline_delta = our_to_self_delay;
+				job.wscript = tal_dup_talarr(req->jobs, u8, wscript);
+				job.tx = tx;
+				job.sign_msg = towire_hsmd_sign_any_delayed_payment_to_us(
+					req->jobs, commit_num, tx, wscript,
+					0, &channel->peer->id, channel->dbid);
+				job.is_htlc_timeout = false;
+				tal_arr_expand(&req->jobs, job);
 			} else {
 				log_broken(channel->log,
 					   "onchain_presign: to_local sweep "
@@ -269,18 +579,17 @@ static struct watchtower_blob **build_current_sweeps(const tal_t *ctx,
 	}
 
 	/* kind 4: offered-HTLC timeout (2-of-2 with the peer's remote_htlc_sig).
-	 * htlc_infos[i] is aligned 1:1 with channel->last_htlc_sigs[i]. */
+	 * htlc_infos[i] is aligned 1:1 with htlc_sigs[i]. */
 	for (size_t i = 0; i < tal_count(htlc_infos); i++) {
 		const struct got_commitsig_htlc_info *h = &htlc_infos[i];
 		struct bitcoin_outpoint commit_outpoint;
 		u8 *commit_wscript;
 		struct bitcoin_tx *tx;
-		struct bitcoin_signature sig;
-		u8 **witness;
+		struct presign_job job;
 
 		if (!h->offered)
 			continue;
-		if (i >= tal_count(channel->last_htlc_sigs)) {
+		if (i >= tal_count(htlc_sigs)) {
 			log_broken(channel->log,
 				   "onchain_presign: htlc_info %zu has no matching "
 				   "remote_htlc_sig; skipping", i);
@@ -296,7 +605,7 @@ static struct watchtower_blob **build_current_sweeps(const tal_t *ctx,
 							    &keyset.self_revocation_key,
 							    opt_anchor_outputs,
 							    opt_anchors_zero_fee);
-		tx = htlc_timeout_tx(tmpctx, chainparams, &commit_outpoint,
+		tx = htlc_timeout_tx(req->jobs, chainparams, &commit_outpoint,
 				     commit_wscript, h->amount, h->cltv_expiry,
 				     our_to_self_delay, htlc_feerate, &keyset,
 				     opt_anchor_outputs, opt_anchors_zero_fee,
@@ -307,84 +616,61 @@ static struct watchtower_blob **build_current_sweeps(const tal_t *ctx,
 				   "for output %u (fee > value?)", h->output_index);
 			continue;
 		}
-		if (!master_sign_sweep(ld, channel,
-				       take(towire_hsmd_sign_any_local_htlc_tx(
-					       NULL, commit_num, tx, commit_wscript,
-					       hsm_anchors, 0, &channel->peer->id,
-					       channel->dbid)),
-				       &sig)) {
-			log_broken(channel->log,
-				   "onchain_presign: HTLC-timeout sign failed "
-				   "for output %u", h->output_index);
-			continue;
-		}
-		/* 2-of-2 witness: our sig + the peer's stored remote_htlc_sig. */
-		witness = bitcoin_witness_htlc_timeout_tx(tx, &sig,
-							  &channel->last_htlc_sigs[i],
-							  commit_wscript);
-		bitcoin_tx_input_set_witness(tx, 0, take(witness));
-		/* deadline_delta 0: broadcast-eligibility is the tx nLocktime
-		 * (== cltv_expiry, absolute), which speculad reads from the tx;
-		 * the 2nd-stage output then has its own CSV (our_to_self_delay)
-		 * before it can be swept to the wallet. */
-		tal_arr_expand(&blobs,
-			       presign_blob(blobs, WT_TMPL_HTLC_TIMEOUT,
-					    commit_num, h->output_index,
-					    amount_msat_to_sat_round_down(h->amount),
-					    0, commit_wscript, tx));
-	}
 
-	return blobs;
+		memset(&job, 0, sizeof(job));
+		job.kind = WT_TMPL_HTLC_TIMEOUT;
+		job.commit_num = commit_num;
+		job.output_index = h->output_index;
+		job.amount = amount_msat_to_sat_round_down(h->amount);
+		job.deadline_delta = 0;
+		job.wscript = tal_dup_talarr(req->jobs, u8, commit_wscript);
+		job.tx = tx;
+		job.sign_msg = towire_hsmd_sign_any_local_htlc_tx(
+			req->jobs, commit_num, tx, commit_wscript,
+			hsm_anchors, 0, &channel->peer->id, channel->dbid);
+		job.is_htlc_timeout = true;
+		job.remote_htlc_sig = htlc_sigs[i];
+		tal_arr_expand(&req->jobs, job);
+	}
 }
 
-struct watchtower_blob **onchain_presign_current_sweeps(const tal_t *ctx,
-							struct channel *channel,
-							u64 commit_num,
-							const struct pubkey *local_per_commit,
-							const struct got_commitsig_htlc_info *htlc_infos)
+void onchain_presign_current_sweeps_async_(
+	const tal_t *ctx,
+	struct channel *channel,
+	u64 commit_num,
+	const struct bitcoin_tx *commit_tx,
+	const struct bitcoin_signature *htlc_sigs,
+	const struct fee_states *fee_states,
+	const struct pubkey *local_per_commit,
+	const struct got_commitsig_htlc_info *htlc_infos,
+	void (*cb)(struct watchtower_blob **blobs, void *cb_arg),
+	void *cb_arg)
 {
-	struct lightningd *ld = channel->peer->ld;
-	struct watchtower_blob **blobs;
+	struct current_sweeps_req *req;
 
 	/* SEQUENTIA: these sweeps spend P2WSH outputs and pre-signed HTLC
 	 * transactions, which a taproot-covenant channel does not have; a
 	 * symmetric channel's store is its `sym` record. */
 	if (channel_has(channel, OPT_SEQ_TAPROOT_COVENANT)
-	    || channel_has(channel, OPT_SEQ_SYMMETRIC))
-		return NULL;
-
-	/* Stash the keyset ingredients for the fulfill-time (kind-5) rebuild:
-	 * the preimage is only known then, so onchain_presign_htlc_success()
-	 * re-derives the LOCAL keyset from these. */
-	channel->presign_commit_num = commit_num;
-	tal_free(channel->presign_local_per_commit);
-	channel->presign_local_per_commit
-		= tal_dup(channel, struct pubkey, local_per_commit);
-	tal_free(channel->presign_htlc_infos);
-	channel->presign_htlc_infos
-		= tal_dup_talarr(channel, struct got_commitsig_htlc_info,
-				 htlc_infos);
-
-	blobs = build_current_sweeps(ctx, channel, commit_num,
-				     local_per_commit, htlc_infos);
-	if (tal_count(blobs) == 0) {
-		log_debug(channel->log,
-			  "onchain_presign: no CLASS-B current-state sweeps for "
-			  "commit %"PRIu64" (no to_local + no offered HTLCs); "
-			  "keeping prior stored set", commit_num);
-		return tal_free(blobs);
+	    || channel_has(channel, OPT_SEQ_SYMMETRIC)) {
+		cb(NULL, cb_arg);
+		return;
 	}
-	/* The caller stores the set: kind-6 REMOTE_HTLC_TO_US sweeps are
-	 * not rebuilt here, so the stored ones are carried over. */
-	{
-		struct watchtower_blob **stored
-			= wt_store_load_sweeps(tmpctx, ld, channel);
-		for (size_t i = 0; i < tal_count(stored); i++) {
-			if (stored[i]->kind == WT_TMPL_REMOTE_HTLC_TO_US)
-				tal_arr_expand(&blobs, tal_steal(blobs, stored[i]));
-		}
-	}
-	return blobs;
+
+	req = tal(ctx, struct current_sweeps_req);
+	req->channel = channel;
+	req->item = NULL;
+	req->commit_num = commit_num;
+	req->jobs = tal_arr(req, struct presign_job, 0);
+	req->idx = 0;
+	req->blobs = tal_arr(req, struct watchtower_blob *, 0);
+	req->cb = cb;
+	req->cb_arg = cb_arg;
+
+	queue_current_sweep_jobs(req, commit_tx, htlc_sigs, fee_states,
+				 local_per_commit, htlc_infos);
+	presign_queue_enqueue(req, channel, true, current_sweeps_start, req,
+			      &req->item);
 }
 
 /* Our current LOCAL commitment number, used as the meta.current_commit_num guard
@@ -397,25 +683,21 @@ static u64 our_current_commit_num(const struct channel *channel)
 	return channel->next_index[LOCAL] - 1;
 }
 
-/* Build one remote_htlc_to_us sweep off the PEER commitment (@remote_txid) for
- * HTLC @h, DEVICE-signed via sign_any_remote_htlc_to_us(143).  @preimage != NULL
- * for the received-by-us leg (h->remote_offered true: peer offered it to us,
- * claim with the preimage); NULL for the offered-by-us timeout leg
- * (h->remote_offered false: we offered it, it times back to us).  Byte-exact with
- * onchaind's their_unilateral fulfill/htlc_expired builders.  Returns NULL
- * (fail-soft) on any dust / derivation / device-REJECT failure. */
-static struct watchtower_blob *
-build_remote_htlc_sweep(const tal_t *ctx,
-			struct channel *channel,
-			u64 our_commit_num,
-			u64 remote_commit_num,
-			const struct keyset *keyset,
-			const struct bitcoin_txid *remote_txid,
-			const struct pubkey *remote_per_commit,
-			const struct penalty_htlc *h,
-			const struct preimage *preimage)
+/* Prepare one remote_htlc_to_us sweep job off the PEER commitment
+ * (@remote_txid) for HTLC @h, to be DEVICE-signed via
+ * sign_any_remote_htlc_to_us(143).  Returns false (fail-soft) on dust /
+ * derivation failure. */
+static bool prepare_remote_htlc_sweep_job(const tal_t *ctx,
+					  struct channel *channel,
+					  u64 our_commit_num,
+					  const struct fee_states *fee_states,
+					  const struct keyset *keyset,
+					  const struct bitcoin_txid *remote_txid,
+					  const struct pubkey *remote_per_commit,
+					  const struct penalty_htlc *h,
+					  const struct preimage *preimage,
+					  struct presign_job *job)
 {
-	struct lightningd *ld = channel->peer->ld;
 	const bool opt_anchor_outputs
 		= channel_has(channel, OPT_ANCHOR_OUTPUTS_DEPRECATED);
 	const bool opt_anchors_zero_fee
@@ -425,23 +707,22 @@ build_remote_htlc_sweep(const tal_t *ctx,
 	/* Frozen SIGHASH_ALL feerate (no SINGLE|ACP for remote_htlc_to_us in the
 	 * signer yet -> speculad cannot fee-bump without anchors; see openIssue).
 	 * The commitment feerate is a reasonable frozen value. */
-	const u32 feerate = get_feerate(channel->fee_states, channel->opener, LOCAL);
+	const u32 feerate = get_feerate(fee_states ? fee_states : channel->fee_states,
+					channel->opener, LOCAL);
 	struct bitcoin_outpoint outpoint;
 	u8 *wscript;
 	u32 locktime, input_sequence;
 	struct bitcoin_tx *tx;
-	struct bitcoin_signature sig;
-	u8 **witness;
 	u32 final_index;
 	struct ext_key final_ext_key;
 	const u8 *final_scriptpubkey;
 
 	if (amount_sat_less_eq(h->amount, dust_limit))
-		return NULL;
+		return false;
 
 	if (!build_final_dest(channel, &final_index, &final_ext_key,
 			      &final_scriptpubkey))
-		return NULL;
+		return false;
 
 	outpoint.txid = *remote_txid;
 	outpoint.n = h->outnum;
@@ -454,7 +735,7 @@ build_remote_htlc_sweep(const tal_t *ctx,
 		/* Peer OFFERED it to us -> a received-by-us output; sweep with the
 		 * preimage.  wscript = htlc_offer (offered-type on THEIR commit). */
 		if (!preimage)
-			return NULL;
+			return false;
 		wscript = bitcoin_wscript_htlc_offer(tmpctx,
 						     &keyset->self_htlc_key,
 						     &keyset->other_htlc_key,
@@ -468,7 +749,7 @@ build_remote_htlc_sweep(const tal_t *ctx,
 		 * back to us; sweep after CLTV, no preimage. */
 		struct abs_locktime abstimeout;
 		if (!blocks_to_abs_locktime(h->cltv_expiry, &abstimeout))
-			return NULL;
+			return false;
 		wscript = bitcoin_wscript_htlc_receive(tmpctx, &abstimeout,
 						       &keyset->self_htlc_key,
 						       &keyset->other_htlc_key,
@@ -479,38 +760,27 @@ build_remote_htlc_sweep(const tal_t *ctx,
 		locktime = h->cltv_expiry;
 	}
 
-	tx = presign_sweep_tx(tmpctx, &outpoint, h->amount, wscript,
+	tx = presign_sweep_tx(ctx, &outpoint, h->amount, wscript,
 			      input_sequence, locktime, feerate, dust_limit,
 			      false /* SIGHASH_ALL: self-deducting frozen fee */,
 			      channel->channel_asset,
 			      &final_index, &final_ext_key, final_scriptpubkey);
 	if (!tx)
-		return NULL;
+		return false;
 
-	if (!master_sign_sweep(ld, channel,
-			       take(towire_hsmd_sign_any_remote_htlc_to_us(
-				       NULL, remote_per_commit, tx, wscript,
-				       hsm_anchors, 0, &channel->peer->id,
-				       channel->dbid)),
-			       &sig)) {
-		log_broken(channel->log,
-			   "onchain_presign: kind-6 sign failed for remote output "
-			   "%u (device REJECT?)", h->outnum);
-		return NULL;
-	}
-
-	/* Witness: <sig> <preimage> (received) or <sig> <> (timeout). */
-	witness = bitcoin_witness_sig_and_element(tx, &sig,
-						  preimage, preimage ? sizeof(*preimage) : 0,
-						  wscript);
-	bitcoin_tx_input_set_witness(tx, 0, take(witness));
-
-	(void)remote_commit_num;
-	/* deadline_delta 0: broadcast-eligibility is the tx nLocktime (0 for the
-	 * preimage leg, cltv for the timeout leg), which speculad reads from the
-	 * tx. */
-	return presign_blob(ctx, WT_TMPL_REMOTE_HTLC_TO_US, our_commit_num,
-			    h->outnum, h->amount, 0, wscript, tx);
+	memset(job, 0, sizeof(*job));
+	job->kind = WT_TMPL_REMOTE_HTLC_TO_US;
+	job->commit_num = our_commit_num;
+	job->output_index = h->outnum;
+	job->amount = h->amount;
+	job->deadline_delta = 0;
+	job->wscript = tal_dup_talarr(ctx, u8, wscript);
+	job->tx = tx;
+	job->sign_msg = towire_hsmd_sign_any_remote_htlc_to_us(
+		ctx, remote_per_commit, tx, wscript,
+		hsm_anchors, 0, &channel->peer->id, channel->dbid);
+	job->preimage = tal_dup_or_null(ctx, struct preimage, preimage);
+	return true;
 }
 
 /* Re-put the sweeps/ set = (all stored blobs of the kept kinds) + @add, dropping
@@ -542,32 +812,122 @@ static void merge_put_sweeps(struct channel *channel,
 			   tal_count(add), drop_kind);
 }
 
-void onchain_presign_remote_htlc_sweeps(struct channel *channel,
-					const struct pubkey *remote_per_commit,
-					const struct penalty_base *pbase)
+struct remote_sweeps_req {
+	struct channel *channel;
+	struct presign_item *item;
+	struct pubkey remote_per_commit;
+	struct penalty_base *pbase;
+	struct presign_job *jobs;
+	size_t idx;
+	struct watchtower_blob **blobs;
+	void (*cb)(void *cb_arg);
+	void *cb_arg;
+};
+
+static void remote_sweeps_sign_next(struct remote_sweeps_req *req);
+
+static void remote_sweeps_finish(struct remote_sweeps_req *req)
+{
+	struct channel *channel = req->channel;
+	struct presign_queue *q = presign_item_detach(req->item);
+	void (*cb)(void *cb_arg) = req->cb;
+	void *cb_arg = req->cb_arg;
+
+	/* Stash REMOTE commitment ingredients now that signing succeeded and
+	 * is about to commit. */
+	channel->presign_remote_commit_num = req->pbase->commitment_num;
+	tal_free(channel->presign_remote_per_commit);
+	channel->presign_remote_per_commit
+		= tal_dup(channel, struct pubkey, &req->remote_per_commit);
+	tal_free((void *)channel->presign_remote_pbase);
+	channel->presign_remote_pbase = tal_steal(channel, req->pbase);
+
+	/* Replace ALL prior kind-6 (they were bound to the previous, now-stale
+	 * remote commitment) with this remote commitment's timeout legs. */
+	merge_put_sweeps(channel, WT_TMPL_REMOTE_HTLC_TO_US, (u32)-1,
+			 req->blobs);
+	tal_free(req);
+	cb(cb_arg);
+	if (q)
+		presign_queue_kick(q);
+}
+
+static void remote_sweeps_start(struct presign_item *item)
+{
+	struct remote_sweeps_req *req = item->req;
+
+	if (tal_count(req->jobs) == 0) {
+		remote_sweeps_finish(req);
+		return;
+	}
+	remote_sweeps_sign_next(req);
+}
+
+static void remote_sweeps_job_signed(const u8 *msg,
+				     struct remote_sweeps_req *req)
+{
+	struct channel *channel = req->channel;
+	struct presign_job *job = &req->jobs[req->idx];
+	struct bitcoin_signature sig;
+
+	if (msg && fromwire_hsmd_sign_tx_reply(msg, &sig)) {
+		u8 **witness = bitcoin_witness_sig_and_element(
+			job->tx, &sig,
+			job->preimage,
+			job->preimage ? sizeof(*job->preimage) : 0,
+			job->wscript);
+		bitcoin_tx_input_set_witness(job->tx, 0, take(witness));
+		tal_arr_expand(&req->blobs,
+			       presign_blob(req->blobs,
+					    WT_TMPL_REMOTE_HTLC_TO_US,
+					    our_current_commit_num(channel),
+					    job->output_index,
+					    job->amount, 0,
+					    job->wscript, job->tx));
+	} else {
+		log_broken(channel->log,
+			   "onchain_presign: kind-6 sign failed for remote output "
+			   "%u (device REJECT?)", job->output_index);
+	}
+
+	req->idx++;
+	if (req->idx < tal_count(req->jobs)) {
+		remote_sweeps_sign_next(req);
+		return;
+	}
+	remote_sweeps_finish(req);
+}
+
+static void remote_sweeps_sign_next(struct remote_sweeps_req *req)
+{
+	struct presign_job *job = &req->jobs[req->idx];
+	u8 *sign_msg = job->sign_msg;
+
+	job->sign_msg = NULL;
+	hsm_req(req, req->channel->peer->ld, take(sign_msg),
+		remote_sweeps_job_signed, req);
+}
+
+void onchain_presign_remote_htlc_sweeps_async_(
+	const tal_t *ctx,
+	struct channel *channel,
+	const struct pubkey *remote_per_commit,
+	const struct penalty_base *pbase,
+	const struct fee_states *fee_states,
+	void (*cb)(void *cb_arg),
+	void *cb_arg)
 {
 	struct keyset keyset;
-	struct watchtower_blob **add;
+	struct remote_sweeps_req *req;
+	struct penalty_base *pb;
 	const bool static_remotekey
 		= pbase->commitment_num >= channel->static_remotekey_start[REMOTE];
 
 	/* SEQUENTIA: see onchain_presign_current_sweeps. */
 	if (channel_has(channel, OPT_SEQ_TAPROOT_COVENANT)
-	    || channel_has(channel, OPT_SEQ_SYMMETRIC))
+	    || channel_has(channel, OPT_SEQ_SYMMETRIC)) {
+		cb(cb_arg);
 		return;
-
-	/* Stash the REMOTE commitment ingredients for the fulfill-time
-	 * received-by-us (kind-6, preimage) rebuild. */
-	channel->presign_remote_commit_num = pbase->commitment_num;
-	tal_free(channel->presign_remote_per_commit);
-	channel->presign_remote_per_commit
-		= tal_dup(channel, struct pubkey, remote_per_commit);
-	tal_free((void *)channel->presign_remote_pbase);
-	{
-		struct penalty_base *pb
-			= tal_dup(channel, struct penalty_base, pbase);
-		pb->htlcs = tal_dup_talarr(pb, struct penalty_htlc, pbase->htlcs);
-		channel->presign_remote_pbase = pb;
 	}
 
 	/* REMOTE keyset: self = the peer (output owner), other = us. */
@@ -576,34 +936,242 @@ void onchain_presign_remote_htlc_sweeps(struct channel *channel,
 		log_broken(channel->log,
 			   "onchain_presign: kind-6 REMOTE keyset derivation failed "
 			   "for remote commit %"PRIu64, pbase->commitment_num);
+		cb(cb_arg);
 		return;
 	}
 
+	req = tal(ctx, struct remote_sweeps_req);
+	req->channel = channel;
+	req->item = NULL;
+	req->remote_per_commit = *remote_per_commit;
+	pb = tal_dup(req, struct penalty_base, pbase);
+	pb->htlcs = tal_dup_talarr(pb, struct penalty_htlc, pbase->htlcs);
+	req->pbase = pb;
+	req->jobs = tal_arr(req, struct presign_job, 0);
+	req->idx = 0;
+	req->blobs = tal_arr(req, struct watchtower_blob *, 0);
+	req->cb = cb;
+	req->cb_arg = cb_arg;
+
 	/* Build the offered-by-us (timeout, no preimage) legs now; the
 	 * received-by-us (preimage) legs are added at fulfill. */
-	add = tal_arr(tmpctx, struct watchtower_blob *, 0);
 	for (size_t i = 0; i < tal_count(pbase->htlcs); i++) {
 		const struct penalty_htlc *h = &pbase->htlcs[i];
-		struct watchtower_blob *b;
+		struct presign_job job;
 
 		if (h->remote_offered)
 			continue;	/* received-by-us: deferred to fulfill */
-		b = build_remote_htlc_sweep(add, channel,
-					    our_current_commit_num(channel),
-					    pbase->commitment_num, &keyset,
-					    &pbase->txid, remote_per_commit, h,
-					    NULL);
-		if (b)
-			tal_arr_expand(&add, b);
+		if (prepare_remote_htlc_sweep_job(req->jobs, channel,
+						  our_current_commit_num(channel),
+						  fee_states,
+						  &keyset, &pbase->txid,
+						  remote_per_commit, h, NULL,
+						  &job))
+			tal_arr_expand(&req->jobs, job);
 	}
 
-	/* Replace ALL prior kind-6 (they were bound to the previous, now-stale
-	 * remote commitment) with this remote commitment's timeout legs. */
-	merge_put_sweeps(channel, WT_TMPL_REMOTE_HTLC_TO_US, (u32)-1, add);
+	presign_queue_enqueue(req, channel, true, remote_sweeps_start, req,
+			      &req->item);
 }
 
-bool onchain_presign_htlc_success(struct channel *channel, struct htlc_in *hin)
+struct htlc_success_presign_req {
+	struct channel *channel;
+	struct presign_item *item;
+	struct htlc_in *hin;
+	struct preimage preimage;
+	u64 commit_num;
+	struct bitcoin_txid commit_txid;
+	u32 output_index;
+	struct amount_sat amount;
+	u8 *commit_wscript;
+	struct bitcoin_tx *tx;
+	struct bitcoin_signature remote_htlc_sig;
+	/* Optional kind-6 job for peer's commitment */
+	bool has_remote6;
+	u64 remote_commit_num;
+	struct presign_job remote6_job;
+	void (*cb)(bool ok, void *cb_arg);
+	void *cb_arg;
+};
+
+static void htlc_success_start(struct presign_item *item);
+
+static void htlc_success_hin_destroyed(struct htlc_in *hin UNUSED,
+				       struct htlc_success_presign_req *req)
 {
+	/* Clear hin and free req; destroy_presign_item schedules a DB-guarded
+	 * 0-second kick_timer on q instead of kicking synchronously inside
+	 * free_htlcs() / channel teardown. */
+	req->hin = NULL;
+	tal_free(req);
+}
+
+static void destroy_htlc_success_presign_req(struct htlc_success_presign_req *req)
+{
+	if (req->hin)
+		tal_del_destructor2(req->hin, htlc_success_hin_destroyed, req);
+}
+
+static void htlc_success_complete(struct htlc_success_presign_req *req, bool ok)
+{
+	struct presign_queue *q = presign_item_detach(req->item);
+	void (*cb)(bool ok, void *cb_arg) = req->cb;
+	void *cb_arg = req->cb_arg;
+
+	tal_free(req);
+	cb(ok, cb_arg);
+	if (q)
+		presign_queue_kick(q);
+}
+
+static void htlc_success_finish(struct htlc_success_presign_req *req,
+				struct watchtower_blob *b6)
+{
+	struct channel *channel = req->channel;
+	struct lightningd *ld = channel->peer->ld;
+	struct htlc_in *hin = req->hin;
+	struct watchtower_blob **stored, **out;
+	struct presign_queue *q = req->item ? req->item->q : NULL;
+	struct bitcoin_txid cur_last_txid;
+	bool local_stale;
+	bool ok;
+
+	/* If a newer local or remote commitment arrived or is already queued
+	 * behind us while signing, do NOT store a stale sweep or release the
+	 * preimage: re-enqueue behind the queued commitment advance so we
+	 * rebuild against the latest commitment(s) first. */
+	local_stale = (channel->presign_commit_num != req->commit_num)
+		|| presign_queue_has_commit_advance(q);
+	if (!local_stale && channel->last_tx) {
+		bitcoin_txid(channel->last_tx, &cur_last_txid);
+		if (!bitcoin_txid_eq(&cur_last_txid, &req->commit_txid))
+			local_stale = true;
+	}
+	if (local_stale) {
+		q = presign_item_detach(req->item);
+		req->item = tal_free(req->item);
+		req->commit_wscript = tal_free(req->commit_wscript);
+		req->tx = tal_free(req->tx);
+		req->remote6_job.wscript = tal_free(req->remote6_job.wscript);
+		req->remote6_job.tx = tal_free(req->remote6_job.tx);
+		req->remote6_job.sign_msg = tal_free(req->remote6_job.sign_msg);
+		req->remote6_job.preimage = tal_free(req->remote6_job.preimage);
+		req->has_remote6 = false;
+		presign_queue_enqueue(req, channel, false, htlc_success_start,
+				      req, &req->item);
+		if (q)
+			presign_queue_kick(q);
+		return;
+	}
+
+	/* Drop kind-6 blob if the remote commitment moved on while signing. */
+	if (b6 && (!channel->presign_remote_pbase
+		   || channel->presign_remote_commit_num != req->remote_commit_num))
+		b6 = NULL;
+
+	/* Merge into the stored CLASS-B set WITHOUT clobbering kinds 3/4 (or a
+	 * prior kind-5/6 for another HTLC): load, drop any existing kind-5 for
+	 * this same output (idempotent re-fulfill) and any prior kind-6 for the
+	 * matching remote output, append the new one(s), re-put. */
+	stored = wt_store_load_sweeps(tmpctx, ld, channel);
+	out = tal_arr(tmpctx, struct watchtower_blob *, 0);
+	for (size_t i = 0; i < tal_count(stored); i++) {
+		if (stored[i]->kind == WT_TMPL_HTLC_SUCCESS
+		    && stored[i]->output_index == req->output_index)
+			continue;
+		if (b6 && stored[i]->kind == WT_TMPL_REMOTE_HTLC_TO_US
+		    && stored[i]->output_index == req->remote6_job.output_index)
+			continue;
+		tal_arr_expand(&out, stored[i]);
+	}
+	tal_arr_expand(&out,
+		       presign_blob(out, WT_TMPL_HTLC_SUCCESS, req->commit_num,
+				    req->output_index, req->amount,
+				    0, req->commit_wscript, req->tx));
+	if (b6)
+		tal_arr_expand(&out, b6);
+
+	ok = wt_store_put_sweeps(ld, channel, req->commit_num, out);
+	if (!ok) {
+		log_broken(channel->log,
+			   "onchain_presign: failed storing HTLC-success sweep "
+			   "for htlc %"PRIu64"; deferring preimage release",
+			   hin->key.id);
+	} else {
+		log_debug(channel->log,
+			  "onchain_presign: durable HTLC-success sweep stored for htlc "
+			  "%"PRIu64" (output %u); releasing preimage",
+			  hin->key.id, req->output_index);
+	}
+	htlc_success_complete(req, ok);
+}
+
+static void htlc_success_kind6_signed(const u8 *msg,
+				      struct htlc_success_presign_req *req)
+{
+	struct channel *channel = req->channel;
+	struct presign_job *job = &req->remote6_job;
+	struct bitcoin_signature sig;
+	struct watchtower_blob *b6 = NULL;
+
+	if (msg && fromwire_hsmd_sign_tx_reply(msg, &sig)) {
+		u8 **witness = bitcoin_witness_sig_and_element(
+			job->tx, &sig,
+			&req->preimage, sizeof(req->preimage),
+			job->wscript);
+		bitcoin_tx_input_set_witness(job->tx, 0, take(witness));
+		b6 = presign_blob(tmpctx, WT_TMPL_REMOTE_HTLC_TO_US,
+				  our_current_commit_num(channel),
+				  job->output_index, job->amount, 0,
+				  job->wscript, job->tx);
+	} else {
+		log_broken(channel->log,
+			   "onchain_presign: kind-6 sign failed for remote output "
+			   "%u (device REJECT?)", job->output_index);
+	}
+
+	htlc_success_finish(req, b6);
+}
+
+static void htlc_success_kind5_signed(const u8 *msg,
+				      struct htlc_success_presign_req *req)
+{
+	struct channel *channel = req->channel;
+	struct lightningd *ld = channel->peer->ld;
+	struct bitcoin_signature sig;
+	u8 **witness;
+
+	if (!msg || !fromwire_hsmd_sign_tx_reply(msg, &sig)) {
+		log_broken(channel->log,
+			   "onchain_presign: HTLC-success sign failed for htlc "
+			   "%"PRIu64" (device REJECT?)", req->hin->key.id);
+		htlc_success_complete(req, false);
+		return;
+	}
+
+	/* 2-of-2 witness: our sig + the peer's remote_htlc_sig + the preimage. */
+	witness = bitcoin_witness_htlc_success_tx(req->tx, &sig,
+						  &req->remote_htlc_sig,
+						  &req->preimage,
+						  req->commit_wscript);
+	bitcoin_tx_input_set_witness(req->tx, 0, take(witness));
+
+	if (req->has_remote6) {
+		u8 *sign_msg = req->remote6_job.sign_msg;
+		req->remote6_job.sign_msg = NULL;
+		hsm_req(req, ld, take(sign_msg),
+			htlc_success_kind6_signed, req);
+		return;
+	}
+
+	htlc_success_finish(req, NULL);
+}
+
+static void htlc_success_start(struct presign_item *item)
+{
+	struct htlc_success_presign_req *req = item->req;
+	struct channel *channel = req->channel;
+	struct htlc_in *hin = req->hin;
 	struct lightningd *ld = channel->peer->ld;
 	struct keyset keyset;
 	struct bitcoin_txid our_last_txid;
@@ -613,29 +1181,21 @@ bool onchain_presign_htlc_success(struct channel *channel, struct htlc_in *hin)
 	size_t match_i = 0;
 	u8 *commit_wscript;
 	struct bitcoin_tx *tx;
-	struct bitcoin_signature sig;
-	u8 **witness;
-	struct watchtower_blob **stored, **out;
 	const u64 commit_num = channel->presign_commit_num;
 	bool static_remotekey, opt_anchor_outputs, opt_anchors_zero_fee, hsm_anchors;
 	u32 htlc_feerate, our_to_self_delay;
-
-	/* SEQUENTIA: see onchain_presign_current_sweeps.  Nothing to store
-	 * first, so the preimage may go. */
-	if (channel_has(channel, OPT_SEQ_TAPROOT_COVENANT)
-	    || channel_has(channel, OPT_SEQ_SYMMETRIC))
-		return true;
 
 	/* Best-effort on testnet: if the keyset stash is absent (e.g. right
 	 * after a restart, before the next commitment advance) we cannot build
 	 * the success sweep.  Do NOT stall fulfilment -- release best-effort. */
 	if (!channel->presign_local_per_commit || !channel->last_tx
-	    || !channel->last_htlc_sigs || !hin->preimage) {
+	    || !channel->last_htlc_sigs) {
 		log_debug(channel->log,
 			  "onchain_presign: HTLC-success sweep for htlc %"PRIu64
 			  " not buildable (keyset stash absent); releasing "
 			  "preimage best-effort", hin->key.id);
-		return true;
+		htlc_success_complete(req, true);
+		return;
 	}
 
 	/* Find this incoming (received-by-us) HTLC in the current-commitment
@@ -662,13 +1222,15 @@ bool onchain_presign_htlc_success(struct channel *channel, struct htlc_in *hin)
 			  "onchain_presign: htlc %"PRIu64" not a current-commitment "
 			  "received output; releasing preimage best-effort",
 			  hin->key.id);
-		return true;
+		htlc_success_complete(req, true);
+		return;
 	}
 	if (match_i >= tal_count(channel->last_htlc_sigs)) {
 		log_broken(channel->log,
 			   "onchain_presign: htlc %"PRIu64" has no remote_htlc_sig",
 			   hin->key.id);
-		return false;
+		htlc_success_complete(req, false);
+		return;
 	}
 
 	static_remotekey = commit_num >= channel->static_remotekey_start[LOCAL];
@@ -686,14 +1248,16 @@ bool onchain_presign_htlc_success(struct channel *channel, struct htlc_in *hin)
 		log_broken(channel->log,
 			   "onchain_presign: keyset derivation failed for htlc "
 			   "%"PRIu64, hin->key.id);
-		return false;
+		htlc_success_complete(req, false);
+		return;
 	}
 
 	if (!blocks_to_abs_locktime(match->cltv_expiry, &abstimeout)) {
 		log_broken(channel->log,
 			   "onchain_presign: bad cltv %u for htlc %"PRIu64,
 			   match->cltv_expiry, hin->key.id);
-		return false;
+		htlc_success_complete(req, false);
+		return;
 	}
 
 	bitcoin_txid(channel->last_tx, &our_last_txid);
@@ -715,34 +1279,22 @@ bool onchain_presign_htlc_success(struct channel *channel, struct htlc_in *hin)
 		log_broken(channel->log,
 			   "onchain_presign: HTLC-success build failed for htlc "
 			   "%"PRIu64" (fee > value?)", hin->key.id);
-		return false;
+		htlc_success_complete(req, false);
+		return;
 	}
 
-	if (!master_sign_sweep(ld, channel,
-			       take(towire_hsmd_sign_any_local_htlc_tx(
-				       NULL, commit_num, tx, commit_wscript,
-				       hsm_anchors, 0, &channel->peer->id,
-				       channel->dbid)),
-			       &sig)) {
-		log_broken(channel->log,
-			   "onchain_presign: HTLC-success sign failed for htlc "
-			   "%"PRIu64" (device REJECT?)", hin->key.id);
-		return false;
-	}
+	req->commit_num = commit_num;
+	req->commit_txid = our_last_txid;
+	req->output_index = match->output_index;
+	req->amount = amount_msat_to_sat_round_down(match->amount);
+	req->commit_wscript = tal_dup_talarr(req, u8, commit_wscript);
+	req->tx = tal_steal(req, tx);
+	req->remote_htlc_sig = channel->last_htlc_sigs[match_i];
+	req->has_remote6 = false;
+	req->remote_commit_num = 0;
 
-	/* 2-of-2 witness: our sig + the peer's remote_htlc_sig + the preimage. */
-	witness = bitcoin_witness_htlc_success_tx(tx, &sig,
-						  &channel->last_htlc_sigs[match_i],
-						  hin->preimage, commit_wscript);
-	bitcoin_tx_input_set_witness(tx, 0, take(witness));
-
-	/* Phase F (kind 6): the SAME received HTLC can also be swept off the PEER
-	 * commitment (remote_htlc_to_us, preimage-gated) if the peer honestly
-	 * force-closes.  Rebuild it here (the preimage is only known now) from the
-	 * stashed REMOTE commitment metadata; best-effort -- absent metadata (e.g.
-	 * right after a restart) simply omits it. */
-	struct watchtower_blob *b6 = NULL;
-	u32 remote_out6 = (u32)-1;
+	/* Phase F (kind 6): prepare the matching remote_htlc_to_us sweep off
+	 * the PEER commitment if stashed metadata is available. */
 	if (channel->presign_remote_pbase && channel->presign_remote_per_commit) {
 		const struct penalty_base *rpb = channel->presign_remote_pbase;
 		const bool rstatic = rpb->commitment_num
@@ -759,52 +1311,56 @@ bool onchain_presign_htlc_success(struct channel *channel, struct htlc_in *hin)
 					continue;
 				if (!sha256_eq(&h->payment_hash, &hin->payment_hash))
 					continue;
-				b6 = build_remote_htlc_sweep(tmpctx, channel,
-							     our_current_commit_num(channel),
-							     rpb->commitment_num,
-							     &rkeyset, &rpb->txid,
-							     channel->presign_remote_per_commit,
-							     h, hin->preimage);
-				remote_out6 = h->outnum;
+				if (prepare_remote_htlc_sweep_job(
+					    req, channel,
+					    our_current_commit_num(channel),
+					    NULL,
+					    &rkeyset, &rpb->txid,
+					    channel->presign_remote_per_commit,
+					    h, &req->preimage,
+					    &req->remote6_job)) {
+					req->has_remote6 = true;
+					req->remote_commit_num = rpb->commitment_num;
+				}
 				break;
 			}
 		}
 	}
 
-	/* Merge into the stored CLASS-B set WITHOUT clobbering kinds 3/4 (or a
-	 * prior kind-5/6 for another HTLC): load, drop any existing kind-5 for
-	 * this same output (idempotent re-fulfill) and any prior kind-6 for the
-	 * matching remote output, append the new one(s), re-put. */
-	stored = wt_store_load_sweeps(tmpctx, ld, channel);
-	out = tal_arr(tmpctx, struct watchtower_blob *, 0);
-	for (size_t i = 0; i < tal_count(stored); i++) {
-		if (stored[i]->kind == WT_TMPL_HTLC_SUCCESS
-		    && stored[i]->output_index == match->output_index)
-			continue;
-		if (b6 && stored[i]->kind == WT_TMPL_REMOTE_HTLC_TO_US
-		    && stored[i]->output_index == remote_out6)
-			continue;
-		tal_arr_expand(&out, stored[i]);
-	}
-	tal_arr_expand(&out,
-		       presign_blob(out, WT_TMPL_HTLC_SUCCESS, commit_num,
-				    match->output_index,
-				    amount_msat_to_sat_round_down(match->amount),
-				    0, commit_wscript, tx));
-	if (b6)
-		tal_arr_expand(&out, b6);
+	hsm_req(req, ld,
+		take(towire_hsmd_sign_any_local_htlc_tx(
+			NULL, commit_num, req->tx, req->commit_wscript,
+			hsm_anchors, 0, &channel->peer->id, channel->dbid)),
+		htlc_success_kind5_signed, req);
+}
 
-	if (!wt_store_put_sweeps(ld, channel, commit_num, out)) {
-		log_broken(channel->log,
-			   "onchain_presign: failed storing HTLC-success sweep "
-			   "for htlc %"PRIu64"; deferring preimage release",
-			   hin->key.id);
-		return false;
+void onchain_presign_htlc_success_async_(
+	const tal_t *ctx,
+	struct channel *channel,
+	struct htlc_in *hin,
+	const struct preimage *preimage,
+	void (*cb)(bool ok, void *cb_arg),
+	void *cb_arg)
+{
+	struct htlc_success_presign_req *req;
+
+	/* SEQUENTIA: see onchain_presign_current_sweeps.  Nothing to store
+	 * first, so the preimage may go. */
+	if (channel_has(channel, OPT_SEQ_TAPROOT_COVENANT)
+	    || channel_has(channel, OPT_SEQ_SYMMETRIC)) {
+		cb(true, cb_arg);
+		return;
 	}
 
-	log_debug(channel->log,
-		  "onchain_presign: durable HTLC-success sweep stored for htlc "
-		  "%"PRIu64" (output %u); releasing preimage",
-		  hin->key.id, match->output_index);
-	return true;
+	req = talz(ctx, struct htlc_success_presign_req);
+	req->channel = channel;
+	req->hin = hin;
+	req->preimage = *preimage;
+	req->cb = cb;
+	req->cb_arg = cb_arg;
+	tal_add_destructor(req, destroy_htlc_success_presign_req);
+	tal_add_destructor2(hin, htlc_success_hin_destroyed, req);
+
+	presign_queue_enqueue(req, channel, false, htlc_success_start, req,
+			      &req->item);
 }

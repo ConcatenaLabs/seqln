@@ -25,17 +25,30 @@ struct asset_fee_rate {
 	u64 scaled_value;
 };
 
+/* Return value of outgoing_tx->refresh callback */
+enum refresh_result {
+	/* Delete this outgoing_tx; do not broadcast. */
+	REFRESH_DELETE,
+	/* Broadcast otx->tx as usual. */
+	REFRESH_SEND,
+	/* Defer sending otx->tx while an async refresh is in flight. */
+	REFRESH_DEFER,
+};
+
 /* Off topology->outgoing_txs */
 struct outgoing_tx {
 	struct channel *channel;
 	const struct bitcoin_tx *tx;
 	struct bitcoin_txid txid;
+	struct bitcoin_txid *prev_txids;
+	bool in_map;
+	bool sent_once;
 	u32 minblock;
 	bool allowhighfees;
 	const char *cmd_id;
 	bool (*finished)(struct channel *channel, const struct bitcoin_tx *,
 			 bool success, const char *err, void *arg);
-	bool (*refresh)(struct channel *, const struct bitcoin_tx **, void *arg);
+	enum refresh_result (*refresh)(struct channel *, struct outgoing_tx *, void *arg);
 	void *cbarg;
 };
 
@@ -293,10 +306,10 @@ u32 default_locktime(const struct chain_topology *topo);
 					  struct channel *,		\
 					  const struct bitcoin_tx *,	\
 					  bool, const char *),		\
-		      typesafe_cb_preargs(bool, void *,			\
+		      typesafe_cb_preargs(enum refresh_result, void *,	\
 					  (refresh), (cbarg),		\
 					  struct channel *,		\
-					  const struct bitcoin_tx **),	\
+					  struct outgoing_tx *),	\
 		      (cbarg))
 
 void broadcast_tx_(const tal_t *ctx,
@@ -309,8 +322,17 @@ void broadcast_tx_(const tal_t *ctx,
 				    bool success,
 				    const char *err,
 				    void *),
-		   bool (*refresh)(struct channel *, const struct bitcoin_tx **, void *),
+		   enum refresh_result (*refresh)(struct channel *, struct outgoing_tx *, void *),
 		   void *cbarg TAKES);
+
+/* True if @otx's current txid or any previously broadcast RBF version is confirmed. */
+bool outgoing_tx_confirmed(const struct chain_topology *topo,
+			   const struct outgoing_tx *otx);
+
+/* Replace @otx's transaction (e.g. after async RBF signing) and broadcast it
+ * immediately if @otx is not yet mined and past minblock. */
+void outgoing_tx_replace(struct outgoing_tx *otx,
+			 const struct bitcoin_tx *newtx TAKES);
 
 struct chain_topology *new_topology(struct lightningd *ld, struct logger *log);
 void setup_topology(struct chain_topology *topology);

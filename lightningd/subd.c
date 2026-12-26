@@ -14,6 +14,7 @@
 #include <db/exec.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <lightningd/hsm_control.h>
 #include <lightningd/lightningd.h>
 #include <lightningd/log_status.h>
 #include <lightningd/peer_fd.h>
@@ -413,6 +414,9 @@ static bool log_status_fail(struct subd *sd, const u8 *msg)
 	assert(name);
 
 	log_broken(sd->log, "%s: %s", name, desc);
+
+	if (sd == sd->ld->hsm)
+		hsm_async_log_eof(sd->ld);
 
 	if (sd->ld->dev_subdaemon_fail)
 		exit(1);

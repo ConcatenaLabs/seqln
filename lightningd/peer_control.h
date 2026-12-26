@@ -195,22 +195,22 @@ void peer_channels_cleanup(struct peer *peer);
 /* Ancient (0.7.0 and before) releases could create invalid commitment txs! */
 bool invalid_last_tx(const struct bitcoin_tx *tx);
 
-/* Specula watchtower Phase F (preemptive close): device-sign OUR current
- * commitment (@last_tx + the peer's @last_sig) into a fully-witnessed 2-of-2
- * unilateral close, so it can be stored in the preempt slot at advance time
- * (device online) and broadcast by speculad while the device is offline.  This
- * is a MASTER-fd op (keyless-forwarded to the device); fatal on a bad reply. */
-struct bitcoin_tx *sign_last_tx(const tal_t *ctx,
-				const struct channel *channel,
-				const struct bitcoin_tx *last_tx,
-				const struct bitcoin_signature *last_sig);
-
 /* Whether the signing device signs @tx, a closing transaction the peer
- * signed (@sig): true without asking unless hsmd is a keyless node's signer
- * proxy, the only hsmd that refuses. */
-bool device_signs_close(const struct channel *channel,
-			const struct bitcoin_tx *tx,
-			const struct bitcoin_signature *sig);
+ * signed (@sig): invokes @cb(true) immediately unless hsmd is a keyless
+ * node's signer proxy, the only hsmd that refuses.  Cancelled if @ctx is
+ * freed before the reply arrives. */
+#define device_signs_close_async(ctx, channel, tx, sig, cb, cb_arg)	\
+	device_signs_close_async_((ctx), (channel), (tx), (sig),	\
+				  typesafe_cb_preargs(void, void *,	\
+						      (cb), (cb_arg),	\
+						      bool),		\
+				  (cb_arg))
+void device_signs_close_async_(const tal_t *ctx,
+			       struct channel *channel,
+			       const struct bitcoin_tx *tx,
+			       const struct bitcoin_signature *sig,
+			       void (*cb)(bool accepted, void *cb_arg),
+			       void *cb_arg);
 
 static const struct node_id *peer_node_id(const struct peer *peer)
 {

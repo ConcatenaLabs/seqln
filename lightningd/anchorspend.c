@@ -3,6 +3,8 @@
 #include <ccan/asort/asort.h>
 #include <ccan/mem/mem.h>
 #include <channeld/channeld_wiregen.h>
+#include <common/timeout.h>
+#include <db/exec.h>
 #include <hsmd/hsmd_wiregen.h>
 #include <inttypes.h>
 #include <lightningd/anchorspend.h>
@@ -11,6 +13,8 @@
 #include <lightningd/hsm_control.h>
 #include <lightningd/lightningd.h>
 #include <wally_psbt.h>
+
+struct anchor_sign_req;
 
 /* This is attached to each anchor tx retransmission */
 struct one_anchor {
@@ -25,6 +29,16 @@ struct one_anchor {
 
 	/* If we made an anchor-spend tx, what was its fee? */
 	struct amount_sat anchor_spend_fee;
+
+	/* True once we have broadcast an initial anchor spend */
+	bool broadcast_started;
+
+	/* Active async signing request, if any */
+	struct anchor_sign_req *in_flight_req;
+
+	/* Retry timer if an initial (pre-broadcast) anchor spend aborts */
+	struct oneshot *retry_timer;
+	struct channel *channel;
 };
 
 /* This is attached to the *commitment* tx retransmission */
@@ -110,6 +124,7 @@ static void add_one_anchor(struct anchor_details *adet,
 {
 	struct one_anchor one;
 
+	memset(&one, 0, sizeof(one));
 	one.info = *info;
 	one.adet = adet;
 	one.commit_side = commit_side;
@@ -344,21 +359,285 @@ static struct wally_psbt *try_anchor_psbt(const tal_t *ctx,
 	return psbt;
 }
 
-/* If it's possible and worth it, return signed tx.  Otherwise NULL. */
-static struct bitcoin_tx *spend_anchor(const tal_t *ctx,
-				       struct channel *channel,
-				       struct one_anchor *anch)
+#define ANCHOR_UTXO_RESERVE_BLOCKS 12
+
+struct anchor_sign_req {
+	struct channel *channel;
+	struct one_anchor *anch;
+	/* Non-NULL for RBF refresh, NULL for initial anchor spend */
+	struct outgoing_tx *otx;
+	struct wally_psbt *psbt;
+	struct amount_sat psbt_fee;
+	struct bitcoin_outpoint *utxos;
+	u64 *reserve_gens;
+	u32 *reserve_blocks;
+	bool utxos_released;
+};
+
+static void spend_anchor_start(const tal_t *ctx,
+			       struct channel *channel,
+			       struct one_anchor *anch,
+			       struct outgoing_tx *otx);
+
+static enum refresh_result refresh_anchor_spend(struct channel *channel,
+						struct outgoing_tx *otx,
+						struct one_anchor *anch);
+
+static void anchor_retry_cb(struct one_anchor *anch)
+{
+	struct channel *channel = anch->channel;
+	struct lightningd *ld = channel->peer->ld;
+
+	anch->retry_timer = NULL;
+	if (anch->broadcast_started
+	    || wallet_transaction_height(ld->wallet,
+					 &anch->info.anchor_point.txid) != 0)
+		return;
+
+	spend_anchor_start(anch->adet, channel, anch, NULL);
+}
+
+static void anchor_schedule_retry(struct channel *channel,
+				  struct one_anchor *anch)
+{
+	struct lightningd *ld = channel->peer->ld;
+
+	if (anch->broadcast_started || anch->retry_timer)
+		return;
+	anch->channel = channel;
+	anch->retry_timer = new_reltimer(ld->timers, anch->adet,
+					 time_from_sec(30),
+					 anchor_retry_cb, anch);
+}
+
+static void anchor_release_utxos(struct anchor_sign_req *req)
+{
+	struct lightningd *ld = req->channel->peer->ld;
+	u32 height;
+	bool outer_tx;
+
+	if (req->utxos_released)
+		return;
+	req->utxos_released = true;
+
+	if (!ld->wallet || !ld->wallet->db || tal_count(req->utxos) == 0)
+		return;
+
+	outer_tx = db_in_transaction(ld->wallet->db);
+	if (!outer_tx)
+		db_begin_transaction(ld->wallet->db);
+
+	height = get_block_height(ld->topology);
+	for (size_t i = 0; i < tal_count(req->utxos); i++) {
+		struct utxo *u = wallet_utxo_get(tmpctx, ld->wallet,
+						 &req->utxos[i]);
+		if (u && !u->spendheight
+		    && u->status == OUTPUT_STATE_RESERVED
+		    && wallet_utxo_reserve_gen(ld->wallet, &req->utxos[i])
+		       == req->reserve_gens[i])
+			wallet_unreserve_utxo(ld->wallet, u, height,
+					      req->reserve_blocks[i]);
+	}
+
+	if (!outer_tx)
+		db_commit_transaction(ld->wallet->db);
+}
+
+static void destroy_anchor_sign_req(struct anchor_sign_req *req)
+{
+	anchor_release_utxos(req);
+	if (req->anch && req->anch->in_flight_req == req)
+		req->anch->in_flight_req = NULL;
+}
+
+static bool anchor_req_owns_utxo(struct wallet *w,
+				 const struct anchor_sign_req *req,
+				 const struct bitcoin_outpoint *outpoint)
+{
+	if (!req || req->utxos_released)
+		return false;
+	for (size_t i = 0; i < tal_count(req->utxos); i++) {
+		if (bitcoin_outpoint_eq(&req->utxos[i], outpoint)
+		    && wallet_utxo_reserve_gen(w, outpoint)
+		       == req->reserve_gens[i])
+			return true;
+	}
+	return false;
+}
+
+/* Wallet fee inputs sit at psbt->inputs[0 .. num_inputs - 2]; the anchor
+ * output itself is appended last at num_inputs - 1. */
+static bool anchor_tx_fee_inputs_usable(struct wallet *w,
+					const struct bitcoin_tx *tx,
+					const struct anchor_sign_req *req,
+					u32 current_height)
+{
+	if (!tx->psbt || tx->psbt->num_inputs <= 1)
+		return false;
+
+	for (size_t i = 0; i < tx->psbt->num_inputs - 1; i++) {
+		struct bitcoin_outpoint outpoint;
+		struct utxo *u;
+
+		wally_psbt_input_get_outpoint(&tx->psbt->inputs[i], &outpoint);
+		u = wallet_utxo_get(tmpctx, w, &outpoint);
+		if (!u || u->spendheight || u->status == OUTPUT_STATE_SPENT
+		    || (utxo_is_reserved(u, current_height)
+			&& !anchor_req_owns_utxo(w, req, &outpoint))
+		    || utxo_is_csv_locked(u, current_height)
+		    || utxo_is_immature(chainparams, u, current_height))
+			return false;
+	}
+	return true;
+}
+
+static bool anchor_utxos_still_ours(struct wallet *w,
+				    const struct anchor_sign_req *req,
+				    u32 height)
+{
+	for (size_t i = 0; i < tal_count(req->utxos); i++) {
+		struct utxo *u = wallet_utxo_get(tmpctx, w, &req->utxos[i]);
+		if (!u || u->spendheight || u->status == OUTPUT_STATE_SPENT
+		    || utxo_is_csv_locked(u, height)
+		    || utxo_is_immature(chainparams, u, height)
+		    || !utxo_is_reserved(u, height)
+		    || wallet_utxo_reserve_gen(w, &req->utxos[i])
+		       != req->reserve_gens[i])
+			return false;
+	}
+	return true;
+}
+
+static void anchor_sign_done(const u8 *msg, struct anchor_sign_req *req)
+{
+	struct channel *channel = req->channel;
+	struct lightningd *ld = channel->peer->ld;
+	struct one_anchor *anch = req->anch;
+	struct outgoing_tx *otx = req->otx;
+	struct wally_psbt *signed_psbt;
+	struct bitcoin_tx *tx;
+	struct bitcoin_txid txid;
+	struct amount_sat old_fee = anch->anchor_spend_fee;
+	u32 height = get_block_height(ld->topology);
+
+	if (!fromwire_hsmd_sign_anchorspend_reply(tmpctx, msg, &signed_psbt))
+		fatal("Reading sign_anchorspend_reply: %s",
+		      tal_hex(tmpctx, msg));
+
+	/* If the commitment tx or the prior anchor spend already confirmed
+	 * while signing was in flight, discard and release our fee UTXOs. */
+	if (wallet_transaction_height(ld->wallet, &anch->info.anchor_point.txid) != 0
+	    || (otx && outgoing_tx_confirmed(ld->topology, otx))) {
+		tal_free(req);
+		return;
+	}
+
+	/* Re-verify fee UTXOs are still unspent and reserved by us. */
+	if (!anchor_utxos_still_ours(ld->wallet, req, height)) {
+		log_debug(channel->log,
+			  "Anchorspend UTXOs changed while signing; skipping");
+		tal_free(req);
+		if (!otx)
+			anchor_schedule_retry(channel, anch);
+		return;
+	}
+
+	if (!psbt_finalize(signed_psbt)) {
+		/* Lots of logging, to try to figure out why! */
+		log_broken(channel->log, "Non-final PSBT from hsm: %s",
+			   fmt_wally_psbt(tmpctx, signed_psbt));
+		log_broken(channel->log, "Before signing PSBT was %s",
+			   fmt_wally_psbt(tmpctx, req->psbt));
+		for (size_t i = 0; i < tal_count(req->utxos); i++) {
+			struct utxo *u = wallet_utxo_get(tmpctx, ld->wallet,
+							 &req->utxos[i]);
+			if (!u)
+				continue;
+			const struct unilateral_close_info *ci = u->close_info;
+
+			log_broken(channel->log, "UTXO %zu: %s amt=%s keyidx=%u",
+				   i,
+				   fmt_bitcoin_outpoint(tmpctx, &u->outpoint),
+				   fmt_amount_sat(tmpctx, u->amount),
+				   u->keyindex);
+			if (ci) {
+				log_broken(channel->log,
+					   "... close from channel %"PRIu64" peer %s (%s) commitment %s csv %u",
+					   ci->channel_id,
+					   fmt_node_id(tmpctx, &ci->peer_id),
+					   ci->option_anchors ? "anchor" : "non-anchor",
+					   ci->commitment_point ? fmt_pubkey(tmpctx, ci->commitment_point) : "none",
+					   ci->csv);
+			}
+		}
+		tal_free(req);
+		if (!otx)
+			anchor_schedule_retry(channel, anch);
+		return;
+	}
+
+	/* Release temporary in-flight reservations so future RBF ticks can
+	 * reuse these UTXOs via wallet_utxo_boost(). */
+	anchor_release_utxos(req);
+
+	/* Update fee so we know for next time */
+	anch->anchor_spend_fee = req->psbt_fee;
+
+	tx = tal(tmpctx, struct bitcoin_tx);
+	tx->chainparams = chainparams;
+	tx->wtx = psbt_final_tx(tx, signed_psbt);
+	assert(tx->wtx);
+	tx->psbt = tal_steal(tx, signed_psbt);
+	log_debug(channel->log, "anchor actual weight: %zu", bitcoin_tx_weight(tx));
+
+	bitcoin_txid(tx, &txid);
+	if (!otx) {
+		anch->broadcast_started = true;
+		anch->retry_timer = tal_free(anch->retry_timer);
+		log_info(channel->log,
+			 "Creating anchor spend for %s commit tx %s: we're paying fee %s",
+			 anch->commit_side == LOCAL ? "local" : "remote",
+			 fmt_bitcoin_txid(tmpctx, &txid),
+			 fmt_amount_sat(tmpctx, anch->anchor_spend_fee));
+		tal_free(req);
+		/* Send it! */
+		broadcast_tx(anch->adet, ld->topology, channel, take(tx), NULL,
+			     true, 0, NULL, refresh_anchor_spend, anch);
+	} else {
+		log_info(channel->log,
+			 "RBF anchor %s commit tx spend %s: fee was %s now %s",
+			 anch->commit_side == LOCAL ? "local" : "remote",
+			 fmt_bitcoin_txid(tmpctx, &txid),
+			 fmt_amount_sat(tmpctx, old_fee),
+			 fmt_amount_sat(tmpctx, anch->anchor_spend_fee));
+		log_debug(channel->log, "RBF anchor spend: Old tx %s new %s",
+			  fmt_bitcoin_tx(tmpctx, otx->tx),
+			  fmt_bitcoin_tx(tmpctx, tx));
+		tal_free(req);
+		outgoing_tx_replace(otx, take(tx));
+	}
+}
+
+/* If it's possible and worth it, reserve fee UTXOs and request HSM signature. */
+static void spend_anchor_start(const tal_t *ctx,
+			       struct channel *channel,
+			       struct one_anchor *anch,
+			       struct outgoing_tx *otx)
 {
 	struct lightningd *ld = channel->peer->ld;
 	size_t base_weight, psbt_weight;
 	struct amount_sat psbt_fee, diff;
-	struct bitcoin_tx *tx;
 	struct utxo **psbt_utxos;
 	const struct hsm_utxo **hsm_utxos;
-	struct wally_psbt *psbt, *signed_psbt;
+	struct wally_psbt *psbt;
 	struct amount_msat total_value;
 	const struct deadline_value *unimportant_deadline;
+	struct anchor_sign_req *req;
+	u32 height;
 	const u8 *msg;
+
+	if (anch->in_flight_req)
+		return;
 
 	/* Estimate weight of anchorspend tx plus commitment_tx (not including any UTXO we add) */
 	base_weight = bitcoin_tx_core_weight(1, 1)
@@ -499,15 +778,29 @@ static struct bitcoin_tx *spend_anchor(const tal_t *ctx,
 		}
 	}
 
-	/* No psbt was worth it? */
-	if (!psbt)
-		return NULL;
+	/* No psbt was worth it?  For an initial spend, retry later in case
+	 * wallet fee UTXOs were temporarily reserved by another close/anchor. */
+	if (!psbt) {
+		if (!otx && wallet_transaction_height(
+			    ld->wallet, &anch->info.anchor_point.txid) == 0)
+			anchor_schedule_retry(channel, anch);
+		return;
+	}
 
 	/* Higher enough than previous to be valid RBF?
-	 * We assume 1 sat per vbyte as minrelayfee */
-	if (!amount_sat_sub(&diff, psbt_fee, anch->anchor_spend_fee)
-	    || amount_sat_less(diff, amount_sat(psbt_weight / 4)))
-		return NULL;
+	 * We assume 1 sat per vbyte as minrelayfee.  Bypass this check if an
+	 * existing anchor spend's fee inputs are no longer usable so a dead
+	 * or evicted anchor tx can be replaced at the current target feerate. */
+	height = get_block_height(ld->topology);
+	if ((!otx || anchor_tx_fee_inputs_usable(ld->wallet, otx->tx, NULL,
+						 height))
+	    && (!amount_sat_sub(&diff, psbt_fee, anch->anchor_spend_fee)
+		|| amount_sat_less(diff, amount_sat(psbt_weight / 4)))) {
+		if (!otx && wallet_transaction_height(
+			    ld->wallet, &anch->info.anchor_point.txid) == 0)
+			anchor_schedule_retry(channel, anch);
+		return;
+	}
 
 	log_debug(channel->log,
 		  "Anchorspend for %s commit tx fee %s (w=%zu), commit_tx fee %s (w=%u):"
@@ -520,105 +813,71 @@ static struct bitcoin_tx *spend_anchor(const tal_t *ctx,
 		  (psbt_fee.satoshis + anch->info.commitment_fee.satoshis) /* Raw: debug log */
 		  * 1000 / psbt_weight);
 
+	req = tal(ctx, struct anchor_sign_req);
+	req->channel = channel;
+	req->anch = anch;
+	req->otx = otx;
+	req->psbt = tal_steal(req, psbt);
+	req->psbt_fee = psbt_fee;
+	req->utxos = tal_arr(req, struct bitcoin_outpoint, 0);
+	req->reserve_gens = tal_arr(req, u64, 0);
+	req->reserve_blocks = tal_arr(req, u32, 0);
+	req->utxos_released = false;
+	tal_add_destructor(req, destroy_anchor_sign_req);
+
+	/* Reserve fee UTXOs before sending async HSM request so concurrent
+	 * RPCs or sweeps cannot double-spend them while signing is in flight. */
+	for (size_t i = 0; i < tal_count(psbt_utxos); i++) {
+		if (!wallet_reserve_utxo(ld->wallet, psbt_utxos[i], height,
+					 ANCHOR_UTXO_RESERVE_BLOCKS)) {
+			tal_free(req);
+			if (!otx)
+				anchor_schedule_retry(channel, anch);
+			return;
+		}
+		tal_arr_expand(&req->utxos, psbt_utxos[i]->outpoint);
+		tal_arr_expand(&req->reserve_gens,
+			       wallet_utxo_reserve_gen(ld->wallet,
+						       &psbt_utxos[i]->outpoint));
+		tal_arr_expand(&req->reserve_blocks,
+			       (u32)ANCHOR_UTXO_RESERVE_BLOCKS);
+	}
+
+	anch->in_flight_req = req;
+
 	/* OK, HSM, sign it! */
 	hsm_utxos = utxos_to_hsm_utxos(tmpctx, psbt_utxos);
 	msg = towire_hsmd_sign_anchorspend(NULL,
 					   &channel->peer->id,
 					   channel->dbid,
 					   hsm_utxos,
-					   psbt);
-	msg = hsm_sync_req(tmpctx, ld, take(msg));
-	if (!fromwire_hsmd_sign_anchorspend_reply(tmpctx, msg, &signed_psbt))
-		fatal("Reading sign_anchorspend_reply: %s", tal_hex(tmpctx, msg));
-
-	if (!psbt_finalize(signed_psbt)) {
-		/* Lots of logging, to try to figure out why! */
-		log_broken(channel->log, "Non-final PSBT from hsm: %s",
-			   fmt_wally_psbt(tmpctx, signed_psbt));
-		log_broken(channel->log, "Before signing PSBT was %s",
-			   fmt_wally_psbt(tmpctx, psbt));
-		for (size_t i = 0; i < tal_count(psbt_utxos); i++) {
-			const struct unilateral_close_info *ci = psbt_utxos[i]->close_info;
-
-			log_broken(channel->log, "UTXO %zu: %s amt=%s keyidx=%u",
-				   i,
-				   fmt_bitcoin_outpoint(tmpctx, &psbt_utxos[i]->outpoint),
-				   fmt_amount_sat(tmpctx, psbt_utxos[i]->amount),
-				   psbt_utxos[i]->keyindex);
-			if (ci) {
-				log_broken(channel->log,
-					   "... close from channel %"PRIu64" peer %s (%s) commitment %s csv %u",
-					   ci->channel_id,
-					   fmt_node_id(tmpctx, &ci->peer_id),
-					   ci->option_anchors ? "anchor" : "non-anchor",
-					   ci->commitment_point ? fmt_pubkey(tmpctx, ci->commitment_point) : "none",
-					   ci->csv);
-			}
-		}
-		return NULL;
-	}
-
-	/* Update fee so we know for next time */
-	anch->anchor_spend_fee = psbt_fee;
-
-	tx = tal(ctx, struct bitcoin_tx);
-	tx->chainparams = chainparams;
-	tx->wtx = psbt_final_tx(tx, signed_psbt);
-	assert(tx->wtx);
-	tx->psbt = tal_steal(tx, signed_psbt);
-	log_debug(channel->log, "anchor actual weight: %zu", bitcoin_tx_weight(tx));
-
-	return tx;
+					   req->psbt);
+	hsm_req(req, ld, take(msg), anchor_sign_done, req);
 }
 
-static bool refresh_anchor_spend(struct channel *channel,
-				 const struct bitcoin_tx **tx,
-				 struct one_anchor *anch)
+static enum refresh_result refresh_anchor_spend(struct channel *channel,
+						struct outgoing_tx *otx,
+						struct one_anchor *anch)
 {
-	struct bitcoin_tx *replace;
-	struct amount_sat old_fee = anch->anchor_spend_fee;
+	struct lightningd *ld = channel->peer->ld;
 
-	replace = spend_anchor(tal_parent(*tx), channel, anch);
-	if (replace) {
-		struct bitcoin_txid txid;
+	/* Once the commitment tx is confirmed, do not reserve fee coins or
+	 * re-sign an anchor RBF on every rebroadcast tick. */
+	if (wallet_transaction_height(ld->wallet,
+				      &anch->info.anchor_point.txid) != 0)
+		return REFRESH_SEND;
 
-		bitcoin_txid(replace, &txid);
-		log_info(channel->log, "RBF anchor %s commit tx spend %s: fee was %s now %s",
-			 anch->commit_side == LOCAL ? "local" : "remote",
-			 fmt_bitcoin_txid(tmpctx, &txid),
-			 fmt_amount_sat(tmpctx, old_fee),
-			 fmt_amount_sat(tmpctx, anch->anchor_spend_fee));
-		log_debug(channel->log, "RBF anchor spend: Old tx %s new %s",
-			  fmt_bitcoin_tx(tmpctx, *tx),
-			  fmt_bitcoin_tx(tmpctx, replace));
-		tal_free(*tx);
-		*tx = replace;
-	}
-	return true;
+	spend_anchor_start(otx, channel, anch, otx);
+	if (anch->in_flight_req)
+		return REFRESH_DEFER;
+	return REFRESH_SEND;
 }
 
 static void create_and_broadcast_anchor(struct channel *channel,
 					struct one_anchor *anch)
 {
-	struct bitcoin_tx *newtx;
-	struct bitcoin_txid txid;
-	struct lightningd *ld = channel->peer->ld;
-
 	/* Do we want to spend the anchor to boost channel? */
-	newtx = spend_anchor(tmpctx, channel, anch);
-	if (!newtx) {
-		return;
-	}
-
-	bitcoin_txid(newtx, &txid);
-	log_info(channel->log, "Creating anchor spend for %s commit tx %s: we're paying fee %s",
-		 anch->commit_side == LOCAL ? "local" : "remote",
-		 fmt_bitcoin_txid(tmpctx, &txid),
-		 fmt_amount_sat(tmpctx, anch->anchor_spend_fee));
-
-	/* Send it! */
-	broadcast_tx(anch->adet, ld->topology, channel, take(newtx), NULL, true, 0, NULL,
-		     refresh_anchor_spend, anch);
+	spend_anchor_start(anch->adet, channel, anch, NULL);
 }
 
 void commit_tx_boost(struct channel *channel,
@@ -641,8 +900,8 @@ void commit_tx_boost(struct channel *channel,
 	for (size_t i = 0; i < tal_count(adet->anchors); i++) {
 		if (adet->anchors[i].commit_side != side)
 			continue;
-		if (amount_sat_eq(adet->anchors[i].anchor_spend_fee,
-				   AMOUNT_SAT(0))) {
+		if (!adet->anchors[i].broadcast_started
+		    && !adet->anchors[i].in_flight_req) {
 			create_and_broadcast_anchor(channel, &adet->anchors[i]);
 		}
 	}
