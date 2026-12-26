@@ -951,7 +951,7 @@ static enum refresh_result sym_rebroadcast(struct channel *channel,
 	coins_ok = (tal_count(ss->coins) == 0)
 		|| sym_coins_still_usable(ld->wallet, ss, height);
 	sym_build_start(ss, otx, sym_feerate(ss), true);
-	if (!coins_ok)
+	if (!coins_ok && ss->in_flight_req)
 		return REFRESH_DEFER;
 	return REFRESH_SEND;
 }

@@ -54,6 +54,9 @@ bool db_in_transaction(struct db *db UNNEEDED)
 /* Generated stub for fatal */
 void   fatal(const char *fmt UNNEEDED, ...)
 { fprintf(stderr, "fatal called!\n"); abort(); }
+/* Generated stub for hsm_async_log_eof */
+void hsm_async_log_eof(struct lightningd *ld UNNEEDED)
+{ fprintf(stderr, "hsm_async_log_eof called!\n"); abort(); }
 /* Generated stub for log_ */
 void log_(struct logger *logger UNNEEDED, enum log_level level UNNEEDED,
 	  const struct node_id *node_id UNNEEDED,

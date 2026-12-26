@@ -26,6 +26,7 @@
 struct hsm_req {
 	/* Keep list first so memleak pointer scanning finds the base struct. */
 	struct list_node list;
+	int req_type;
 	void (*cb)(const u8 *reply, void *cb_arg);
 	void *cb_arg;
 	void *disabler;
@@ -36,6 +37,7 @@ struct hsm_async {
 	struct daemon_conn *dc;
 	struct list_head reqs;
 	bool shutting_down;
+	bool eof_logged;
 	struct ext_key bip32_base_shadow;
 	struct ext_key *bip86_base_shadow;
 };
@@ -87,8 +89,29 @@ static struct io_plan *hsm_async_recv(struct io_conn *conn,
 	return daemon_conn_read_next(conn, ld->hsm_async->dc);
 }
 
-static void hsm_async_died_timeout(struct lightningd *ld UNUSED)
+void hsm_async_log_eof(struct lightningd *ld)
 {
+	struct hsm_async *ha = ld->hsm_async;
+	struct hsm_req *hr;
+
+	if (!ha || ha->shutting_down || ha->eof_logged)
+		return;
+	hr = list_top(&ha->reqs, struct hsm_req, list);
+	if (!hr)
+		return;
+	ha->eof_logged = true;
+	log_broken(ld->log, "EOF reading from HSM after %s",
+		   hsmd_wire_name(hr->req_type));
+}
+
+static void hsm_async_died_timeout(struct lightningd *ld)
+{
+	struct hsm_async *ha = ld->hsm_async;
+	struct hsm_req *hr = ha ? list_top(&ha->reqs, struct hsm_req, list) : NULL;
+
+	if (hr)
+		fatal("EOF reading from HSM after %s",
+		      hsmd_wire_name(hr->req_type));
 	fatal("Async HSM connection closed unexpectedly");
 }
 
@@ -102,14 +125,16 @@ static void hsm_async_dc_destroyed(struct daemon_conn *dc UNUSED,
 	    || ld->try_reexec)
 		return;
 
-	log_broken(ld->log, "Async HSM connection closed unexpectedly");
+	hsm_async_log_eof(ld);
+	if (!ha->eof_logged)
+		log_broken(ld->log, "Async HSM connection closed unexpectedly");
 	/* Yield briefly so ld->hsm can read WIRE_STATUS_FAIL and exit with
 	 * hsmd's status if hsmd itself terminated. */
 	if (ld->timers)
 		notleak(new_reltimer(ld->timers, ha, time_from_msec(100),
 				     hsm_async_died_timeout, ld));
 	else
-		fatal("Async HSM connection closed unexpectedly");
+		hsm_async_died_timeout(ld);
 }
 
 static void destroy_hsm_async(struct hsm_async *ha)
@@ -125,6 +150,7 @@ static void hsm_async_init(struct lightningd *ld,
 
 	ha->ld = ld;
 	ha->shutting_down = false;
+	ha->eof_logged = false;
 	ha->bip32_base_shadow = *bip32_base;
 	ha->bip86_base_shadow = tal_dup_or_null(ha, struct ext_key,
 						ld->bip86_base);
@@ -156,6 +182,7 @@ void hsm_req_(const tal_t *ctx,
 
 	assert(ha != NULL);
 	hr = tal(ha, struct hsm_req);
+	hr->req_type = fromwire_peektype(msg);
 	hr->cb = cb;
 	hr->cb_arg = cb_arg;
 	if (ctx) {

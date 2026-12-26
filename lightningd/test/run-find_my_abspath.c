@@ -82,6 +82,9 @@ size_t hash_cid(const struct channel_id *cid UNNEEDED)
 /* Generated stub for hash_htlc_key */
 size_t hash_htlc_key(const struct htlc_key *htlc_key UNNEEDED)
 { fprintf(stderr, "hash_htlc_key called!\n"); abort(); }
+/* Generated stub for hsm_async_log_eof */
+void hsm_async_log_eof(struct lightningd *ld UNNEEDED)
+{ fprintf(stderr, "hsm_async_log_eof called!\n"); abort(); }
 /* Generated stub for hsm_async_shutdown */
 void hsm_async_shutdown(struct lightningd *ld UNNEEDED)
 { fprintf(stderr, "hsm_async_shutdown called!\n"); abort(); }

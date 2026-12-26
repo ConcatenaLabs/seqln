@@ -873,7 +873,7 @@ static enum refresh_result refresh_anchor_spend(struct channel *channel,
 						    anch->in_flight_req,
 						    height);
 	spend_anchor_start(otx, channel, anch, otx);
-	if (!inputs_usable)
+	if (!inputs_usable && anch->in_flight_req)
 		return REFRESH_DEFER;
 	return REFRESH_SEND;
 }

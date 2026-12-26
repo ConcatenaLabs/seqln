@@ -1615,8 +1615,10 @@ consider_onchain_htlc_tx_rebroadcast(struct channel *channel,
 		htlc_mingle_start(info, channel, otx->tx, info, NULL, otx);
 
 	/* If this tx's wallet fee inputs are no longer usable (spent or
-	 * reserved by another op), defer sending it so it cannot conflict. */
-	if (!inputs_usable)
+	 * reserved by another op) and a replacement is signing, defer sending
+	 * so it cannot conflict; if no replacement could be started (e.g. no
+	 * other wallet funds), still send this signed rescue tx. */
+	if (!inputs_usable && info->rbf_in_flight)
 		return REFRESH_DEFER;
 
 	return REFRESH_SEND;
@@ -2166,6 +2168,11 @@ struct tcov_spend {
 	bool broadcasting;
 	/* Active async build/sign request, if any */
 	struct tcov_build_req *in_flight_req;
+	/* Deferred SPEND_CREATED reply for onchaind, held until the initial
+	 * build logs Broadcast (or schedules a retry) so onchaind proposals
+	 * stay strictly ordered against Broadcast log lines. */
+	struct onchain_witness_element **pending_welements;
+	struct subd *pending_owner;
 	/* SEQUENTIA: the output's asset, or NULL: the channel's.  A channel
 	 * of several assets settles an HTLC in its lane's
 	 * (lightningd/sym_lanes.h). */
@@ -2189,9 +2196,40 @@ struct tcov_spend {
 static struct tcov_spend **tcov_spends;
 
 static void tcov_release_coins(struct tcov_spend *ts);
+static void tcov_reply_spend_created(struct tcov_spend *ts);
+
+static void tcov_pending_owner_destroyed(struct subd *owner UNUSED,
+					 struct tcov_spend *ts)
+{
+	ts->pending_owner = NULL;
+	ts->pending_welements = tal_free(ts->pending_welements);
+}
+
+static void tcov_reply_spend_created(struct tcov_spend *ts)
+{
+	struct subd *owner = ts->pending_owner;
+	struct onchain_witness_element **welements = ts->pending_welements;
+
+	if (!welements)
+		return;
+	ts->pending_welements = NULL;
+	ts->pending_owner = NULL;
+	if (owner) {
+		tal_del_destructor2(owner, tcov_pending_owner_destroyed, ts);
+		if (ts->channel->owner == owner) {
+			subd_send_msg(owner,
+				      take(towire_onchaind_spend_created(
+					      NULL, true,
+					      cast_const2(const struct onchain_witness_element **,
+							  welements))));
+		}
+	}
+	tal_free(welements);
+}
 
 static void destroy_tcov_spend(struct tcov_spend *ts)
 {
+	tcov_reply_spend_created(ts);
 	tcov_release_coins(ts);
 	for (size_t i = 0; i < tal_count(tcov_spends); i++) {
 		if (tcov_spends[i] == ts) {
@@ -2657,6 +2695,9 @@ static void tcov_schedule_retry(struct tcov_spend *ts)
 {
 	struct lightningd *ld = ts->channel->peer->ld;
 
+	/* Do not leave onchaind blocked waiting for SPEND_CREATED if we have
+	 * no fee coins yet and must retry later. */
+	tcov_reply_spend_created(ts);
 	if (ts->spent || ts->broadcasting)
 		return;
 	notleak(new_reltimer(ld->timers, ts, time_from_sec(10),
@@ -2832,6 +2873,19 @@ static void tcov_finalize_and_broadcast(struct tcov_build_req *req,
 
 	tal_free(req);
 	if (!otx) {
+		struct onchain_witness_element **welements = NULL;
+		struct subd *owner = NULL;
+
+		if (ts->pending_welements) {
+			welements = tal_steal(tmpctx, ts->pending_welements);
+			owner = ts->pending_owner;
+			ts->pending_welements = NULL;
+			ts->pending_owner = NULL;
+			if (owner)
+				tal_del_destructor2(owner,
+						    tcov_pending_owner_destroyed,
+						    ts);
+		}
 		ts->broadcasting = true;
 		if (ts->credit_claim)
 			log_info(channel->log,
@@ -2845,6 +2899,13 @@ static void tcov_finalize_and_broadcast(struct tcov_build_req *req,
 		broadcast_tx(channel, ld->topology, channel, take(tx), NULL,
 			     false, ts->minblock, NULL, tcov_rebroadcast,
 			     take(ts));
+		if (welements && owner && channel->owner == owner) {
+			subd_send_msg(owner,
+				      take(towire_onchaind_spend_created(
+					      NULL, true,
+					      cast_const2(const struct onchain_witness_element **,
+							  welements))));
+		}
 	} else {
 		bitcoin_txid(otx->tx, &oldtxid);
 		bitcoin_txid(tx, &newtxid);
@@ -3271,7 +3332,7 @@ static enum refresh_result tcov_rebroadcast(struct channel *channel,
 	coins_ok = (tal_count(ts->coins) == 0)
 		|| tcov_coins_still_usable(ld->wallet, ts, height);
 	tcov_build_start(ts, otx, tcov_feerate(ts), true);
-	if (!coins_ok)
+	if (!coins_ok && ts->in_flight_req)
 		return REFRESH_DEFER;
 	return REFRESH_SEND;
 }
@@ -3372,17 +3433,23 @@ static void handle_onchaind_spend_tcov(struct channel *channel,
 		welements[i]->witness = tal_dup_talarr(welements[i], u8, wit[i]);
 	}
 
-	/* onchaind recognises our spend by these whether or not it is
-	 * built yet. */
-	subd_send_msg(channel->owner,
-		      take(towire_onchaind_spend_created(NULL, true,
-				cast_const2(const struct onchain_witness_element **,
-					    welements))));
-
 	if (already_spent) {
+		subd_send_msg(channel->owner,
+			      take(towire_onchaind_spend_created(NULL, true,
+					cast_const2(const struct onchain_witness_element **,
+						    welements))));
 		tal_free(ts);
 		return;
 	}
+
+	/* Hold SPEND_CREATED until the initial async build broadcasts (or
+	 * schedules a retry) so onchaind proposals and Broadcast logs stay in
+	 * strict 1:1 order. */
+	ts->pending_welements = tal_steal(ts, welements);
+	ts->pending_owner = channel->owner;
+	if (ts->pending_owner)
+		tal_add_destructor2(ts->pending_owner,
+				    tcov_pending_owner_destroyed, ts);
 
 	/* Supersede any older tcov_spend still active on this same outpoint. */
 	tcov_supersede(channel, &ts->out);
@@ -3561,14 +3628,20 @@ static void handle_onchaind_spend_credit_claim(struct channel *channel,
 		welements[i]->is_signature = false;
 		welements[i]->witness = tal_dup_talarr(welements[i], u8, wit[i]);
 	}
-	subd_send_msg(channel->owner,
-		      take(towire_onchaind_spend_created(NULL, true,
-				cast_const2(const struct onchain_witness_element **,
-					    welements))));
 	if (already_spent) {
+		subd_send_msg(channel->owner,
+			      take(towire_onchaind_spend_created(NULL, true,
+					cast_const2(const struct onchain_witness_element **,
+						    welements))));
 		tal_free(ts);
 		return;
 	}
+
+	ts->pending_welements = tal_steal(ts, welements);
+	ts->pending_owner = channel->owner;
+	if (ts->pending_owner)
+		tal_add_destructor2(ts->pending_owner,
+				    tcov_pending_owner_destroyed, ts);
 
 	/* Supersede any older tcov_spend still active on this same outpoint. */
 	tcov_supersede(channel, &ts->out);
