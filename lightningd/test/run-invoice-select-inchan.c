@@ -681,6 +681,25 @@ const char *sym_lanes_check_funding(const tal_t *ctx UNNEEDED,
 				    const struct channel *channel UNNEEDED,
 				    const struct bitcoin_tx *tx UNNEEDED)
 { fprintf(stderr, "sym_lanes_check_funding called!\n"); abort(); }
+/* Generated stub for sym_lanes_check_funding_async */
+bool sym_lanes_check_funding_async(struct lightningd *ld UNNEEDED,
+				   struct channel *channel UNNEEDED,
+				   const struct bitcoin_tx *tx UNNEEDED,
+				   const struct txlocator *loc UNNEEDED,
+				   void (*cb)(struct lightningd *,
+					      struct channel *,
+					      const struct txlocator *) UNNEEDED)
+{ fprintf(stderr, "sym_lanes_check_funding_async called!\n"); abort(); }
+/* Generated stub for sym_lanes_check_funding_for_close_async */
+void sym_lanes_check_funding_for_close_async(struct lightningd *ld UNNEEDED,
+					     struct channel *channel UNNEEDED,
+					     void (*cb)(struct lightningd *,
+							struct channel *) UNNEEDED)
+{ fprintf(stderr, "sym_lanes_check_funding_for_close_async called!\n"); abort(); }
+/* Generated stub for sym_lanes_retry_funding_check */
+void sym_lanes_retry_funding_check(struct lightningd *ld UNNEEDED,
+				   struct channel *channel UNNEEDED)
+{ fprintf(stderr, "sym_lanes_retry_funding_check called!\n"); abort(); }
 /* Generated stub for sym_lanes_kickoffs */
 void sym_lanes_kickoffs(struct lightningd *ld UNNEEDED, struct channel *channel UNNEEDED)
 { fprintf(stderr, "sym_lanes_kickoffs called!\n"); abort(); }

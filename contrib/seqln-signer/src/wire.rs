@@ -59,6 +59,7 @@ pub mod msg {
     pub const HSMD_SIGN_SYM_HTLC: u16 = 71;
     pub const HSMD_SIGN_SYM_CLOCK_STATE: u16 = 72;
     pub const HSMD_CHECK_SYM_CLOCK_FUNDING: u16 = 73;
+    pub const HSMD_CHECK_SYM_LANES_FUNDING: u16 = 74;
     pub const HSMD_SIGN_SYM_LANES_STATE: u16 = 75;
     pub const HSMD_APPROVE_SYM_SWAP: u16 = 76;
     pub const HSMD_SIGN_MUTUAL_CLOSE_LANES_TX: u16 = 77;
@@ -98,6 +99,7 @@ pub mod msg {
     pub const HSMD_SIGN_SYM_STATE_REPLY: u16 = 170;
     pub const HSMD_SIGN_SYM_CLOCK_STATE_REPLY: u16 = 172;
     pub const HSMD_CHECK_SYM_CLOCK_FUNDING_REPLY: u16 = 173;
+    pub const HSMD_CHECK_SYM_LANES_FUNDING_REPLY: u16 = 174;
     pub const HSMD_SIGN_SYM_LANES_STATE_REPLY: u16 = 175;
     pub const HSMD_APPROVE_SYM_SWAP_REPLY: u16 = 176;
     pub const HSMD_SIGN_MUTUAL_CLOSE_LANES_TX_REPLY: u16 = 177;
@@ -456,8 +458,9 @@ fn parse_elements_tx_span(d: &[u8]) -> Option<(ElementsTx, usize)> {
         p = p.checked_add(slen)?;
         let sequence = u32::from_le_bytes(d.get(p..p.checked_add(4)?)?.try_into().ok()?);
         p += 4;
-        let is_issuance = (index & WALLY_TX_ISSUANCE_FLAG) != 0;
-        let is_pegin = (index & WALLY_TX_PEGIN_FLAG) != 0;
+        let is_coinbase = txhash == [0u8; 32] && index == 0xffff_ffff;
+        let is_issuance = !is_coinbase && (index & WALLY_TX_ISSUANCE_FLAG) != 0;
+        let is_pegin = !is_coinbase && (index & WALLY_TX_PEGIN_FLAG) != 0;
         let mut issuance = None;
         if is_issuance {
             // nonce(32) || entropy(32) || issuance_amount(value) || inflation_keys(value)
@@ -472,7 +475,11 @@ fn parse_elements_tx_span(d: &[u8]) -> Option<(ElementsTx, usize)> {
         let _ = is_pegin;
         // The outpoint's own index, without the issuance and peg-in flags
         // (the signature hashes take the outpoint as the node does).
-        let index = index & !(WALLY_TX_ISSUANCE_FLAG | WALLY_TX_PEGIN_FLAG);
+        let index = if is_coinbase {
+            index
+        } else {
+            index & !(WALLY_TX_ISSUANCE_FLAG | WALLY_TX_PEGIN_FLAG)
+        };
         inputs.push(TxInput {
             txhash,
             index,

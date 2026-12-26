@@ -46,7 +46,7 @@ const SWEEP_KEY_SCAN: u32 = 5000;
 /// The capabilities array from `hsmd_init()`, in the exact order libhsmd emits
 /// it, followed by the two preapprove-check caps (`dev_no_preapprove_check` is
 /// false in a normal, non-dev node).
-const CAPABILITIES: [u32; 26] = [
+const CAPABILITIES: [u32; 27] = [
     28,  // WIRE_HSMD_CHECK_PUBKEY
     56,  // WIRE_HSMD_CHECK_BIP86_PUBKEY
     142, // WIRE_HSMD_SIGN_ANY_DELAYED_PAYMENT_TO_US
@@ -67,6 +67,7 @@ const CAPABILITIES: [u32; 26] = [
     70,  // WIRE_HSMD_SIGN_SYM_STATE
     72,  // WIRE_HSMD_SIGN_SYM_CLOCK_STATE
     73,  // WIRE_HSMD_CHECK_SYM_CLOCK_FUNDING
+    74,  // WIRE_HSMD_CHECK_SYM_LANES_FUNDING
     71,  // WIRE_HSMD_SIGN_SYM_HTLC
     75,  // WIRE_HSMD_SIGN_SYM_LANES_STATE
     77,  // WIRE_HSMD_SIGN_MUTUAL_CLOSE_LANES_TX
@@ -404,6 +405,7 @@ impl Signer {
             // the clock, and the funding that issued the marker.
             msg::HSMD_SIGN_SYM_CLOCK_STATE => self.sign_sym_state_checked(req, true),
             msg::HSMD_CHECK_SYM_CLOCK_FUNDING => self.check_sym_clock_funding(req),
+            msg::HSMD_CHECK_SYM_LANES_FUNDING => self.check_sym_lanes_funding(req),
             msg::HSMD_SIGN_SYM_LANES_STATE => self.sign_sym_lanes_state_checked(req),
             msg::HSMD_APPROVE_SYM_SWAP => self.approve_sym_swap(req),
             msg::HSMD_SIGN_MUTUAL_CLOSE_LANES_TX => self.sign_mutual_close_lanes_checked(req),
@@ -1008,6 +1010,14 @@ impl Signer {
         }
         if st.closed && !st.swaps.is_empty() {
             return Err("cannot arm a closed channel with pending swap approvals".to_string());
+        }
+        if st.lanes_funding_checked
+            && (st.lanes.is_empty() || st.lanes.iter().any(|l| l.outnum.is_none()))
+        {
+            return Err(
+                "cannot arm a channel with lanes_funding_checked set without known lane outputs"
+                    .to_string(),
+            );
         }
         if self.store.contains(&node_id, dbid) {
             return Ok(false);
@@ -2435,7 +2445,7 @@ impl Signer {
                 ("SIGN_TCOV_PENALTY", k.derive_revocation_privkey(&s.revocation, &rev, &point), None)
             }
         };
-        self.enforce_tcov(label, &peer_id, dbid, &bt, proofs_empty, input, &prevouts, local.as_ref())
+        self.enforce_tcov(label, &peer_id, dbid, &bt, proofs_empty, input, &prevouts, local.as_ref(), false)
             .ok()?;
         let sighash = taproot::elements_sighash(
             &bt.tx,
@@ -2578,15 +2588,22 @@ impl Signer {
             }
             return Ok(None);
         }
+        if st.is_lanes() && st.is_outbound == Some(true) && !st.lanes_funding_checked {
+            return Err("the channel's funding transaction is not checked yet".to_string());
+        }
         let mut lane = None;
         if i.txhash == st.funding_txid && i.index != st.funding_txout as u32 && !i.is_issuance {
             // Another lane of a channel of several assets: another output of
             // the funding transaction, to the same 2-of-2 (its witness script
             // is this channel's), kicked off alone to the same KO, in its
             // own asset for its whole value. Its signature binds that value
-            // (BIP143); the lane is recorded for every later state and close.
+            // (BIP143); the lane is verified against the funding transaction
+            // (CHECK_SYM_LANES_FUNDING) and held for every later state and close.
             if st.option_sym_lanes == Some(false) {
                 return Err("the channel holds one asset: it has no other lane to kick off".to_string());
+            }
+            if st.is_outbound == Some(true) && !st.lanes_funding_checked {
+                return Err("the channel's funding transaction is not checked yet".to_string());
             }
             let v = explicit_amount(&o.value).ok_or("output 0's value is not explicit")?;
             if v == 0 {
@@ -2605,6 +2622,12 @@ impl Signer {
                     ));
                 }
                 Some(_) => {}
+                None if st.lanes_funding_checked || st.local_signed.is_some() || st.remote_signed.is_some() => {
+                    return Err(format!(
+                        "output {} of the funding is not a known lane of this channel",
+                        i.index
+                    ));
+                }
                 None if st.lanes.len() >= policy::MAX_LANES => {
                     return Err("more lanes than a channel may hold".to_string());
                 }
@@ -3044,6 +3067,205 @@ impl Signer {
     // Channels of several assets (`option_seq_symmetric_lanes`)
     // =================================================================
 
+    /// CHECK_SYM_LANES_FUNDING (74): a multi-asset symmetric channel's funding
+    /// transaction. The transaction must hash to `st.funding_txid`; lane 0's
+    /// output (`st.funding_txout`) must pay the channel's 2-of-2 explicitly
+    /// and unblinded for `st.funding_sats` in the channel's asset; and each
+    /// further lane's output index (in lane order) must be a distinct output
+    /// paying the same 2-of-2 explicitly and unblinded for a non-zero value
+    /// in a distinct explicit asset.
+    ///
+    /// When the device has not recorded lanes yet (the opener before any
+    /// kickoff or state, or a freshly reconnected device), it learns every
+    /// lane's `(outnum, asset, value)` directly from this transaction. When it
+    /// already recorded tentative lanes (the accepter at open, before the
+    /// funding was mined) or verified lanes (an idempotent replay), every
+    /// lane's count, order, output index, asset and value must match.
+    fn check_sym_lanes_funding(&mut self, req: &Request) -> Outcome {
+        struct CheckedLanesFunding {
+            node_id: [u8; 33],
+            dbid: u64,
+            asset0_key: AssetKey,
+            verified: Vec<(u32, [u8; 33], u64)>,
+        }
+        let checked = (|| -> Result<CheckedLanesFunding, String> {
+            let mut r = wire::Reader::new(&req.hsmd_msg);
+            r.u16().ok_or("malformed request")?;
+            let has_peer = r.bool().ok_or("malformed request")?;
+            let (node_id, dbid) = if has_peer {
+                if !req.is_main {
+                    return Err("only the master client may name another channel".to_string());
+                }
+                let id = r.arr33().ok_or("malformed request")?;
+                (id, r.u64().ok_or("malformed request")?)
+            } else {
+                if req.is_main {
+                    return Err("the master client must name a channel".to_string());
+                }
+                r.u64().ok_or("malformed request")?;
+                (req.node_id, req.dbid)
+            };
+            let len = r.u32().ok_or("malformed request")? as usize;
+            let raw = r.take_bytes(len).ok_or("malformed request")?;
+            let (tx, txid) =
+                wire::parse_tx_with_txid(&raw, kernel::Network::Elements).ok_or("malformed transaction")?;
+            let funding_txid = r.arr32().ok_or("malformed request")?;
+            let funding_vout = r.u32().ok_or("malformed request")?;
+            let num_lanes = r.u16().ok_or("malformed request")? as usize;
+            if num_lanes == 0 || num_lanes > policy::MAX_LANES {
+                return Err(format!("{num_lanes} further lanes"));
+            }
+            let mut outnums = Vec::with_capacity(num_lanes);
+            for _ in 0..num_lanes {
+                outnums.push(r.u32().ok_or("malformed request")?);
+            }
+            if r.remaining() != 0 {
+                return Err("malformed request".to_string());
+            }
+            if let Some(reason) = self.no_step(&node_id, dbid) {
+                return Err(reason);
+            }
+            let st = self.store.get(&node_id, dbid).ok_or_else(|| self.untracked(&node_id, dbid))?;
+            Self::sym_form(st, SymForm::Lanes)?;
+            if funding_txid != st.funding_txid || funding_vout != st.funding_txout as u32 {
+                return Err("the request names another funding output".to_string());
+            }
+            if txid != st.funding_txid {
+                return Err("the transaction is not the channel's funding".to_string());
+            }
+            let s = self.kernel().channel_secrets(&node_id, dbid);
+            let local_funding = self.kernel().pubkey_of(&s.funding);
+            let wscript = self.kernel().funding_wscript(&local_funding, &st.remote_funding);
+            let funding_spk = policy::p2wsh_spk(&wscript);
+
+            let fo = tx.outputs.get(funding_vout as usize).ok_or("the funding output is missing")?;
+            let asset0: [u8; 33] =
+                fo.asset.as_slice().try_into().map_err(|_| "the funding output's asset is not explicit")?;
+            let asset0_key = explicit_asset(&asset0).ok_or("the funding output's asset is not explicit")?;
+            if fo.nonce != [0x00]
+                || fo.script != funding_spk
+                || explicit_amount(&fo.value) != Some(st.funding_sats)
+            {
+                return Err(format!("output {funding_vout} is not the channel's funding"));
+            }
+            if let Some(chan) = st.pay.asset {
+                if chan != asset0_key {
+                    return Err("the funding output is not in the channel's asset".to_string());
+                }
+            }
+
+            let mut seen_outnums = Vec::with_capacity(1 + num_lanes);
+            seen_outnums.push(funding_vout);
+            let mut seen_assets = Vec::with_capacity(1 + num_lanes);
+            seen_assets.push(asset0);
+            let mut verified = Vec::with_capacity(num_lanes);
+            for (l, &outnum) in outnums.iter().enumerate() {
+                if seen_outnums.contains(&outnum) {
+                    return Err(format!("lane {} shares output {outnum} with another lane", l + 1));
+                }
+                seen_outnums.push(outnum);
+                let lo = tx
+                    .outputs
+                    .get(outnum as usize)
+                    .ok_or_else(|| format!("lane {}'s output {outnum} is missing", l + 1))?;
+                let asset: [u8; 33] = lo
+                    .asset
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| format!("lane {}'s output {outnum} has no explicit asset", l + 1))?;
+                if asset[0] != 0x01 || lo.nonce != [0x00] || lo.script != funding_spk {
+                    return Err(format!(
+                        "output {outnum} is not an explicit funding output of this channel for lane {}",
+                        l + 1
+                    ));
+                }
+                let sats = explicit_amount(&lo.value)
+                    .ok_or_else(|| format!("lane {}'s output {outnum} has no explicit value", l + 1))?;
+                if sats == 0 {
+                    return Err(format!("lane {} holds nothing: a lane holds at least one atom", l + 1));
+                }
+                if seen_assets.contains(&asset) {
+                    return Err(format!("lane {}'s asset is the channel's or another lane's", l + 1));
+                }
+                seen_assets.push(asset);
+                verified.push((outnum, asset, sats));
+            }
+
+            if !st.lanes.is_empty() {
+                if st.lanes.len() != verified.len() {
+                    return Err(format!(
+                        "the request names {} lanes of the {} this device knows",
+                        verified.len(),
+                        st.lanes.len()
+                    ));
+                }
+                for (l, (known, &(outnum, asset, sats))) in st.lanes.iter().zip(&verified).enumerate() {
+                    if known.asset != asset || known.sats != sats || known.outnum.is_some_and(|n| n != outnum) {
+                        return Err(format!(
+                            "funding output {outnum} holds {sats} atoms of {}, not the {} atoms of {} \
+                             this device knows for lane {}",
+                            hexbytes(&asset),
+                            known.sats,
+                            hexbytes(&known.asset),
+                            l + 1
+                        ));
+                    }
+                }
+            }
+
+            Ok(CheckedLanesFunding { node_id, dbid, asset0_key, verified })
+        })();
+        match checked {
+            Err(reason) => {
+                if self.policy.is_enforce() {
+                    let msg = format!("CHECK_SYM_LANES_FUNDING refused: {reason}");
+                    eprintln!("seqln-signer: POLICY REJECT: {msg}");
+                    self.refuse(msg);
+                    return Outcome::Reply(approve_reply(msg::HSMD_CHECK_SYM_LANES_FUNDING_REPLY, false));
+                }
+            }
+            Ok(CheckedLanesFunding { node_id, dbid, asset0_key, verified }) => {
+                if let Some(st) = self.store.get_mut(&node_id, dbid) {
+                    let mut changed = false;
+                    if st.option_sym_lanes.is_none() {
+                        st.option_sym_lanes = Some(true);
+                        changed = true;
+                    }
+                    if st.pay.asset.is_none() {
+                        st.pay.asset = Some(asset0_key);
+                        changed = true;
+                    }
+                    if st.lanes.is_empty() {
+                        for (outnum, asset, sats) in verified {
+                            st.lanes.push(policy::Lane {
+                                asset,
+                                sats,
+                                outnum: Some(outnum),
+                                pay: crate::payments::PayTrack::default(),
+                            });
+                        }
+                        changed = true;
+                    } else {
+                        for (lane, (outnum, _, _)) in st.lanes.iter_mut().zip(verified) {
+                            if lane.outnum.is_none() {
+                                lane.outnum = Some(outnum);
+                                changed = true;
+                            }
+                        }
+                    }
+                    if !st.lanes_funding_checked {
+                        st.lanes_funding_checked = true;
+                        changed = true;
+                    }
+                    if changed {
+                        self.store_dirty = true;
+                    }
+                }
+            }
+        }
+        Outcome::Reply(approve_reply(msg::HSMD_CHECK_SYM_LANES_FUNDING_REPLY, true))
+    }
+
     /// Record a further lane of a channel the first time a request names it.
     fn pin_lane(&mut self, peer: &[u8; 33], dbid: u64, asset: [u8; 33], sats: u64, outnum: Option<u32>) {
         if let Some(st) = self.store.get_mut(peer, dbid) {
@@ -3088,6 +3310,11 @@ impl Signer {
                 return opt(self.h_sign_sym_lanes_state_unchecked(req));
             }
         };
+        if self.policy.is_enforce() {
+            if let Some(reason) = c.funding_unchecked_err.take() {
+                return Outcome::Reject(format!("{WHAT}: {reason}"));
+            }
+        }
         if let Some(st) = self.store.get_mut(&req.node_id, req.dbid) {
             if st.prune_swaps(self.now, self.limits.period_secs) {
                 self.store_dirty = true;
@@ -3265,6 +3492,18 @@ impl Signer {
         if q.lanes.is_empty() || q.lanes.len() > policy::MAX_LANES {
             return Err(format!("{} further lanes", q.lanes.len()));
         }
+        let mut funding_unchecked_err = None;
+        if !st.lanes_funding_checked {
+            if st.is_outbound == Some(true) {
+                funding_unchecked_err =
+                    Some("the channel's funding transaction is not checked yet".to_string());
+            } else if b.commit_num > 0 {
+                funding_unchecked_err = Some(
+                    "the channel's funding transaction is not checked yet: no state past state 0 may be signed"
+                        .to_string(),
+                );
+            }
+        }
         let mut lane_assets = vec![b.asset];
         let mut lane_sats = vec![st.funding_sats];
         let mut pin = Vec::new();
@@ -3290,6 +3529,13 @@ impl Signer {
                     ));
                 }
                 Some(_) => {}
+                None if st.lanes_funding_checked || st.local_signed.is_some() || st.remote_signed.is_some() => {
+                    return Err(format!(
+                        "the request names {} lanes of the {} this device knows",
+                        q.lanes.len(),
+                        st.lanes.len()
+                    ));
+                }
                 None => pin.push((*a, *v)),
             }
             lane_assets.push(*a);
@@ -3378,6 +3624,12 @@ impl Signer {
                 listed: htlcs.len(),
             });
         }
+        if !st.lanes_funding_checked && funding_unchecked_err.is_none() && lanes[1..].iter().any(|x| x.value > 0) {
+            funding_unchecked_err = Some(
+                "the channel's funding transaction is not checked yet: no further lane may pay this side"
+                    .to_string(),
+            );
+        }
         let ch = self.sym_channel(&req.node_id, req.dbid, st, &b.asset)?;
         let (program, rest) =
             ch.state_in(secp, b.num, &b.outs, &b.assets).ok_or("cannot build the state's output")?;
@@ -3412,7 +3664,17 @@ impl Signer {
                 );
             }
         }
-        Ok(LanesChecked { local, commit_num: b.commit_num, paid0, msg, peer_signed, plans, lane_assets, pin })
+        Ok(LanesChecked {
+            local,
+            commit_num: b.commit_num,
+            paid0,
+            msg,
+            peer_signed,
+            plans,
+            lane_assets,
+            pin,
+            funding_unchecked_err,
+        })
     }
 
     /// Permissive mode only: the update signature on what the request names.
@@ -3460,6 +3722,9 @@ impl Signer {
                 .store
                 .get(&req.node_id, req.dbid)
                 .ok_or_else(|| self.untracked(&req.node_id, req.dbid))?;
+            if self.policy.is_enforce() && !st.lanes_funding_checked {
+                return Err("the channel's funding transaction is not checked yet".to_string());
+            }
             let ours = |a: &[u8; 33]| {
                 st.pay.asset.map_or(false, |c| explicit_asset(a) == Some(c))
                     || st.lanes.iter().any(|l| l.asset == *a)
@@ -3598,7 +3863,7 @@ impl Signer {
                 return None;
             }
         }
-        self.enforce_tcov("SIGN_SYM_HTLC", &peer_id, dbid, &bt, proofs_empty, input, &prevouts, None)
+        self.enforce_tcov("SIGN_SYM_HTLC", &peer_id, dbid, &bt, proofs_empty, input, &prevouts, None, true)
             .ok()?;
         let sighash = taproot::elements_sighash(
             &bt.tx,
@@ -3643,6 +3908,7 @@ impl Signer {
         input: usize,
         prevouts: &[taproot::Prevout],
         local: Option<&([u8; 33], u64)>,
+        allow_lanes: bool,
     ) -> Result<(), ()> {
         if !self.policy.is_enforce() {
             return Ok(());
@@ -3655,9 +3921,18 @@ impl Signer {
                 .ok_or("the input's asset is not explicit")?;
             explicit_amount(&prevouts[input].value).ok_or("the input's value is not explicit")?;
             let st = self.store.get(peer_id, dbid);
-            if let Some(chan) = st.and_then(|st| st.pay.asset) {
-                if chan != asset {
-                    return Err(format!("the input is not in the channel's asset {}", chan.display()));
+            if let Some(st) = st {
+                if let Some(chan) = st.pay.asset {
+                    let asset_ok = chan == asset
+                        || (allow_lanes
+                            && st.is_lanes()
+                            && st.lanes.iter().any(|l| explicit_asset(&l.asset) == Some(asset)));
+                    if !asset_ok {
+                        return Err(format!(
+                            "the input is not in the channel's asset {}",
+                            chan.display()
+                        ));
+                    }
                 }
             }
             let d = match local {
@@ -4597,9 +4872,22 @@ impl Signer {
     ) -> Option<Result<(AssetKey, u64), String>> {
         let mut first_err = None;
         for (&(peer, dbid), st) in self.store.entries_sorted() {
-            if st.funding_txid != *txid || st.funding_txout as usize != i {
+            if st.funding_txid != *txid {
                 continue;
             }
+            let lane_idx = if st.funding_txout as usize == i {
+                Some(0usize)
+            } else if st.is_lanes() {
+                st.lanes
+                    .iter()
+                    .position(|l| l.outnum == Some(i as u32))
+                    .map(|l| l + 1)
+            } else {
+                None
+            };
+            let Some(lane_idx) = lane_idx else {
+                continue;
+            };
             let check = (|| {
                 let ch = format!("channel {dbid} of peer {}", hexbytes(&peer[..4]));
                 if st.closed {
@@ -4610,6 +4898,9 @@ impl Signer {
                 }
                 if st.is_outbound != Some(true) {
                     return Err(format!("{ch} was not opened by this side"));
+                }
+                if st.is_lanes() && !st.lanes_funding_checked {
+                    return Err(format!("{ch}'s lanes funding transaction is not checked yet"));
                 }
                 let s = self.kernel().channel_secrets(&peer, dbid);
                 let local_funding = self.kernel().pubkey_of(&s.funding);
@@ -4628,26 +4919,58 @@ impl Signer {
                         u64::from_le_bytes(o.value.get(0..8).and_then(|b| b.try_into().ok()).ok_or("it has no amount")?),
                     ),
                 };
-                if value != st.funding_sats {
-                    return Err(format!("it pays {value}, not {ch}'s funding amount {}", st.funding_sats));
+                if lane_idx == 0 {
+                    if value != st.funding_sats {
+                        return Err(format!("it pays {value}, not {ch}'s funding amount {}", st.funding_sats));
+                    }
+                    if st.pay.asset != Some(asset) {
+                        return Err(format!(
+                            "it pays asset {}, and {ch}'s commitments are in {}",
+                            asset.display(),
+                            st.pay.asset.map_or("no asset yet".to_string(), |a| a.display())
+                        ));
+                    }
+                    let local = st.local_split.ok_or_else(|| {
+                        format!("this device holds no commitment of {ch} that the peer signed")
+                    })?;
+                    let share = [Some(local), st.remote_split]
+                        .into_iter()
+                        .flatten()
+                        .map(|(_, sp)| sp.share(Some(true)))
+                        .min()
+                        .unwrap_or(0);
+                    Ok((asset, st.funding_sats.saturating_sub(share)))
+                } else {
+                    if network != kernel::Network::Elements {
+                        return Err(format!("{ch}'s further lanes exist only on Elements"));
+                    }
+                    let lane = &st.lanes[lane_idx - 1];
+                    if value != lane.sats {
+                        return Err(format!(
+                            "it pays {value}, not {ch}'s lane {lane_idx} funding amount {}",
+                            lane.sats
+                        ));
+                    }
+                    if o.asset != lane.asset {
+                        return Err(format!(
+                            "it pays asset {}, not {ch}'s lane {lane_idx} asset {}",
+                            asset.display(),
+                            hexbytes(&lane.asset)
+                        ));
+                    }
+                    let (local_n, _) = st.local_split.ok_or_else(|| {
+                        format!("this device holds no commitment of {ch} that the peer signed")
+                    })?;
+                    let local_lane = lane.pay.local.as_ref().filter(|t| t.n == local_n).ok_or_else(|| {
+                        format!("this device holds no peer-signed state of {ch} covering lane {lane_idx}")
+                    })?;
+                    let share = [Some(local_lane.value), lane.pay.remote.as_ref().map(|t| t.value)]
+                        .into_iter()
+                        .flatten()
+                        .min()
+                        .unwrap_or(0);
+                    Ok((asset, lane.sats.saturating_sub(share)))
                 }
-                if st.pay.asset != Some(asset) {
-                    return Err(format!(
-                        "it pays asset {}, and {ch}'s commitments are in {}",
-                        asset.display(),
-                        st.pay.asset.map_or("no asset yet".to_string(), |a| a.display())
-                    ));
-                }
-                let local = st.local_split.ok_or_else(|| {
-                    format!("this device holds no commitment of {ch} that the peer signed")
-                })?;
-                let share = [Some(local), st.remote_split]
-                    .into_iter()
-                    .flatten()
-                    .map(|(_, sp)| sp.share(Some(true)))
-                    .min()
-                    .unwrap_or(0);
-                Ok((asset, st.funding_sats.saturating_sub(share)))
             })();
             match check {
                 Ok(v) => return Some(Ok(v)),
@@ -5184,6 +5507,7 @@ fn parse_setup_channel(m: &[u8]) -> Option<ChannelState> {
         option_sym: policy::channel_type_has_sym(&features),
         option_sym_lanes: Some(policy::channel_type_has_sym_lanes(&features)),
         lanes: Vec::new(),
+        lanes_funding_checked: false,
         option_sym_clock: policy::channel_type_has_sym_clock(&features),
         clock_issuer: None,
         clock_seed: None,
@@ -5435,6 +5759,7 @@ struct LanesChecked {
     plans: Vec<Plan>,
     lane_assets: Vec<[u8; 33]>,
     pin: Vec<([u8; 33], u64)>,
+    funding_unchecked_err: Option<String>,
 }
 
 /// The form of a symmetric channel's states ([`Signer::sym_form`]).
@@ -6587,8 +6912,25 @@ mod close_and_revocation_tests {
         assert!(s.store.record_close([0x99; 32]));
         assert!(!s.store.record_close([0x99; 32]));
         s.store.ledger.mark_charged_txid([0x77; 32]);
-        let v19 = policy::encode_channel_store(&s.store);
-        assert_eq!(v19[4], 19);
+        let v20 = policy::encode_channel_store(&s.store);
+        assert_eq!(v20[4], 20);
+        // A version-19 payload: the same, without the entry's
+        // lanes_funding_checked flag (1 byte before the ledger, close record
+        // and charged txids).
+        let v19 = {
+            let l = &s.store.ledger;
+            let tail = (2 + 32 * l.charged_txids.len()) + (2 + 32)
+                + (2 + 40 * l.approvals.len() + 2 + 49 * l.spends.len());
+            let at20 = v20.len() - tail - 1;
+            assert_eq!(v20[at20], 0);
+            let mut v19 = [&v20[..at20], &v20[at20 + 1..]].concat();
+            v19[4] = 19;
+            v19
+        };
+        let (back, _, _) = policy::decode_channel_store(&v19).unwrap();
+        assert!(!back[0].1.lanes_funding_checked);
+        assert_eq!(back[0].1.remote_signed, st(&s).remote_signed);
+        assert_eq!(back[0].1.pay, st(&s).pay);
         // A version-18 payload: the same, without the entry's swap-approval
         // count (1 byte before the ledger, close record and charged txids).
         let v18 = {
@@ -6635,7 +6977,7 @@ mod close_and_revocation_tests {
             // Corrupt swap used flag (3 = [true, true] is invalid on disk).
             let mut bad_used = encoded.clone();
             let tail = 2 + 2 + 2 + 2; // empty ledger approvals/spends, closes, charged_txids
-            let used_pos = bad_used.len() - tail - 1;
+            let used_pos = bad_used.len() - tail - 2; // 1 byte before lanes_funding_checked
             assert_eq!(bad_used[used_pos], 1);
             bad_used[used_pos] = 3;
             assert!(policy::decode_channel_store(&bad_used).is_err());
@@ -8439,13 +8781,13 @@ mod close_and_revocation_tests {
         for n in 0..2 {
             assert!(matches!(validate(&mut s, n, 300_000, 699_000, 1_000), Outcome::Reply(_)));
         }
-        let v19 = policy::encode_channel_store(&s.store);
-        // Version 19 less its record of charged txids (none, two bytes) is
-        // version 15 without it; less the entry's seventeen flags, its lane
+        let v20 = policy::encode_channel_store(&s.store);
+        // Version 20 less its record of charged txids (none, two bytes) is
+        // version 15 without it; less the entry's eighteen flags, its lane
         // count, its swap count and the close record, version 6.
-        assert_eq!(&v19[v19.len() - 2..], &[0, 0]);
-        let full = &v19[..v19.len() - 2];
-        let mut payload = [&full[..full.len() - 2 - 4 - 19], &full[full.len() - 2 - 4..full.len() - 2]].concat();
+        assert_eq!(&v20[v20.len() - 2..], &[0, 0]);
+        let full = &v20[..v20.len() - 2];
+        let mut payload = [&full[..full.len() - 2 - 4 - 20], &full[full.len() - 2 - 4..full.len() - 2]].concat();
         payload[4] = 6;
         let mac = s.chstore_mac(&payload);
         payload.extend_from_slice(&mac);
@@ -10457,6 +10799,7 @@ mod close_output_spend_tests {
             option_credit: false,
             option_sym: false,
             lanes: Vec::new(),
+            lanes_funding_checked: false,
             option_sym_lanes: None,
             option_sym_clock: false,
             clock_issuer: None,
@@ -10549,6 +10892,7 @@ mod tcov_tests {
             option_credit: false,
             option_sym: false,
             lanes: Vec::new(),
+            lanes_funding_checked: false,
             option_sym_lanes: None,
             option_sym_clock: false,
             clock_issuer: None,
@@ -12029,11 +12373,103 @@ mod sym_tests {
         ct
     }
 
-    /// A symmetric channel of several assets.
+    /// Serialize an Elements funding transaction with the given explicit
+    /// `(asset, value, script)` outputs and return `(raw_bytes, txid)`.
+    fn build_lanes_funding_tx(outs: &[([u8; 33], u64, Vec<u8>)]) -> (Vec<u8>, [u8; 32]) {
+        let mut t = 2u32.to_le_bytes().to_vec();
+        t.push(0x00); // Elements witness flag
+        t.push(0x01); // 1 input
+        t.extend_from_slice(&[0xaa; 32]);
+        t.extend_from_slice(&0u32.to_le_bytes());
+        t.push(0x00); // empty scriptSig
+        t.extend_from_slice(&0xffff_fffdu32.to_le_bytes());
+        t.extend(compact_size(outs.len()));
+        for (a, v, spk) in outs {
+            t.extend_from_slice(a);
+            t.push(0x01);
+            t.extend_from_slice(&v.to_be_bytes());
+            t.push(0x00); // unblinded nonce
+            t.extend(compact_size(spk.len()));
+            t.extend_from_slice(spk);
+        }
+        t.extend_from_slice(&0u32.to_le_bytes());
+        let txid = wire::parse_elements_tx_span_txid(&t);
+        (t, txid)
+    }
+
+    fn lanes_funding_for(s: &Signer) -> (Vec<u8>, [u8; 32]) {
+        let spk = policy::p2wsh_spk(&funding_wscript(s));
+        build_lanes_funding_tx(&[(asset(), FUNDING, spk.clone()), (silv(), LANE, spk)])
+    }
+
+    fn setup_msg_for(s: &Signer, is_outbound: bool, txid: &[u8; 32], vout: u16, ct: &[u8], dust: Option<u64>) -> Vec<u8> {
+        let mut w = Writer::new(msg::HSMD_SETUP_CHANNEL);
+        w.bool(is_outbound);
+        w.u64(FUNDING);
+        w.u64(0);
+        w.bytes(txid);
+        w.u16(vout);
+        w.u16(144);
+        w.u16(0);
+        w.bool(false);
+        for k in 1..=5u8 {
+            w.bytes(&point(s, k));
+        }
+        w.u16(144);
+        w.u16(0);
+        w.u16(ct.len() as u16);
+        w.bytes(ct);
+        if let Some(dust) = dust {
+            for (t, v) in [(1u64, dust), (3, dust), (5, 10_000), (7, 10_000)] {
+                w.tlv_record(t, &v.to_be_bytes());
+            }
+        }
+        w.into_vec()
+    }
+
+    fn check_lanes_funding_msg(
+        peer: Option<([u8; 33], u64)>,
+        tx: &[u8],
+        txid: &[u8; 32],
+        funding_vout: u32,
+        lane_outnums: &[u32],
+    ) -> Vec<u8> {
+        let mut w = Writer::new(msg::HSMD_CHECK_SYM_LANES_FUNDING);
+        match peer {
+            Some((id, dbid)) => {
+                w.bool(true);
+                w.bytes(&id);
+                w.u64(dbid);
+            }
+            None => {
+                w.bool(false);
+                w.u64(0);
+            }
+        }
+        w.u32(tx.len() as u32);
+        w.bytes(tx);
+        w.bytes(txid);
+        w.u32(funding_vout);
+        w.u16(lane_outnums.len() as u16);
+        for &n in lane_outnums {
+            w.u32(n);
+        }
+        w.into_vec()
+    }
+
+    /// A symmetric channel of several assets, with its funding verified.
     fn track_lanes(s: &mut Signer) {
-        assert!(matches!(s.handle(&req(setup_msg(s, &lanes_type(), None))), Outcome::Reply(_)));
+        let (tx, txid) = lanes_funding_for(s);
+        assert!(matches!(
+            s.handle(&req(setup_msg_for(s, true, &txid, 0, &lanes_type(), None))),
+            Outcome::Reply(_)
+        ));
+        assert!(matches!(
+            s.handle(&req(check_lanes_funding_msg(None, &tx, &txid, 0, &[1]))),
+            Outcome::Reply(r) if r[2] == 1
+        ));
         let st = s.store.get(&PEER, DBID).unwrap();
-        assert!(st.option_sym && st.is_lanes() && st.option_sym_lanes == Some(true));
+        assert!(st.option_sym && st.is_lanes() && st.option_sym_lanes == Some(true) && st.lanes_funding_checked);
     }
 
     /// SETUP_CHANNEL for the test channel (we opened it), of channel type
@@ -12550,10 +12986,11 @@ mod sym_tests {
     }
 
     fn lanes_msg(s: &Signer, owner: u8, commit_num: u64, num: i64, lane_sats: u64, st: &(Vec<sym::Out>, Vec<Option<[u8; 33]>>)) -> Vec<u8> {
+        let ch = s.store.get(&PEER, DBID).unwrap();
         let mut w = Writer::new(msg::HSMD_SIGN_SYM_LANES_STATE);
-        w.bytes(&FUNDING_TXID);
-        w.u32(0);
-        w.bool(true);
+        w.bytes(&ch.funding_txid);
+        w.u32(ch.funding_txout as u32);
+        w.bool(ch.is_outbound.unwrap_or(true));
         w.bytes(&point(s, 4));
         w.bytes(&asset());
         w.u64(FUNDING);
@@ -12675,12 +13112,12 @@ mod sym_tests {
     /// A mutual close of the channel's two lanes, inputs (funding, 0) and
     /// (funding, 1): `outs` are (asset, value, script), an empty script the
     /// fee.
-    fn lanes_close(outs: &[([u8; 33], u64, Vec<u8>)]) -> kernel::ElementsTx {
+    fn lanes_close(txid: &[u8; 32], outs: &[([u8; 33], u64, Vec<u8>)]) -> kernel::ElementsTx {
         let mut t = 2u32.to_le_bytes().to_vec();
         t.push(0x00);
         t.push(0x02);
         for vout in 0..2u32 {
-            t.extend_from_slice(&FUNDING_TXID);
+            t.extend_from_slice(txid);
             t.extend_from_slice(&vout.to_le_bytes());
             t.push(0x00);
             t.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
@@ -12704,6 +13141,7 @@ mod sym_tests {
     fn lanes_close_pays_each_lane() {
         let mut s = signer();
         track_lanes(&mut s);
+        let ftxid = s.store.get(&PEER, DBID).unwrap().funding_txid;
         let open = lanes_split(&s, 0, LANE, LANE);
         assert!(matches!(s.handle(&req(lanes_msg(&s, 0, 0, 0, LANE, &open))), Outcome::Reply(_)));
         assert!(matches!(s.handle(&req(lanes_msg(&s, 1, 0, 1, LANE, &open))), Outcome::Reply(_)));
@@ -12713,18 +13151,26 @@ mod sym_tests {
         let none = std::collections::HashSet::new();
         // We opened: the fee is ours, from lane 0; we hold none of lane 0.
         let close = |ours1: u64| {
-            lanes_close(&[
-                (asset(), FUNDING - 1_000, theirs.clone()),
-                (silv(), LANE - ours1, theirs.clone()),
-                (silv(), ours1, mine.clone()),
-                (asset(), 1_000, Vec::new()),
-            ])
+            lanes_close(
+                &ftxid,
+                &[
+                    (asset(), FUNDING - 1_000, theirs.clone()),
+                    (silv(), LANE - ours1, theirs.clone()),
+                    (silv(), ours1, mine.clone()),
+                    (asset(), 1_000, Vec::new()),
+                ],
+            )
         };
-        // Lane 1's funding output is not known until its kickoff is signed.
-        let st = s.store.get(&PEER, DBID).unwrap().clone();
-        let e = policy::validate_lanes_close(&st, &none, None, &approved, &close(LANE)).unwrap_err();
+        // A close is refused while the funding transaction is not checked.
+        let mut unchecked = s.store.get(&PEER, DBID).unwrap().clone();
+        unchecked.lanes_funding_checked = false;
+        let e = policy::validate_lanes_close(&unchecked, &none, None, &approved, &close(LANE)).unwrap_err();
+        assert!(e.contains("funding transaction is not checked yet"), "{e}");
+        // Lane 1's funding output is also required.
+        let mut no_outnum = s.store.get(&PEER, DBID).unwrap().clone();
+        no_outnum.lanes[0].outnum = None;
+        let e = policy::validate_lanes_close(&no_outnum, &none, None, &approved, &close(LANE)).unwrap_err();
         assert!(e.contains("lane 1 has no funding output this device knows"), "{e}");
-        s.pin_lane(&PEER, DBID, silv(), LANE, Some(1));
         let st = s.store.get(&PEER, DBID).unwrap().clone();
         policy::validate_lanes_close(&st, &none, None, &approved, &close(LANE)).unwrap();
         // 1 atom of our SILV to the peer: refused.
@@ -12872,16 +13318,17 @@ mod sym_tests {
         assert!(matches!(s.handle(&req(lanes_msg(&s, 1, 0, 1, LANE, &open))), Outcome::Reply(_)));
 
         // Build a valid MAC-authenticated v18 blob by stripping the 1-byte
-        // swap count (0) from the v19 payload.
-        let v19_payload = policy::encode_channel_store(&s.store);
-        assert_eq!(v19_payload[4], 19);
+        // swap count (0) and 1-byte lanes_funding_checked flag (1) from the
+        // v20 payload.
+        let v20_payload = policy::encode_channel_store(&s.store);
+        assert_eq!(v20_payload[4], 20);
         let l = &s.store.ledger;
         let tail = (2 + 32 * l.charged_txids.len())
             + (2 + 32 * s.store.close_txids.len())
             + (2 + 40 * l.approvals.len() + 2 + 49 * l.spends.len());
-        let at19 = v19_payload.len() - tail - 1;
-        assert_eq!(v19_payload[at19], 0);
-        let mut v18_payload = [&v19_payload[..at19], &v19_payload[at19 + 1..]].concat();
+        let at19 = v20_payload.len() - tail - 2;
+        assert_eq!(&v20_payload[at19..at19 + 2], &[0, 1]);
+        let mut v18_payload = [&v20_payload[..at19], &v20_payload[at19 + 2..]].concat();
         v18_payload[4] = 18;
         let mac = s.chstore_mac(&v18_payload);
         let mut v18_blob = v18_payload;
@@ -12889,12 +13336,27 @@ mod sym_tests {
 
         let mut t = restart(&v18_blob, 1_050);
         assert!(st(&t).swaps.is_empty());
+        assert!(!st(&t).lanes_funding_checked);
+        // Before re-verifying the funding tx, swaps and state 1 are refused.
+        assert!(matches!(
+            t.handle(&req(swap_msg(&silv(), 100_000_000, &asset(), 50_000_000))),
+            Outcome::Reply(r) if r[2] == 0
+        ));
+        let swapped = lanes_split(&t, 50_000, LANE - 100_000, LANE);
+        let r = refusal(t.handle(&req(lanes_msg(&t, 0, 1, 2, LANE, &swapped))));
+        assert!(r.contains("funding transaction is not checked yet"), "{r}");
+        // Showing the funding tx (as channeld does on start) verifies the lanes.
+        let (ftx, ftxid) = lanes_funding_for(&t);
+        assert!(matches!(
+            t.handle(&req(check_lanes_funding_msg(None, &ftx, &ftxid, 0, &[1]))),
+            Outcome::Reply(_)
+        ));
+        assert!(st(&t).lanes_funding_checked);
         // Approving and applying a swap on the upgraded store works cleanly.
         assert!(matches!(
             t.handle(&req(swap_msg(&silv(), 100_000_000, &asset(), 50_000_000))),
             Outcome::Reply(r) if r[2] == 1
         ));
-        let swapped = lanes_split(&t, 50_000, LANE - 100_000, LANE);
         assert!(matches!(t.handle(&req(lanes_msg(&t, 0, 1, 2, LANE, &swapped))), Outcome::Reply(_)));
         assert!(matches!(t.handle(&req(lanes_msg(&t, 1, 1, 3, LANE, &swapped))), Outcome::Reply(_)));
         assert!(st(&t).swaps.is_empty());
@@ -13235,16 +13697,17 @@ mod sym_tests {
         assert!(dec[0].1.closed);
         assert!(dec[0].1.swaps.is_empty());
 
-        // decode_channel_store rejects a crafted v19 blob with closed == 1 and swaps > 0.
+        // decode_channel_store rejects a crafted v20 blob with closed == 1 and swaps > 0.
         let mut live_blob = policy::encode_channel_store(&s.store);
-        assert_eq!(live_blob[4], 19);
-        // Locate the entry's swap count byte (1) right before the 1-swap payload + trailing sections.
+        assert_eq!(live_blob[4], 20);
+        // Locate the entry's swap count byte (1) right before the 1-swap payload +
+        // lanes_funding_checked(1) + trailing sections.
         let l = &s.store.ledger;
         let tail = (2 + 32 * l.charged_txids.len())
             + (2 + 32 * s.store.close_txids.len())
             + (2 + 40 * l.approvals.len() + 2 + 49 * l.spends.len());
         let swap_bytes = 33 + 8 + 33 + 8 + 8 + 1;
-        let swaps_count_pos = live_blob.len() - tail - swap_bytes - 1;
+        let swaps_count_pos = live_blob.len() - tail - 1 - swap_bytes - 1;
         assert_eq!(live_blob[swaps_count_pos], 1);
         // Right before swaps_count_pos: credit_enforceable(1=None), local_signed(1+40 or 1),
         // option_sym_lanes(1), closed(1). Since local state 0 was signed:
@@ -13257,6 +13720,815 @@ mod sym_tests {
             Ok(_) => panic!("expected closed channel with swaps to fail decode"),
         };
         assert!(err.contains("closed channel cannot carry swap approvals"), "{err}");
+    }
+
+    fn lane_kickoff_msg(
+        s: &Signer,
+        txid: &[u8; 32],
+        vout: u32,
+        in_asset: &[u8; 33],
+        out_asset: &[u8; 33],
+        sats: u64,
+    ) -> Vec<u8> {
+        let st = s.store.get(&PEER, DBID).unwrap();
+        let ch = s.sym_channel(&PEER, DBID, st, out_asset).unwrap();
+        let ko = ch.kickoff_spk(s.kernel().secp()).unwrap();
+        let mut t = 2u32.to_le_bytes().to_vec();
+        t.push(0x00);
+        t.push(0x01);
+        t.extend_from_slice(txid);
+        t.extend_from_slice(&vout.to_le_bytes());
+        t.push(0x00);
+        t.extend_from_slice(&0xffff_fffdu32.to_le_bytes());
+        t.push(0x01);
+        t.extend_from_slice(out_asset);
+        t.push(0x01);
+        t.extend_from_slice(&sats.to_be_bytes());
+        t.push(0x00);
+        t.extend(compact_size(ko.len()));
+        t.extend_from_slice(&ko);
+        t.extend_from_slice(&0u32.to_le_bytes());
+
+        let spk = policy::p2wsh_spk(&funding_wscript(s));
+        let mut wu = in_asset.to_vec();
+        wu.push(0x01);
+        wu.extend_from_slice(&sats.to_be_bytes());
+        wu.push(0x00);
+        wu.extend(compact_size(spk.len()));
+        wu.extend_from_slice(&spk);
+        let mut p = b"psbt\xff".to_vec();
+        p.push(0x00);
+        p.extend_from_slice(&[0x01, 0x01]);
+        p.extend(compact_size(wu.len()));
+        p.extend_from_slice(&wu);
+        p.push(0x00);
+
+        let mut w = Writer::new(msg::HSMD_SIGN_SYM_KICKOFF);
+        w.u32(t.len() as u32);
+        w.bytes(&t);
+        w.u32(p.len() as u32);
+        w.bytes(&p);
+        w.bytes(&point(s, 5));
+        w.into_vec()
+    }
+
+    fn main_req(hsmd_msg: Vec<u8>) -> Request {
+        Request { is_main: true, node_id: [0; 33], dbid: 0, capabilities: 0, hsmd_msg }
+    }
+
+    fn peer_sign_lanes_state(
+        s: &Signer,
+        txid: &[u8; 32],
+        vout: u32,
+        we_opened: bool,
+        num: i64,
+        st_outs: &(Vec<sym::Out>, Vec<Option<[u8; 33]>>),
+    ) -> [u8; 64] {
+        let peer_sk = secret(4);
+        let ours = s.kernel().channel_basepoints(&PEER, DBID)[3];
+        let theirs = point(s, 4);
+        let (a, b) = if we_opened { (&ours, &theirs) } else { (&theirs, &ours) };
+        let ch = sym::Channel::new(&GENESIS, txid, vout, a, b, &asset(), 144);
+        let (program, rest) = ch.state_in(s.kernel().secp(), num, &st_outs.0, &st_outs.1).unwrap();
+        let msg = ch.upd_msg(num, &program, &rest);
+        taproot::sign(s.kernel().secp(), &msg, &peer_sk)
+    }
+
+    fn lanes_msg_full(
+        s: &Signer,
+        owner: u8,
+        commit_num: u64,
+        num: i64,
+        lanes: &[([u8; 33], u64)],
+        st_outs: &(Vec<sym::Out>, Vec<Option<[u8; 33]>>),
+        peer_sig: Option<[u8; 64]>,
+    ) -> Vec<u8> {
+        let ch = s.store.get(&PEER, DBID).unwrap();
+        let mut w = Writer::new(msg::HSMD_SIGN_SYM_LANES_STATE);
+        w.bytes(&ch.funding_txid);
+        w.u32(ch.funding_txout as u32);
+        w.bool(ch.is_outbound.unwrap_or(true));
+        w.bytes(&point(s, 4));
+        w.bytes(&asset());
+        w.u64(FUNDING);
+        w.u16(144);
+        w.u16(lanes.len() as u16);
+        for &(_, v) in lanes {
+            w.u64(v);
+        }
+        w.u16((lanes.len() * 33) as u16);
+        for &(a, _) in lanes {
+            w.bytes(&a);
+        }
+        w.u8(owner | 0x80);
+        w.u64(commit_num);
+        w.u64(num as u64);
+        w.u16(st_outs.0.len() as u16);
+        for (o, a) in st_outs.0.iter().zip(&st_outs.1) {
+            w.u64(o.amount);
+            w.u16(o.spk.len() as u16);
+            w.bytes(&o.spk);
+            w.bool(a.is_some());
+            if let Some(a) = a {
+                w.bytes(a);
+            }
+        }
+        w.bool(false);
+        w.bytes(&[0; 64]);
+        match peer_sig {
+            Some(sig) => {
+                w.bool(true);
+                w.bytes(&sig);
+            }
+            None => {
+                w.bool(false);
+                w.bytes(&[0; 64]);
+            }
+        }
+        w.u16(0);
+        w.u16(0);
+        w.into_vec()
+    }
+
+    /// Issue #158 (opener): the opener's device refuses every kickoff, state,
+    /// swap and funding spend until `CHECK_SYM_LANES_FUNDING` verifies the
+    /// funding transaction; once verified, it learns each lane's asset, value
+    /// and output index directly from the funding transaction and refuses a
+    /// lying host naming another asset, value or output.
+    #[test]
+    fn lanes_opener_requires_funding_check_and_rejects_lying_host() {
+        let mut s = signer();
+        let spk = policy::p2wsh_spk(&funding_wscript(&s));
+        let (ftx, ftxid) = build_lanes_funding_tx(&[(asset(), FUNDING, spk.clone()), (silv(), LANE, spk.clone())]);
+        let parsed_ftx = wire::parse_elements_tx(&ftx).unwrap();
+        assert!(matches!(
+            s.handle(&req(setup_msg_for(&s, true, &ftxid, 0, &lanes_type(), None))),
+            Outcome::Reply(_)
+        ));
+        assert!(!st(&s).lanes_funding_checked);
+
+        let mut fake = [0x99u8; 33];
+        fake[0] = 0x01;
+
+        // Before CHECK_SYM_LANES_FUNDING: kickoff (lane 0 & lane 1), state 0,
+        // swap and funding_output are all refused for the opener.
+        let r = refusal(s.handle(&req(lane_kickoff_msg(&s, &ftxid, 0, &asset(), &asset(), FUNDING))));
+        assert!(r.contains("funding transaction is not checked yet"), "{r}");
+        let r = refusal(s.handle(&req(lane_kickoff_msg(&s, &ftxid, 1, &fake, &fake, LANE))));
+        assert!(r.contains("funding transaction is not checked yet"), "{r}");
+        let open = lanes_split(&s, FUNDING, LANE, LANE);
+        let r = refusal(s.handle(&req(lanes_msg(&s, 1, 0, 1, LANE, &open))));
+        assert!(r.contains("funding transaction is not checked yet"), "{r}");
+        assert!(matches!(
+            s.handle(&req(swap_msg(&silv(), 10_000, &asset(), 10_000))),
+            Outcome::Reply(r) if r[2] == 0
+        ));
+        let fo_err = s.funding_output(&ftxid, 0, &parsed_ftx.outputs[0], kernel::Network::Elements).unwrap().unwrap_err();
+        assert!(fo_err.contains("lanes funding transaction is not checked yet"), "{fo_err}");
+
+        // Verify the real funding tx: device learns lane 0 (asset) and lane 1 (silv, vout 1, LANE).
+        assert!(matches!(
+            s.handle(&req(check_lanes_funding_msg(None, &ftx, &ftxid, 0, &[1]))),
+            Outcome::Reply(r) if r[2] == 1
+        ));
+        assert!(st(&s).lanes_funding_checked);
+        assert_eq!(st(&s).pay.asset, explicit_asset(&asset()));
+        assert_eq!(st(&s).lanes.len(), 1);
+        assert_eq!((st(&s).lanes[0].asset, st(&s).lanes[0].sats, st(&s).lanes[0].outnum), (silv(), LANE, Some(1)));
+
+        // A lying host claiming lane 1 is `fake` (kickoff or state) is refused.
+        let r = refusal(s.handle(&req(lane_kickoff_msg(&s, &ftxid, 1, &fake, &fake, LANE))));
+        assert!(r.contains("not the lane in"), "{r}");
+        let r = refusal(s.handle(&req(lane_kickoff_msg(&s, &ftxid, 1, &silv(), &silv(), LANE + 1))));
+        assert!(r.contains("not the lane in"), "{r}");
+        let r = refusal(s.handle(&req(lane_kickoff_msg(&s, &ftxid, 2, &fake, &fake, LANE))));
+        assert!(r.contains("not a known lane"), "{r}");
+        let fake_open = (
+            open.0.clone(),
+            vec![None, None, Some(fake), Some(fake)],
+        );
+        let r = refusal(s.handle(&req(lanes_msg_full(&s, 1, 0, 1, &[(fake, LANE)], &fake_open, None))));
+        assert!(r.contains("this device knows 500000 atoms"), "{r}");
+        // Adding a bogus 2nd further lane is refused.
+        let r = refusal(s.handle(&req(lanes_msg_full(&s, 1, 0, 1, &[(silv(), LANE), (fake, 1000)], &open, None))));
+        assert!(r.contains("names 2 lanes of the 1"), "{r}");
+
+        // Honest kickoffs + remote state 0 + peer-signed local state 0 succeed.
+        assert!(matches!(
+            s.handle(&req(lane_kickoff_msg(&s, &ftxid, 0, &asset(), &asset(), FUNDING))),
+            Outcome::Reply(_)
+        ));
+        assert!(matches!(
+            s.handle(&req(lane_kickoff_msg(&s, &ftxid, 1, &silv(), &silv(), LANE))),
+            Outcome::Reply(_)
+        ));
+        assert!(matches!(s.handle(&req(lanes_msg(&s, 1, 0, 1, LANE, &open))), Outcome::Reply(_)));
+        // Before peer-signed local state 0, funding_output rejects both lanes.
+        assert!(s.funding_output(&ftxid, 0, &parsed_ftx.outputs[0], kernel::Network::Elements).unwrap().is_err());
+        assert!(s.funding_output(&ftxid, 1, &parsed_ftx.outputs[1], kernel::Network::Elements).unwrap().is_err());
+        let sig = peer_sign_lanes_state(&s, &ftxid, 0, true, 0, &open);
+        assert!(matches!(
+            s.handle(&req(lanes_msg_full(&s, 0, 0, 0, &[(silv(), LANE)], &open, Some(sig)))),
+            Outcome::Reply(_)
+        ));
+        // Now funding_output approves BOTH lane 0 and lane 1 (0 pushed) and rejects tampered outputs.
+        assert_eq!(
+            s.funding_output(&ftxid, 0, &parsed_ftx.outputs[0], kernel::Network::Elements),
+            Some(Ok((explicit_asset(&asset()).unwrap(), 0)))
+        );
+        assert_eq!(
+            s.funding_output(&ftxid, 1, &parsed_ftx.outputs[1], kernel::Network::Elements),
+            Some(Ok((explicit_asset(&silv()).unwrap(), 0)))
+        );
+        let wrong_asset_out = kernel::TxOutput {
+            asset: fake.to_vec(),
+            value: parsed_ftx.outputs[1].value.clone(),
+            nonce: parsed_ftx.outputs[1].nonce.clone(),
+            script: parsed_ftx.outputs[1].script.clone(),
+        };
+        assert!(s.funding_output(&ftxid, 1, &wrong_asset_out, kernel::Network::Elements).unwrap().is_err());
+        let mut bad_val = parsed_ftx.outputs[1].value.clone();
+        bad_val[8] ^= 1;
+        let wrong_val_out = kernel::TxOutput {
+            asset: parsed_ftx.outputs[1].asset.clone(),
+            value: bad_val,
+            nonce: parsed_ftx.outputs[1].nonce.clone(),
+            script: parsed_ftx.outputs[1].script.clone(),
+        };
+        assert!(s.funding_output(&ftxid, 1, &wrong_val_out, kernel::Network::Elements).unwrap().is_err());
+    }
+
+    /// Issue #158 (accepter): at open (before the funding is mined), only state
+    /// 0 with zero balance in further lanes and the opening kickoffs may be
+    /// signed; every state past state 0, any further-lane balance, swaps and
+    /// closes are refused until `CHECK_SYM_LANES_FUNDING` verifies the mined
+    /// funding transaction. A lying host that claimed a fake lane asset at open
+    /// is caught when the real funding transaction arrives (and cannot forge
+    /// one with the same txid).
+    #[test]
+    fn lanes_accepter_rejects_lied_asset_against_mined_funding() {
+        let mut junk = [0x88u8; 33];
+        junk[0] = 0x01;
+
+        // 1. Lying host claims lane 1 is SILV, while the real mined tx holds JUNK.
+        let mut s = signer();
+        let spk = policy::p2wsh_spk(&funding_wscript(&s));
+        let (real_tx, real_txid) =
+            build_lanes_funding_tx(&[(asset(), FUNDING, spk.clone()), (junk, LANE, spk.clone())]);
+        let (forged_tx, _) =
+            build_lanes_funding_tx(&[(asset(), FUNDING, spk.clone()), (silv(), LANE, spk.clone())]);
+
+        assert!(matches!(
+            s.handle(&req(setup_msg_for(&s, false, &real_txid, 0, &lanes_type(), None))),
+            Outcome::Reply(_)
+        ));
+        // State 0 paying this side > 0 in lane 1 before funding check: refused.
+        let paid_lane1 = lanes_split(&s, 0, 1_000, LANE);
+        let r = refusal(s.handle(&req(lanes_msg_full(&s, 0, 0, 1, &[(silv(), LANE)], &paid_lane1, None))));
+        assert!(r.contains("no further lane may pay this side"), "{r}");
+
+        // State 0 with 0 in lane 1 (local odd=1, remote even=0 for accepter) + kickoffs: allowed.
+        let zero = lanes_split(&s, 0, 0, LANE);
+        let sig0 = peer_sign_lanes_state(&s, &real_txid, 0, false, 1, &zero);
+        assert!(matches!(
+            s.handle(&req(lanes_msg_full(&s, 0, 0, 1, &[(silv(), LANE)], &zero, Some(sig0)))),
+            Outcome::Reply(_)
+        ));
+        assert!(matches!(
+            s.handle(&req(lane_kickoff_msg(&s, &real_txid, 0, &asset(), &asset(), FUNDING))),
+            Outcome::Reply(_)
+        ));
+        assert!(matches!(
+            s.handle(&req(lanes_msg_full(&s, 1, 0, 0, &[(silv(), LANE)], &zero, None))),
+            Outcome::Reply(_)
+        ));
+        assert!(matches!(
+            s.handle(&req(lane_kickoff_msg(&s, &real_txid, 1, &silv(), &silv(), LANE))),
+            Outcome::Reply(_)
+        ));
+        // Appending a bogus extra lane after state 0 is refused.
+        let r = refusal(s.handle(&req(lane_kickoff_msg(&s, &real_txid, 2, &junk, &junk, LANE))));
+        assert!(r.contains("not a known lane"), "{r}");
+
+        // State 1 and swap are refused before funding is checked.
+        let pay1 = lanes_split(&s, 0, 10_000, LANE);
+        let r = refusal(s.handle(&req(lanes_msg_full(&s, 0, 1, 3, &[(silv(), LANE)], &pay1, None))));
+        assert!(r.contains("no state past state 0"), "{r}");
+        assert!(matches!(
+            s.handle(&req(swap_msg(&silv(), 10_000, &asset(), 10_000))),
+            Outcome::Reply(r) if r[2] == 0
+        ));
+
+        // Real mined tx holds JUNK at vout 1, not SILV -> CHECK_SYM_LANES_FUNDING returns ok=false!
+        assert!(matches!(
+            s.handle(&main_req(check_lanes_funding_msg(
+                Some((PEER, DBID)),
+                &real_tx,
+                &real_txid,
+                0,
+                &[1],
+            ))),
+            Outcome::Reply(r) if r[2] == 0
+        ));
+        let r = s.take_refusal().expect("refusal recorded");
+        assert!(r.contains("not the 500000 atoms of"), "{r}");
+        // Forged tx holding SILV has a different txid -> ok=false!
+        assert!(matches!(
+            s.handle(&main_req(check_lanes_funding_msg(
+                Some((PEER, DBID)),
+                &forged_tx,
+                &real_txid,
+                0,
+                &[1],
+            ))),
+            Outcome::Reply(r) if r[2] == 0
+        ));
+        let r = s.take_refusal().expect("refusal recorded");
+        assert!(r.contains("not the channel's funding"), "{r}");
+        assert!(!st(&s).lanes_funding_checked);
+        // Channel remains locked against state 1 and swaps.
+        assert!(matches!(
+            s.handle(&req(lanes_msg_full(&s, 0, 1, 3, &[(silv(), LANE)], &pay1, None))),
+            Outcome::Reject(_)
+        ));
+
+        // 2. Honest accepter: real funding tx holds SILV at vout 1.
+        let mut s = signer();
+        let (honest_tx, honest_txid) =
+            build_lanes_funding_tx(&[(asset(), FUNDING, spk.clone()), (silv(), LANE, spk)]);
+        assert!(matches!(
+            s.handle(&req(setup_msg_for(&s, false, &honest_txid, 0, &lanes_type(), None))),
+            Outcome::Reply(_)
+        ));
+        let zero = lanes_split(&s, 0, 0, LANE);
+        let sig0 = peer_sign_lanes_state(&s, &honest_txid, 0, false, 1, &zero);
+        assert!(matches!(
+            s.handle(&req(lanes_msg_full(&s, 0, 0, 1, &[(silv(), LANE)], &zero, Some(sig0)))),
+            Outcome::Reply(_)
+        ));
+        assert!(matches!(
+            s.handle(&req(lanes_msg_full(&s, 1, 0, 0, &[(silv(), LANE)], &zero, None))),
+            Outcome::Reply(_)
+        ));
+        assert!(matches!(
+            s.handle(&req(lane_kickoff_msg(&s, &honest_txid, 1, &silv(), &silv(), LANE))),
+            Outcome::Reply(_)
+        ));
+        let _ = s.take_channels_dirty();
+        assert!(matches!(
+            s.handle(&main_req(check_lanes_funding_msg(
+                Some((PEER, DBID)),
+                &honest_tx,
+                &honest_txid,
+                0,
+                &[1],
+            ))),
+            Outcome::Reply(r) if r[2] == 1
+        ));
+        assert!(st(&s).lanes_funding_checked);
+        assert!(s.take_channels_dirty());
+        // Idempotent replay does not dirty the store.
+        assert!(matches!(
+            s.handle(&main_req(check_lanes_funding_msg(
+                Some((PEER, DBID)),
+                &honest_tx,
+                &honest_txid,
+                0,
+                &[1],
+            ))),
+            Outcome::Reply(r) if r[2] == 1
+        ));
+        assert!(!s.take_channels_dirty());
+        // Now state 1 paying accepter in SILV and swap approvals succeed.
+        let pay1 = lanes_split(&s, 0, 100_000, LANE);
+        assert!(matches!(
+            s.handle(&req(lanes_msg_full(&s, 0, 1, 3, &[(silv(), LANE)], &pay1, None))),
+            Outcome::Reply(_)
+        ));
+        assert!(matches!(
+            s.handle(&req(lanes_msg_full(&s, 1, 1, 2, &[(silv(), LANE)], &pay1, None))),
+            Outcome::Reply(_)
+        ));
+        assert!(matches!(
+            s.handle(&req(swap_msg(&silv(), 10_000_000, &asset(), 5_000_000))),
+            Outcome::Reply(r) if r[2] == 1
+        ));
+    }
+
+    /// Validation edge cases for `CHECK_SYM_LANES_FUNDING`, multi-lane
+    /// out-of-order funding outputs, restart persistence, store invariants,
+    /// and permissive mode.
+    #[test]
+    fn lanes_funding_check_validation_and_multi_lane_persistence() {
+        let mut third = [0x77u8; 33];
+        third[0] = 0x01;
+        let change_spk = vec![0x00, 0x14, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0,
+                              0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 0x12, 0x34, 0x56, 0x78];
+
+        // 3-lane channel with out-of-order outputs:
+        // vout 0 = lane 1 (SILV), vout 1 = change, vout 2 = lane 0 (asset),
+        // vout 3 = change, vout 4 = lane 2 (third).
+        let mut s = signer();
+        let spk = policy::p2wsh_spk(&funding_wscript(&s));
+        let (tx3, txid3) = build_lanes_funding_tx(&[
+            (silv(), LANE, spk.clone()),
+            (asset(), 12_345, change_spk.clone()),
+            (asset(), FUNDING, spk.clone()),
+            (third, 9_999, change_spk.clone()),
+            (third, 250_000, spk.clone()),
+        ]);
+        assert!(matches!(
+            s.handle(&req(setup_msg_for(&s, true, &txid3, 2, &lanes_type(), None))),
+            Outcome::Reply(_)
+        ));
+
+        // Client/peerid mismatch, trailing bytes, duplicate/aliasing/missing outnum, wrong script.
+        let check_refused = |s: &mut Signer, r: Request| -> String {
+            assert!(matches!(s.handle(&r), Outcome::Reply(rep) if rep[2] == 0));
+            s.take_refusal().expect("refusal reason")
+        };
+        let r = check_refused(&mut s, req(check_lanes_funding_msg(Some((PEER, DBID)), &tx3, &txid3, 2, &[0, 4])));
+        assert!(r.contains("only the master client"), "{r}");
+        let r = check_refused(&mut s, main_req(check_lanes_funding_msg(None, &tx3, &txid3, 2, &[0, 4])));
+        assert!(r.contains("master client must name"), "{r}");
+        let mut trailing = check_lanes_funding_msg(None, &tx3, &txid3, 2, &[0, 4]);
+        trailing.push(0x00);
+        let _ = check_refused(&mut s, req(trailing));
+        let _ = check_refused(&mut s, req(check_lanes_funding_msg(None, &tx3, &txid3, 2, &[0, 0])));
+        let _ = check_refused(&mut s, req(check_lanes_funding_msg(None, &tx3, &txid3, 2, &[2, 4])));
+        let _ = check_refused(&mut s, req(check_lanes_funding_msg(None, &tx3, &txid3, 2, &[0, 9])));
+        // Pointing a lane at change output 1 (wrong script): refused.
+        let _ = check_refused(&mut s, req(check_lanes_funding_msg(None, &tx3, &txid3, 2, &[1, 4])));
+
+        // Valid 3-lane check succeeds and persists across restart + setup_channel replay.
+        assert!(matches!(
+            s.handle(&req(check_lanes_funding_msg(None, &tx3, &txid3, 2, &[0, 4]))),
+            Outcome::Reply(r) if r[2] == 1
+        ));
+        assert_eq!(st(&s).lanes.len(), 2);
+        assert_eq!((st(&s).lanes[0].asset, st(&s).lanes[0].sats, st(&s).lanes[0].outnum), (silv(), LANE, Some(0)));
+        assert_eq!((st(&s).lanes[1].asset, st(&s).lanes[1].sats, st(&s).lanes[1].outnum), (third, 250_000, Some(4)));
+        // Replaying with swapped lane order is refused.
+        let _ = check_refused(&mut s, req(check_lanes_funding_msg(None, &tx3, &txid3, 2, &[4, 0])));
+        // Persistence across restart and setup_channel replay.
+        let blob = s.export_channels();
+        let mut r = restart(&blob, 2_000);
+        assert!(st(&r).lanes_funding_checked);
+        assert_eq!(st(&r).lanes.len(), 2);
+        assert!(matches!(
+            r.handle(&req(setup_msg_for(&r, true, &txid3, 2, &lanes_type(), None))),
+            Outcome::Reply(_)
+        ));
+        assert!(st(&r).lanes_funding_checked);
+
+        // Blinded output / non-zero nonce / zero value / duplicate asset are all refused.
+        {
+            let mut s2 = signer();
+            let mut blinded_asset = silv();
+            blinded_asset[0] = 0x0a;
+            let (btx, btxid) = build_lanes_funding_tx(&[(asset(), FUNDING, spk.clone()), (blinded_asset, LANE, spk.clone())]);
+            assert!(matches!(s2.handle(&req(setup_msg_for(&s2, true, &btxid, 0, &lanes_type(), None))), Outcome::Reply(_)));
+            let _ = check_refused(&mut s2, req(check_lanes_funding_msg(None, &btx, &btxid, 0, &[1])));
+
+            // Explicit asset + explicit value + non-null 33-byte nonce: refused.
+            let mut s_nonce = signer();
+            let mut ntx = 2u32.to_le_bytes().to_vec();
+            ntx.push(0x00);
+            ntx.push(0x01);
+            ntx.extend_from_slice(&[0xaa; 32]);
+            ntx.extend_from_slice(&0u32.to_le_bytes());
+            ntx.push(0x00);
+            ntx.extend_from_slice(&0xffff_fffdu32.to_le_bytes());
+            ntx.push(0x02);
+            // Output 0: valid lane 0.
+            ntx.extend_from_slice(&asset());
+            ntx.push(0x01);
+            ntx.extend_from_slice(&FUNDING.to_be_bytes());
+            ntx.push(0x00);
+            ntx.extend(compact_size(spk.len()));
+            ntx.extend_from_slice(&spk);
+            // Output 1: explicit SILV + explicit LANE + non-null nonce (0x02 || 32B).
+            ntx.extend_from_slice(&silv());
+            ntx.push(0x01);
+            ntx.extend_from_slice(&LANE.to_be_bytes());
+            ntx.push(0x02);
+            ntx.extend_from_slice(&[0x33; 32]);
+            ntx.extend(compact_size(spk.len()));
+            ntx.extend_from_slice(&spk);
+            ntx.extend_from_slice(&0u32.to_le_bytes());
+            let ntxid = wire::parse_elements_tx_span_txid(&ntx);
+            assert!(matches!(s_nonce.handle(&req(setup_msg_for(&s_nonce, true, &ntxid, 0, &lanes_type(), None))), Outcome::Reply(_)));
+            let _ = check_refused(&mut s_nonce, req(check_lanes_funding_msg(None, &ntx, &ntxid, 0, &[1])));
+
+            let mut s3 = signer();
+            let (ztx, ztxid) = build_lanes_funding_tx(&[(asset(), FUNDING, spk.clone()), (silv(), 0, spk.clone())]);
+            assert!(matches!(s3.handle(&req(setup_msg_for(&s3, true, &ztxid, 0, &lanes_type(), None))), Outcome::Reply(_)));
+            let _ = check_refused(&mut s3, req(check_lanes_funding_msg(None, &ztx, &ztxid, 0, &[1])));
+
+            let mut s4 = signer();
+            let (dtx, dtxid) = build_lanes_funding_tx(&[(asset(), FUNDING, spk.clone()), (asset(), LANE, spk.clone())]);
+            assert!(matches!(s4.handle(&req(setup_msg_for(&s4, true, &dtxid, 0, &lanes_type(), None))), Outcome::Reply(_)));
+            let _ = check_refused(&mut s4, req(check_lanes_funding_msg(None, &dtx, &dtxid, 0, &[1])));
+
+            // Non-lanes symmetric channel refuses CHECK_SYM_LANES_FUNDING.
+            let mut s5 = signer();
+            let mut plain_sym = vec![0u8; 23];
+            plain_sym[21] = 0x10;
+            plain_sym[0] = 0x04;
+            let (ltx, ltxid) = build_lanes_funding_tx(&[(asset(), FUNDING, spk.clone()), (silv(), LANE, spk.clone())]);
+            assert!(matches!(s5.handle(&req(setup_msg_for(&s5, true, &ltxid, 0, &plain_sym, None))), Outcome::Reply(_)));
+            let _ = check_refused(&mut s5, req(check_lanes_funding_msg(None, &ltx, &ltxid, 0, &[1])));
+
+            // Legacy record with unknown lanes type (option_sym_lanes == None, lanes empty)
+            // still refuses an opener's further-lane kickoff before funding is checked.
+            let mut s6 = signer();
+            assert!(matches!(s6.handle(&req(setup_msg_for(&s6, true, &ltxid, 0, &lanes_type(), None))), Outcome::Reply(_)));
+            s6.store.get_mut(&PEER, DBID).unwrap().option_sym_lanes = None;
+            let r = refusal(s6.handle(&req(lane_kickoff_msg(&s6, &ltxid, 1, &silv(), &silv(), LANE))));
+            assert!(r.contains("funding transaction is not checked yet"), "{r}");
+
+            // Coinbase-funded multi-asset transaction (txhash=0, index=0xffffffff)
+            // is not misread as an issuance and verifies cleanly.
+            let mut cb = 2u32.to_le_bytes().to_vec();
+            cb.push(0x00);
+            cb.push(0x01);
+            cb.extend_from_slice(&[0x00; 32]);
+            cb.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+            cb.push(0x02);
+            cb.extend_from_slice(&[0x51, 0x01]);
+            cb.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+            cb.push(0x02);
+            for (a, v) in [(asset(), FUNDING), (silv(), LANE)] {
+                cb.extend_from_slice(&a);
+                cb.push(0x01);
+                cb.extend_from_slice(&v.to_be_bytes());
+                cb.push(0x00);
+                cb.extend(compact_size(spk.len()));
+                cb.extend_from_slice(&spk);
+            }
+            cb.extend_from_slice(&0u32.to_le_bytes());
+            let cb_txid = wire::parse_elements_tx_span_txid(&cb);
+            let mut s7 = signer();
+            assert!(matches!(s7.handle(&req(setup_msg_for(&s7, true, &cb_txid, 0, &lanes_type(), None))), Outcome::Reply(_)));
+            assert!(matches!(
+                s7.handle(&req(check_lanes_funding_msg(None, &cb, &cb_txid, 0, &[1]))),
+                Outcome::Reply(r) if r[2] == 1
+            ));
+            assert!(st(&s7).lanes_funding_checked);
+        }
+
+        // Store invariants: arm_channel & decode_channel_store reject
+        // lanes_funding_checked=true with empty lanes or missing outnum or bad flag.
+        let mut bad = st(&s).clone();
+        bad.lanes.clear();
+        bad.lanes_funding_checked = true;
+        let mut a = signer();
+        assert!(a.arm_channel(PEER, DBID, bad.clone()).is_err());
+        let mut store = ChannelStore::new();
+        store.insert(PEER, DBID, bad);
+        let enc = policy::encode_channel_store(&store);
+        let (dec, _, _) = policy::decode_channel_store(&enc).expect("encoder sanitizes invalid flag");
+        assert!(!dec[0].1.lanes_funding_checked);
+
+        let mut bad2 = st(&s).clone();
+        bad2.lanes[0].outnum = None;
+        bad2.lanes_funding_checked = true;
+        assert!(a.arm_channel(PEER, DBID, bad2).is_err());
+
+        let mut bad_flag = policy::encode_channel_store(&s.store);
+        let l = &s.store.ledger;
+        let tail = (2 + 32 * l.charged_txids.len())
+            + (2 + 32 * s.store.close_txids.len())
+            + (2 + 40 * l.approvals.len() + 2 + 49 * l.spends.len());
+        let flag_pos = bad_flag.len() - tail - 1;
+        assert_eq!(bad_flag[flag_pos], 1);
+        bad_flag[flag_pos] = 2;
+        assert!(policy::decode_channel_store(&bad_flag).is_err());
+
+        // Permissive mode: bad funding returns ok=true without marking checked;
+        // valid funding marks checked; states signed before the funding check
+        // are still tracked so switching to enforce mode does not freeze the
+        // channel with "skips ahead".
+        let mut p = signer();
+        p.set_policy(Policy::Permissive);
+        p.set_now(1_000);
+        let (ptx, ptxid) = build_lanes_funding_tx(&[(asset(), FUNDING, spk.clone()), (silv(), LANE, spk)]);
+        assert!(matches!(p.handle(&req(setup_msg_for(&p, true, &ptxid, 0, &lanes_type(), None))), Outcome::Reply(_)));
+        assert!(matches!(p.handle(&req(check_lanes_funding_msg(None, &tx3, &ptxid, 0, &[1]))), Outcome::Reply(r) if r[2] == 1));
+        assert!(!st(&p).lanes_funding_checked);
+        let open = lanes_split(&p, 0, LANE, LANE);
+        assert!(matches!(p.handle(&req(lanes_msg(&p, 0, 0, 0, LANE, &open))), Outcome::Reply(_)));
+        assert!(matches!(p.handle(&req(lanes_msg(&p, 1, 0, 1, LANE, &open))), Outcome::Reply(_)));
+        assert!(matches!(
+            p.handle(&req(swap_msg(&silv(), 100_000_000, &asset(), 50_000_000))),
+            Outcome::Reply(r) if r[2] == 1
+        ));
+        let swapped = lanes_split(&p, 50_000, LANE - 100_000, LANE);
+        assert!(matches!(p.handle(&req(lanes_msg(&p, 0, 1, 2, LANE, &swapped))), Outcome::Reply(_)));
+        assert!(matches!(p.handle(&req(lanes_msg(&p, 1, 1, 3, LANE, &swapped))), Outcome::Reply(_)));
+        assert!(st(&p).swaps.is_empty());
+        // Now verify funding and switch to enforce: state 2 signs cleanly!
+        assert!(matches!(p.handle(&req(check_lanes_funding_msg(None, &ptx, &ptxid, 0, &[1]))), Outcome::Reply(r) if r[2] == 1));
+        assert!(st(&p).lanes_funding_checked);
+        p.set_policy(Policy::Enforce);
+        let next2 = lanes_split(&p, 60_000, LANE - 100_000, LANE);
+        assert!(matches!(p.handle(&req(lanes_msg(&p, 0, 2, 4, LANE, &next2))), Outcome::Reply(_)));
+        assert!(matches!(p.handle(&req(lanes_msg(&p, 1, 2, 5, LANE, &next2))), Outcome::Reply(_)));
+
+        // Legacy v19 store with pending swap approvals and 3 lanes upgrades
+        // cleanly to v20: pending swaps survive, swaps/states wait for
+        // CHECK_SYM_LANES_FUNDING, and then the swap completes.
+        let mut s_v19 = signer();
+        s_v19.set_now(1_000);
+        assert!(matches!(s_v19.handle(&req(setup_msg_for(&s_v19, true, &txid3, 2, &lanes_type(), None))), Outcome::Reply(_)));
+        assert!(matches!(s_v19.handle(&req(check_lanes_funding_msg(None, &tx3, &txid3, 2, &[0, 4]))), Outcome::Reply(r) if r[2] == 1));
+        let mine = taproot::p2wpkh(&s_v19.kernel().channel_basepoints(&PEER, DBID)[1]);
+        let theirs = taproot::p2wpkh(&point(&s_v19, 2));
+        let open3 = (
+            vec![
+                sym::Out { amount: FUNDING, spk: theirs.clone() },
+                sym::Out { amount: LANE, spk: mine.clone() },
+                sym::Out { amount: 250_000, spk: mine.clone() },
+            ],
+            vec![None, Some(silv()), Some(third)],
+        );
+        assert!(matches!(s_v19.handle(&req(lanes_msg_full(&s_v19, 0, 0, 0, &[(silv(), LANE), (third, 250_000)], &open3, None))), Outcome::Reply(_)));
+        assert!(matches!(s_v19.handle(&req(lanes_msg_full(&s_v19, 1, 0, 1, &[(silv(), LANE), (third, 250_000)], &open3, None))), Outcome::Reply(_)));
+        assert!(matches!(s_v19.handle(&req(swap_msg(&silv(), 100_000_000, &asset(), 50_000_000))), Outcome::Reply(r) if r[2] == 1));
+        let v20_p = policy::encode_channel_store(&s_v19.store);
+        let l = &s_v19.store.ledger;
+        let tail = (2 + 32 * l.charged_txids.len())
+            + (2 + 32 * s_v19.store.close_txids.len())
+            + (2 + 40 * l.approvals.len() + 2 + 49 * l.spends.len());
+        let at20 = v20_p.len() - tail - 1;
+        assert_eq!(v20_p[at20], 1);
+        let mut v19_p = [&v20_p[..at20], &v20_p[at20 + 1..]].concat();
+        v19_p[4] = 19;
+        let mac = s_v19.chstore_mac(&v19_p);
+        v19_p.extend_from_slice(&mac);
+        let mut upg = restart(&v19_p, 1_050);
+        assert!(!st(&upg).lanes_funding_checked);
+        assert_eq!(st(&upg).lanes.len(), 2);
+        assert_eq!(st(&upg).swaps.len(), 1);
+        let swapped3 = (
+            vec![
+                sym::Out { amount: FUNDING - 50_000, spk: theirs.clone() },
+                sym::Out { amount: 50_000, spk: mine.clone() },
+                sym::Out { amount: 100_000, spk: theirs.clone() },
+                sym::Out { amount: LANE - 100_000, spk: mine.clone() },
+                sym::Out { amount: 250_000, spk: mine },
+            ],
+            vec![None, None, Some(silv()), Some(silv()), Some(third)],
+        );
+        assert!(matches!(
+            upg.handle(&req(lanes_msg_full(&upg, 0, 1, 2, &[(silv(), LANE), (third, 250_000)], &swapped3, None))),
+            Outcome::Reject(_)
+        ));
+        assert!(matches!(
+            upg.handle(&req(check_lanes_funding_msg(None, &tx3, &txid3, 2, &[0, 4]))),
+            Outcome::Reply(r) if r[2] == 1
+        ));
+        assert!(matches!(
+            upg.handle(&req(lanes_msg_full(&upg, 0, 1, 2, &[(silv(), LANE), (third, 250_000)], &swapped3, None))),
+            Outcome::Reply(_)
+        ));
+        assert!(matches!(
+            upg.handle(&req(lanes_msg_full(&upg, 1, 1, 3, &[(silv(), LANE), (third, 250_000)], &swapped3, None))),
+            Outcome::Reply(_)
+        ));
+        assert!(st(&upg).swaps.is_empty());
+    }
+
+    #[test]
+    fn lanes_sign_sym_htlc_allows_further_lane_and_rejects_foreign_asset() {
+        let mut s = signer();
+        s.set_now(1_000);
+        let (ftx, ftxid) = lanes_funding_for(&s);
+        assert!(matches!(
+            s.handle(&req(setup_msg_for(&s, true, &ftxid, 0, &lanes_type(), None))),
+            Outcome::Reply(_)
+        ));
+        assert!(matches!(
+            s.handle(&req(check_lanes_funding_msg(None, &ftx, &ftxid, 0, &[1]))),
+            Outcome::Reply(r) if r[2] == 1
+        ));
+        // Sign state 0 so st.pay.asset is populated (lane 0's asset).
+        let open = lanes_split(&s, 0, LANE, LANE);
+        assert!(matches!(s.handle(&req(lanes_msg(&s, 0, 0, 0, LANE, &open))), Outcome::Reply(_)));
+        assert!(st(&s).pay.asset.is_some());
+
+        let k = s.kernel();
+        let our_htlc = k.channel_basepoints(&PEER, DBID)[2];
+        let leaf = sym::leaf_htlc_timeout(&our_htlc, 500);
+        let htlc_spk = {
+            let mut spk = vec![0x51, 0x20];
+            spk.extend_from_slice(&[0x42; 32]);
+            spk
+        };
+        let own_sweep = k.wallet_scripts(1)[0].clone();
+        let third_asset = {
+            let mut a = [0x99u8; 33];
+            a[0] = 0x01;
+            a
+        };
+
+        let build_htlc_claim = |claim_asset: [u8; 33]| -> Vec<u8> {
+            let mut exp_val = [0u8; 9];
+            exp_val[0] = 0x01;
+            exp_val[1..].copy_from_slice(&100_000u64.to_be_bytes());
+            let mut out_val = [0u8; 9];
+            out_val[0] = 0x01;
+            out_val[1..].copy_from_slice(&99_000u64.to_be_bytes());
+
+            // Minimal serialized Elements tx (1 input, 1 own-script output, 1 fee output).
+            let mut raw = Vec::new();
+            raw.extend_from_slice(&2u32.to_le_bytes()); // version
+            raw.push(0x00); // flag (no witness)
+            raw.push(1); // 1 input
+            raw.extend_from_slice(&[0x33; 32]); // prev txid
+            raw.extend_from_slice(&0u32.to_le_bytes()); // prev vout
+            raw.push(0); // scriptSig len
+            raw.extend_from_slice(&0xffff_fffeu32.to_le_bytes()); // sequence
+            raw.push(2); // 2 outputs
+            // output 0: own sweep script
+            raw.extend_from_slice(&claim_asset);
+            raw.extend_from_slice(&out_val);
+            raw.push(0x00); // null nonce
+            raw.push(own_sweep.len() as u8);
+            raw.extend_from_slice(&own_sweep);
+            // output 1: explicit fee output (1000 atoms)
+            let mut fee_val = [0u8; 9];
+            fee_val[0] = 0x01;
+            fee_val[1..].copy_from_slice(&1_000u64.to_be_bytes());
+            raw.extend_from_slice(&claim_asset);
+            raw.extend_from_slice(&fee_val);
+            raw.push(0x00); // null nonce
+            raw.push(0); // empty script (fee)
+            raw.extend_from_slice(&500u32.to_le_bytes()); // locktime
+
+            // Minimal PSET v2 carrying witness_utxo for input 0.
+            let rec = |key: &[u8], val: &[u8]| -> Vec<u8> {
+                let mut out = Vec::new();
+                out.push(key.len() as u8);
+                out.extend_from_slice(key);
+                out.push(val.len() as u8);
+                out.extend_from_slice(val);
+                out
+            };
+            let mut wu = Vec::new();
+            wu.extend_from_slice(&claim_asset);
+            wu.extend_from_slice(&exp_val);
+            wu.push(0x00); // null nonce
+            wu.push(htlc_spk.len() as u8);
+            wu.extend_from_slice(&htlc_spk);
+
+            let mut pset = b"pset\xff".to_vec();
+            pset.extend(rec(&[0x02], &2u32.to_le_bytes()));
+            pset.extend(rec(&[0x04], &[1]));
+            pset.extend(rec(&[0x05], &[2]));
+            pset.push(0x00); // end global
+            pset.extend(rec(&[0x01], &wu));
+            pset.extend(rec(&[0x0e], &[0x33; 32]));
+            pset.extend(rec(&[0x0f], &0u32.to_le_bytes()));
+            pset.push(0x00); // end input 0
+            pset.push(0x00); // end output 0
+            pset.push(0x00); // end output 1
+
+            let mut w = Writer::new(msg::HSMD_SIGN_SYM_HTLC);
+            w.u32(raw.len() as u32);
+            w.bytes(&raw);
+            w.u32(pset.len() as u32);
+            w.bytes(&pset);
+            w.u32(0); // input 0
+            w.u16(leaf.len() as u16);
+            w.bytes(&leaf);
+            w.bytes(&PEER);
+            w.u64(DBID);
+            w.into_vec()
+        };
+
+        // Lane 0 (gold) HTLC claim signs.
+        assert!(matches!(s.handle(&req(build_htlc_claim(asset()))), Outcome::Reply(_)));
+        // Further lane (silv) HTLC claim signs.
+        assert!(matches!(s.handle(&req(build_htlc_claim(silv()))), Outcome::Reply(_)));
+        // Foreign third asset HTLC claim is refused with asset mismatch.
+        assert!(matches!(
+            s.handle(&req(build_htlc_claim(third_asset))),
+            Outcome::Reject(ref why) if why.contains("not in the channel's asset")
+        ));
+
+        // Upgraded v19 on-chain lanes channel (lanes_funding_checked == false)
+        // can still sweep further-lane HTLCs to our own wallet scripts.
+        let mut s_un = signer();
+        s_un.set_now(1_000);
+        let mut st_un = st(&s).clone();
+        st_un.lanes_funding_checked = false;
+        s_un.arm_channel(PEER, DBID, st_un).unwrap();
+        assert!(matches!(s_un.handle(&req(build_htlc_claim(silv()))), Outcome::Reply(_)));
+        assert!(matches!(
+            s_un.handle(&req(build_htlc_claim(third_asset))),
+            Outcome::Reject(ref why) if why.contains("not in the channel's asset")
+        ));
     }
 
 }

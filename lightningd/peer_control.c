@@ -626,6 +626,12 @@ void drop_to_chain(struct lightningd *ld, struct channel *channel,
 	}
 }
 
+static void resend_mutual_close(struct lightningd *ld, struct channel *channel)
+{
+	if (channel->state == CLOSINGD_COMPLETE)
+		drop_to_chain(ld, channel, true, NULL);
+}
+
 void resend_closing_transactions(struct lightningd *ld)
 {
 	struct peer *peer;
@@ -651,7 +657,11 @@ void resend_closing_transactions(struct lightningd *ld)
 			case CLOSED:
 				continue;
 			case CLOSINGD_COMPLETE:
-				drop_to_chain(ld, channel, true, NULL);
+				if (channel_is_sym_lanes(channel))
+					sym_lanes_check_funding_for_close_async(
+						ld, channel, resend_mutual_close);
+				else
+					drop_to_chain(ld, channel, true, NULL);
 				continue;
 			case AWAITING_UNILATERAL:
 				drop_to_chain(ld, channel, false, NULL);
@@ -2650,7 +2660,7 @@ const char *channel_check_funding_asset(const tal_t *ctx,
 	o = &tx->wtx->outputs[outnum];
 	if (!wally_tx_output_is_explicit(o))
 		return tal_fmt(ctx,
-			       "Funding output %s is not explicit in expected asset %s",
+			       "Funding output %s is confidential, expected explicit asset %s",
 			       fmt_bitcoin_outpoint(tmpctx, outpoint),
 			       fmt_asset_id(tmpctx, expected_asset));
 
@@ -2663,6 +2673,46 @@ const char *channel_check_funding_asset(const tal_t *ctx,
 			       fmt_asset_id(tmpctx, expected_asset));
 
 	return NULL;
+}
+
+static void channel_funding_lockin(struct lightningd *ld,
+				   struct channel *channel,
+				   const struct txlocator *loc)
+{
+	/* Closes channel if it doesn't fit in an scid! */
+	if (depthcb_update_scid(channel, &channel->funding, loc)) {
+		/* We will almost immediately get called, which is what we want! */
+		channel_watch_depth(ld, loc->blkheight, channel);
+	}
+}
+
+static void channel_funding_lockin_async(struct lightningd *ld,
+					 struct channel *channel,
+					 const struct txlocator *loc)
+{
+	u32 tip_height;
+
+	/* Closes channel if it doesn't fit in an scid! */
+	if (!depthcb_update_scid(channel, &channel->funding, loc))
+		return;
+
+	tip_height = get_block_height(ld->topology);
+	if (tip_height < loc->blkheight)
+		return;
+
+	/* The async signer reply can arrive after updates_complete() already
+	 * ran for this tip: evaluate the current depth immediately so lock-in
+	 * does not wait for another block, and install a depth watch if we
+	 * still need further depth or reorg notifications. */
+	if (funding_depth_cb(ld, tip_height - loc->blkheight + 1, channel)
+	    == KEEP_WATCHING)
+		channel_watch_depth(ld, loc->blkheight, channel);
+}
+
+static void channel_funding_noop(struct lightningd *ld UNUSED,
+				 struct channel *channel UNUSED,
+				 const struct txlocator *loc UNUSED)
+{
 }
 
 /* We see this tx output spend to the funding address. */
@@ -2694,17 +2744,24 @@ static void channel_funding_found(struct lightningd *ld,
 					       "Funding transaction: %s", why);
 			return;
 		}
+		if (channel->state == CHANNELD_AWAITING_LOCKIN) {
+			if (sym_lanes_check_funding_async(ld, channel, tx, loc,
+							  channel_funding_lockin_async))
+				return;
+		} else {
+			/* Already past lock-in (e.g., rescan on restart): still
+			 * verify funding with the signer asynchronously, while
+			 * installing the depth/reorg watch immediately. */
+			sym_lanes_check_funding_async(ld, channel, tx, loc,
+						      channel_funding_noop);
+		}
 	}
 	/* SEQUENTIA: a settle-clock channel locks in only on a funding that
 	 * issues its marker into the seed (lightningd/sym_clock.h). */
 	if (!sym_clock_funding_found(channel, tx))
 		return;
 
-	/* Closes channel if it doesn't fit in an scid! */
-	if (depthcb_update_scid(channel, &channel->funding, loc)) {
-		/* We will almost immediately get called, which is what we want! */
-		channel_watch_depth(ld, loc->blkheight, channel);
-	}
+	channel_funding_lockin(ld, channel, loc);
 }
 
 static enum watch_result funding_spent(struct channel *channel,

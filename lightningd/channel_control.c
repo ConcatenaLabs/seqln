@@ -10,6 +10,7 @@
 #include <common/wire_error.h>
 #include <connectd/connectd_wiregen.h>
 #include <errno.h>
+#include <hsmd/hsmd_wiregen.h>
 #include <hsmd/permissions.h>
 #include <lightningd/channel.h>
 #include <lightningd/channel_control.h>
@@ -2090,76 +2091,100 @@ bool peer_start_channeld(struct channel *channel,
 	/* SEQUENTIA: a channel of several assets (lightningd/sym_lanes.h). */
 	sym_lanes_init_args(tmpctx, channel, &lanes, &lane_ours, &lane_swap,
 			    &lane_req);
+	{
+		u8 *sym_funding_tx = NULL;
 
-	initmsg = towire_channeld_init(tmpctx,
-				       chainparams,
-				       ld->our_features,
-				       /* Capabilities arg needs to be a tal array */
-				       ld->hsm_capabilities,
-				       &channel->cid,
-				       &channel->funding,
-				       channel->funding_sats,
-				       channel->channel_asset,
-				       channel->minimum_depth,
-				       curr_blockheight,
-				       channel->blockheight_states,
-				       channel->lease_expiry,
-				       &our_config,
-				       &channel->channel_info.their_config,
-				       channel->fee_states,
-				       feerate_splice,
-				       min_feerate,
-				       max_feerate,
-				       chan_feerate(ld, channel, penalty_feerate(ld->topology)),
-				       chan_feerate(ld, channel, opening_feerate(ld->topology)),
-				       &channel->last_sig,
-				       &channel->channel_info.remote_fundingkey,
-				       &channel->channel_info.theirbase,
-				       &channel->channel_info.remote_per_commit,
-				       &channel->channel_info.old_remote_per_commit,
-				       channel->opener,
-				       channel->our_msat,
-				       &channel->local_basepoints,
-				       &channel->local_funding_pubkey,
-				       cfg->commit_time_ms,
-				       channel->last_was_revoke,
-				       channel->last_sent_commit,
-				       channel->next_index[LOCAL],
-				       channel->next_index[REMOTE],
-				       num_revocations,
-				       channel->next_htlc_id,
-				       htlcs,
-				       channel->scid != NULL,
-				       channel->remote_channel_ready,
-				       scid,
-				       reconnected,
-				       /* Anything that indicates we are or have
-					* shut down */
-				       channel_state_closing(channel->state),
-				       channel->shutdown_scriptpubkey[REMOTE] != NULL,
-				       channel->final_key_idx,
-				       &final_ext_key,
-				       channel->shutdown_scriptpubkey[LOCAL],
-				       channel->channel_flags,
-				       fwd_msg,
-				       &last_remote_per_commit_secret,
-				       channel->peer->their_features,
-				       channel->remote_upfront_shutdown_script,
-				       channel->type,
-				       ld->dev_disable_commit == -1
-					     ? NULL
-					     : (u32 *)&ld->dev_disable_commit,
-				       cast_const2(const struct penalty_base **,
-						   pbases),
-				       cast_const2(const struct inflight **,
-						   inflights),
-				       *channel->alias[LOCAL],
-				       lanes, lane_ours, lane_swap, lane_req,
-				       channel->sym_clock
-				       ? &channel->sym_clock->issuer : NULL);
+		if (channel_is_sym_lanes(channel)
+		    && hsm_capable(ld, WIRE_HSMD_CHECK_SYM_LANES_FUNDING)) {
+			sym_funding_tx = wallet_transaction_get_raw(
+				tmpctx, ld->wallet, &channel->funding.txid);
+			if (!sym_funding_tx && channel->funding_psbt) {
+				struct bitcoin_tx *ftx = bitcoin_tx_with_psbt(
+					tmpctx,
+					take(clone_psbt(tmpctx,
+							channel->funding_psbt)));
+				if (ftx && ftx->wtx->num_inputs > 0)
+					sym_funding_tx = linearize_tx(tmpctx,
+								      ftx);
+			}
+		}
+		if (!sym_funding_tx)
+			sym_funding_tx = tal_arr(tmpctx, u8, 0);
+
+		initmsg = towire_channeld_init(tmpctx,
+					       chainparams,
+					       ld->our_features,
+					       /* Capabilities arg needs to be a tal array */
+					       ld->hsm_capabilities,
+					       &channel->cid,
+					       &channel->funding,
+					       channel->funding_sats,
+					       channel->channel_asset,
+					       channel->minimum_depth,
+					       curr_blockheight,
+					       channel->blockheight_states,
+					       channel->lease_expiry,
+					       &our_config,
+					       &channel->channel_info.their_config,
+					       channel->fee_states,
+					       feerate_splice,
+					       min_feerate,
+					       max_feerate,
+					       chan_feerate(ld, channel, penalty_feerate(ld->topology)),
+					       chan_feerate(ld, channel, opening_feerate(ld->topology)),
+					       &channel->last_sig,
+					       &channel->channel_info.remote_fundingkey,
+					       &channel->channel_info.theirbase,
+					       &channel->channel_info.remote_per_commit,
+					       &channel->channel_info.old_remote_per_commit,
+					       channel->opener,
+					       channel->our_msat,
+					       &channel->local_basepoints,
+					       &channel->local_funding_pubkey,
+					       cfg->commit_time_ms,
+					       channel->last_was_revoke,
+					       channel->last_sent_commit,
+					       channel->next_index[LOCAL],
+					       channel->next_index[REMOTE],
+					       num_revocations,
+					       channel->next_htlc_id,
+					       htlcs,
+					       channel->scid != NULL,
+					       channel->remote_channel_ready,
+					       scid,
+					       reconnected,
+					       /* Anything that indicates we are or have
+						* shut down */
+					       channel_state_closing(channel->state),
+					       channel->shutdown_scriptpubkey[REMOTE] != NULL,
+					       channel->final_key_idx,
+					       &final_ext_key,
+					       channel->shutdown_scriptpubkey[LOCAL],
+					       channel->channel_flags,
+					       fwd_msg,
+					       &last_remote_per_commit_secret,
+					       channel->peer->their_features,
+					       channel->remote_upfront_shutdown_script,
+					       channel->type,
+					       ld->dev_disable_commit == -1
+						     ? NULL
+						     : (u32 *)&ld->dev_disable_commit,
+					       cast_const2(const struct penalty_base **,
+							   pbases),
+					       cast_const2(const struct inflight **,
+							   inflights),
+					       *channel->alias[LOCAL],
+					       lanes, lane_ours, lane_swap, lane_req,
+					       channel->sym_clock
+					       ? &channel->sym_clock->issuer : NULL,
+					       sym_funding_tx);
+	}
 
 	/* We don't expect a response: we are triggered by funding_depth_cb. */
 	subd_send_msg(channel->owner, take(initmsg));
+	/* If a previous async funding check was refused, retry now that the
+	 * peer/channeld has reconnected. */
+	sym_lanes_retry_funding_check(ld, channel);
 	/* SEQUENTIA: a credit channel's latest note (lightningd/credit.h). */
 	credit_channel_started(channel);
 

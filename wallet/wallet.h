@@ -1335,6 +1335,18 @@ struct bitcoin_tx *wallet_transaction_get(const tal_t *ctx, struct wallet *w,
 					  const struct bitcoin_txid *txid);
 
 /**
+ * wallet_transaction_get_raw - retrieve a serialized transaction from the wallet
+ * @ctx: allocation context for the returned byte array
+ * @w: the wallet to look up in
+ * @txid: the transaction id to look up
+ *
+ * Returns the raw serialized transaction bytes stored in the transactions table
+ * without constructing a PSBT, or NULL if not found.
+ */
+u8 *wallet_transaction_get_raw(const tal_t *ctx, struct wallet *w,
+			       const struct bitcoin_txid *txid);
+
+/**
  * wallet_psbt_add_prevtxs - give each coin's input its previous transaction
  * @w: the wallet, whose transactions table holds them
  * @psbt: a psbt with an input spending each of @utxos

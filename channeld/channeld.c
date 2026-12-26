@@ -7503,6 +7503,7 @@ static void init_channel(struct peer *peer)
 	struct amount_msat *sym_lane_local_msat;
 	struct sym_swap *sym_swap, *sym_swap_req;
 	struct bitcoin_outpoint *sym_issuer;
+	u8 *sym_funding_tx;
 
 	assert(!(fcntl(MASTER_FD, F_GETFL) & O_NONBLOCK));
 
@@ -7566,7 +7567,8 @@ static void init_channel(struct peer *peer)
 				    &sym_lane_local_msat,
 				    &sym_swap,
 				    &sym_swap_req,
-				    &sym_issuer)) {
+				    &sym_issuer,
+				    &sym_funding_tx)) {
 		master_badmsg(WIRE_CHANNELD_INIT, msg);
 	}
 
@@ -7757,6 +7759,31 @@ static void init_channel(struct peer *peer)
 				      "Bad setup_channel_reply %s",
 				      tal_hex(tmpctx, reply));
 	}
+
+	/* SEQUENTIA: on a multi-asset channel whose funding transaction is
+	 * already known, show it to the signer right after setup_channel so a
+	 * restarted or fresh device verifies every lane's asset and value
+	 * against the transaction itself (common/sym_lanes.h). */
+	if (tal_count(peer->channel->sym_lanes) && tal_bytelen(sym_funding_tx) > 0) {
+		size_t n = tal_count(peer->channel->sym_lanes);
+		u32 *outnums = tal_arr(tmpctx, u32, n);
+		u8 *check, *reply;
+		bool ok;
+
+		for (size_t l = 0; l < n; l++)
+			outnums[l] = peer->channel->sym_lanes[l].outnum;
+		check = towire_hsmd_check_sym_lanes_funding(
+			NULL, NULL, 0, sym_funding_tx,
+			&peer->channel->funding, outnums);
+		wire_sync_write(HSM_FD, take(check));
+		reply = wire_sync_read(tmpctx, HSM_FD);
+		if (!fromwire_hsmd_check_sym_lanes_funding_reply(reply, &ok)
+		    || !ok)
+			status_failed(STATUS_FAIL_HSM_IO,
+				      "Bad or refused check_sym_lanes_funding_reply %s",
+				      tal_hex(tmpctx, reply));
+	}
+	sym_funding_tx = tal_free(sym_funding_tx);
 
 	/* SEQUENTIA: a symmetric channel sends our kickoff signature in each
 	 * commitment_signed: it is the same for every state. */

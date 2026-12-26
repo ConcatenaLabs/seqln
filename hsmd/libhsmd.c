@@ -192,6 +192,7 @@ bool hsmd_check_client_capabilities(struct hsmd_client *client,
 		return (client->capabilities & HSM_PERM_MASTER) != 0;
 
 	case WIRE_HSMD_CHECK_SYM_CLOCK_FUNDING:
+	case WIRE_HSMD_CHECK_SYM_LANES_FUNDING:
 		return (client->capabilities
 			& (HSM_PERM_MASTER | HSM_PERM_SIGN_REMOTE_TX)) != 0;
 
@@ -245,6 +246,7 @@ bool hsmd_check_client_capabilities(struct hsmd_client *client,
 	case WIRE_HSMD_SIGN_SYM_STATE_REPLY:
 	case WIRE_HSMD_SIGN_SYM_CLOCK_STATE_REPLY:
 	case WIRE_HSMD_CHECK_SYM_CLOCK_FUNDING_REPLY:
+	case WIRE_HSMD_CHECK_SYM_LANES_FUNDING_REPLY:
 	case WIRE_HSMD_SIGN_SYM_LANES_STATE_REPLY:
 	case WIRE_HSMD_SIGN_MUTUAL_CLOSE_LANES_TX_REPLY:
 	case WIRE_HSMD_APPROVE_SYM_SWAP_REPLY:
@@ -2880,6 +2882,25 @@ static u8 *handle_check_sym_clock_funding(struct hsmd_client *c,
 	return towire_hsmd_check_sym_clock_funding_reply(NULL);
 }
 
+/* A multi-asset channel's funding (option_seq_symmetric_lanes): this
+ * signer keeps no state and lightningd ran the check, so it answers once the
+ * request parses. */
+static u8 *handle_check_sym_lanes_funding(struct hsmd_client *c,
+					  const u8 *msg_in)
+{
+	struct node_id *peer_id;
+	u64 dbid;
+	u8 *tx;
+	struct bitcoin_outpoint funding;
+	u32 *lane_outnums;
+
+	if (!fromwire_hsmd_check_sym_lanes_funding(tmpctx, msg_in, &peer_id,
+						   &dbid, &tx, &funding,
+						   &lane_outnums))
+		return hsmd_status_malformed_request(c, msg_in);
+	return towire_hsmd_check_sym_lanes_funding_reply(NULL, true);
+}
+
 /* A state of a channel that holds several assets: lane 0 the channel's
  * asset at its funding value, and each further lane its own.  The
  * settlement must pay each lane's asset exactly that lane's value, and no
@@ -3163,6 +3184,8 @@ u8 *hsmd_handle_client_message(const tal_t *ctx, struct hsmd_client *client,
 		return handle_sign_sym_clock_state(client, msg);
 	case WIRE_HSMD_CHECK_SYM_CLOCK_FUNDING:
 		return handle_check_sym_clock_funding(client, msg);
+	case WIRE_HSMD_CHECK_SYM_LANES_FUNDING:
+		return handle_check_sym_lanes_funding(client, msg);
 	case WIRE_HSMD_SIGN_SYM_LANES_STATE:
 		return handle_sign_sym_lanes_state(client, msg);
 	case WIRE_HSMD_SIGN_SYM_HTLC:
@@ -3216,6 +3239,7 @@ u8 *hsmd_handle_client_message(const tal_t *ctx, struct hsmd_client *client,
 	case WIRE_HSMD_SIGN_SYM_STATE_REPLY:
 	case WIRE_HSMD_SIGN_SYM_CLOCK_STATE_REPLY:
 	case WIRE_HSMD_CHECK_SYM_CLOCK_FUNDING_REPLY:
+	case WIRE_HSMD_CHECK_SYM_LANES_FUNDING_REPLY:
 	case WIRE_HSMD_SIGN_SYM_LANES_STATE_REPLY:
 	case WIRE_HSMD_SIGN_MUTUAL_CLOSE_LANES_TX_REPLY:
 	case WIRE_HSMD_APPROVE_SYM_SWAP_REPLY:
@@ -3322,6 +3346,7 @@ u8 *hsmd_init(const u8 *secret_data, size_t secret_len, const u64 hsmd_version,
 		WIRE_HSMD_SIGN_SYM_STATE,
 		WIRE_HSMD_SIGN_SYM_CLOCK_STATE,
 		WIRE_HSMD_CHECK_SYM_CLOCK_FUNDING,
+		WIRE_HSMD_CHECK_SYM_LANES_FUNDING,
 		WIRE_HSMD_SIGN_SYM_HTLC,
 		WIRE_HSMD_SIGN_SYM_LANES_STATE,
 		WIRE_HSMD_SIGN_MUTUAL_CLOSE_LANES_TX,

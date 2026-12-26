@@ -704,6 +704,26 @@ msgdata,hsmd_check_sym_clock_funding,issuer,bitcoin_outpoint,
 
 msgtype,hsmd_check_sym_clock_funding_reply,173
 
+# A multi-asset symmetric channel's funding transaction, shown so the signer
+# checks each lane's output (script, explicit asset and explicit value)
+# directly against the transaction whose hash is funding_txid: by the opener's
+# openingd right after hsmd_setup_channel (peerid absent: the client's own
+# channel), by lightningd once the accepter's is mined (peerid and channel_dbid
+# name it), and by channeld on start when the funding transaction is known.
+msgtype,hsmd_check_sym_lanes_funding,74
+msgdata,hsmd_check_sym_lanes_funding,peerid,?node_id,
+msgdata,hsmd_check_sym_lanes_funding,channel_dbid,u64,
+# The transaction serialized, without a PSBT.
+msgdata,hsmd_check_sym_lanes_funding,tx_len,u32,
+msgdata,hsmd_check_sym_lanes_funding,tx,u8,tx_len
+msgdata,hsmd_check_sym_lanes_funding,funding,bitcoin_outpoint,
+# Each further lane's output index in the funding transaction, in lane order.
+msgdata,hsmd_check_sym_lanes_funding,num_lanes,u16,
+msgdata,hsmd_check_sym_lanes_funding,lane_outnums,u32,num_lanes
+
+msgtype,hsmd_check_sym_lanes_funding_reply,174
+msgdata,hsmd_check_sym_lanes_funding_reply,ok,bool,
+
 # The same signature for a channel that holds several assets, one funding
 # output per asset: lane 0 is channel_asset at the channel's funding value,
 # and each further lane its asset and value.  Each settlement output names

@@ -152,6 +152,7 @@ fn channel(k: &Kernel) -> ChannelState {
         credit_enforceable: None,
         option_sym: false,
         lanes: Vec::new(),
+        lanes_funding_checked: false,
         option_sym_lanes: None,
         option_sym_clock: false,
         clock_issuer: None,

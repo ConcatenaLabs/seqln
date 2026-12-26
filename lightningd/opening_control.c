@@ -631,9 +631,9 @@ static void opening_fundee_finished(struct subd *openingd,
 	if (channel_type_has(type, OPT_SEQ_SYMMETRIC))
 		uc->our_config.to_self_delay = ld->config.symmetric_delay;
 
-	/* SEQUENTIA: a settle-clock channel locks in only on a mined funding
-	 * we checked, as openingd told the peer (lightningd/sym_clock.h). */
-	if (sym_issuer && uc->minimum_depth == 0)
+	/* SEQUENTIA: a settle-clock or multi-asset channel locks in only on a
+	 * mined funding we checked, as openingd told the peer. */
+	if ((sym_issuer || tal_count(lanes)) && uc->minimum_depth == 0)
 		uc->minimum_depth = 1;
 
 	/* SEQUENTIA: a factory's nonce stands where a funding txid would: we
@@ -1535,6 +1535,30 @@ static struct command_result *json_fundchannel_complete(struct command *cmd,
 		/* openingd shows it to the signer before it signs a state
 		 * that pays us. */
 		sym_funding_tx = tx;
+	}
+	if (tal_count(fc->sym_lanes)) {
+		if (!sym_funding_tx)
+			sym_funding_tx = bitcoin_tx_with_psbt(tmpctx,
+							      funding_psbt);
+		if (!sym_funding_tx)
+			return command_fail(cmd, FUNDING_PSBT_INVALID,
+					    "Cannot build the funding"
+					    " transaction from the PSBT");
+		if (*funding_txout_num >= sym_funding_tx->wtx->num_outputs
+		    || sym_funding_tx->wtx->outputs[*funding_txout_num].nonce_len != 0)
+			return command_fail(cmd, FUNDING_PSBT_INVALID,
+					    "Output %u for lane 0 must have a"
+					    " null nonce", *funding_txout_num);
+		for (size_t l = 0; l < tal_count(fc->sym_lanes); l++) {
+			u32 outnum = fc->sym_lanes[l].outnum;
+
+			if (outnum >= sym_funding_tx->wtx->num_outputs
+			    || sym_funding_tx->wtx->outputs[outnum].nonce_len != 0)
+				return command_fail(cmd, FUNDING_PSBT_INVALID,
+						    "Output %u for lane %zu"
+						    " must have a null nonce",
+						    outnum, l + 1);
+		}
 	}
 
 	/* Fun fact: our wire protocol only allows 16 bits for outnum.
