@@ -613,3 +613,135 @@ def test_watchtower_punishes_second_stage_in_delisted_asset(node_factory, bitcoi
                       [(v['txid'][:8], v['vout']) for v in j['vin']],
                       atoms, fee['asset'], atoms * other_rate / PAR))
         assert atoms * other_rate / PAR >= MIN_RELAY_PER_KVB * j['vsize'] / 1000
+
+
+def test_watchtower_simultaneous_breach_single_fee_coin(node_factory, bitcoind,
+                                                        directory):
+    """Two channels sharing a fee asset are breached in the same block while
+    the victim is offline and the tower's fee wallet holds only a single
+    confirmed coin.  speculad must fund and broadcast BOTH justice transactions
+    in the same round (no double-spend conflict) so both enter the mempool
+    together and confirm in the very next block."""
+    asset = bitcoind.issue_asset(1000)
+    bitcoind.set_fee_rates({bitcoind.POLICY_ASSET: PAR, asset: PAR})
+    dust = {'max-dust-htlc-exposure-msat': 10**12}
+    victim_opts = {'watchtower-store': 'on', **dust}
+    cheater_opts = {
+        **dust,
+        'may_fail': True,
+        'broken_log': r'onchaind-chan#[0-9]*: Could not find resolution for output .*: did \*we\* cheat\?',
+    }
+    l1, l2, l3 = node_factory.get_nodes(3, opts=[cheater_opts, victim_opts,
+                                                 cheater_opts])
+    atoms = 10**8
+    for cheater in (l1, l3):
+        fund_asset(bitcoind, cheater, asset, 2 * atoms)
+        cheater.rpc.connect(l2.info['id'], 'localhost', l2.port)
+        res = cheater.rpc.call('fundchannel', {'id': l2.info['id'],
+                                               'amount': atoms,
+                                               'asset': asset,
+                                               'announce': True})
+        bitcoind.generate_block(1, wait_for_mempool=res['txid'])
+        for a, b in ((cheater, l2), (l2, cheater)):
+            wait_for(lambda a=a, b=b: channel(a, b)['state'] == 'CHANNELD_NORMAL')
+
+    store = os.path.join(l2.daemon.lightning_dir, TEST_NETWORK, 'watchtower')
+    snapshots = []
+    revoked_list = []
+    for idx, cheater in enumerate((l1, l3)):
+        inv = l2.rpc.invoice(2 * 10**6 * 1000, 'init-{}'.format(idx), 'init')['bolt11']
+        cheater.rpc.pay(inv)
+        snap = cheater.rpc.dev_sign_last_tx(l2.info['id'])['tx']
+        dec = bitcoind.rpc.decoderawtransaction(snap)
+        inv2 = l2.rpc.invoice(2 * 10**6 * 1000, 'rev-{}'.format(idx), 'rev')['bolt11']
+        cheater.rpc.pay(inv2)
+        wait_for(lambda txid=dec['txid']: any(
+            os.path.exists(os.path.join(store, d, 'justice', txid))
+            for d in os.listdir(store)))
+        snapshots.append(snap)
+        revoked_list.append(dec)
+
+    victim_addrs = set(a.get('bech32') for a in l2.rpc.call('listaddresses')['addresses'])
+
+    # Victim and both cheaters go offline.  Create the tower's fee wallet with
+    # literally ONE confirmed coin BEFORE the breaches land, so both revoked
+    # commitments confirm in block B and both justice transactions confirm in
+    # block B+1.
+    l2.stop()
+    l1.stop()
+    l3.stop()
+    wallet = fee_wallet(bitcoind, asset, [(asset, 1)])
+    utxos = json.loads(cli(bitcoind, '-rpcwallet=' + wallet, 'listunspent'))
+    assert len(utxos) == 1, utxos
+    fee_coin_outpoint = (utxos[0]['txid'], utxos[0]['vout'])
+
+    for snap in snapshots:
+        bitcoind.rpc.sendrawtransaction(snap)
+    breach_block = bitcoind.generate_block(
+        1, wait_for_mempool=[r['txid'] for r in revoked_list])[0]
+    breach_height = bitcoind.rpc.getblockheader(breach_block)['height']
+
+    targets_by_tx = {}
+    for dec in revoked_list:
+        targets_by_tx[dec['txid']] = [
+            o['n'] for o in dec['vout']
+            if o['scriptPubKey']['type'] == 'witness_v0_scripthash'
+        ]
+        assert targets_by_tx[dec['txid']] != []
+
+    tower = Speculad(l2, bitcoind, wallet, directory)
+    tower.start()
+    try:
+        deadline = time.time() + TIMEOUT
+        while True:
+            mempool = bitcoind.rpc.getrawmempool()
+            if all(set(targets) <= set(spenders(bitcoind, mempool, rtxid))
+                   for rtxid, targets in targets_by_tx.items()):
+                break
+            if time.time() > deadline:
+                break
+            time.sleep(1)
+        print(tower.output())
+        mempool = bitcoind.rpc.getrawmempool()
+        pending_txs = {}
+        for rtxid, targets in targets_by_tx.items():
+            pending = spenders(bitcoind, mempool, rtxid)
+            assert set(targets) <= set(pending), (rtxid, targets, pending)
+            for j, _ in pending.values():
+                pending_txs[j['txid']] = j
+        assert len(pending_txs) == 2
+        # One justice tx spends the single confirmed fee coin; the other
+        # spends an unconfirmed change output of the first (no double spend).
+        fee_inputs = {
+            txid: (j['vin'][-1]['txid'], j['vin'][-1]['vout'])
+            for txid, j in pending_txs.items()
+        }
+        root_txids = [txid for txid, op in fee_inputs.items()
+                      if op == fee_coin_outpoint]
+        child_txids = [txid for txid in pending_txs if txid not in root_txids]
+        assert len(root_txids) == 1 and len(child_txids) == 1, fee_inputs
+        assert fee_inputs[child_txids[0]][0] == root_txids[0], fee_inputs
+
+        # Both justice transactions confirm together in the very next block
+        # immediately following the breach block.
+        block = bitcoind.generate_block(1)[0]
+        assert bitcoind.rpc.getblockheader(block)['height'] == breach_height + 1
+    finally:
+        tower.stop()
+
+    block_txs = bitcoind.rpc.getblock(block)['tx']
+    justice_txids = set()
+    for dec in revoked_list:
+        rtxid = dec['txid']
+        outs = {o['n']: o for o in dec['vout']}
+        mined = spenders(bitcoind, block_txs, rtxid)
+        assert set(mined) == set(targets_by_tx[rtxid]), (rtxid, mined.keys())
+        for n, (j, i) in mined.items():
+            sweep = j['vout'][i]
+            assert sweep['asset'] == asset
+            assert sweep['scriptPubKey']['address'] in victim_addrs
+            assert int(Decimal(sweep['value']) * PAR) == int(Decimal(outs[n]['value']) * PAR)
+            atoms_fee = fee_atoms(j, asset)
+            assert atoms_fee >= MIN_RELAY_PER_KVB * j['vsize'] / 1000
+            justice_txids.add(j['txid'])
+    assert len(justice_txids) == 2

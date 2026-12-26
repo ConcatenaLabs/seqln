@@ -67,6 +67,7 @@
 #include <bitcoin/tx.h>
 #include <ccan/array_size/array_size.h>
 #include <ccan/compiler/compiler.h>
+#include <ccan/crypto/sha256/sha256.h>
 #include <ccan/err/err.h>
 #include <ccan/mem/mem.h>
 #include <ccan/noerr/noerr.h>
@@ -187,54 +188,955 @@ static u32 g_assumed_csv    = 144;		/* deadline window when meta lacks
 #define SPD_RBF_SEQUENCE 0xFFFFFFFDU
 /* Never leave a change output below this (drop-to-fee handled by caller). */
 #define SPD_DUST_SAT AMOUNT_SAT(1000)
+/* Fan out fee change into up to this many wallet outputs when confirmed fee
+ * coins in the chosen asset are scarce, so simultaneous breaches in the same
+ * block get distinct sibling unconfirmed change outputs and the confirmed
+ * UTXO pool replenishes next block. */
+#define SPD_CHANGE_SPLIT_MAX 4
+/* Limit fan-out when spending an already-unconfirmed change output. */
+#define SPD_UNCONF_SPLIT_MAX 2
+/* Stay safely below default mempool package limits (25 ancestors/descendants
+ * and 101 kvB ancestor/descendant virtual size). */
+#define SPD_MAX_UNCONF_ANCESTORS 20
+#define SPD_MAX_UNCONF_DESCENDANTS 20
+#define SPD_MAX_UNCONF_VSIZE 95000
+/* Minimum weight (wu) each split change output must be able to fund all the way
+ * to g_fee_max_perkw: Bitcoin/Elements MAX_STANDARD_TX_WEIGHT (400,000 wu),
+ * ensuring change splitting can never fragment a coin below what any standard
+ * simultaneous breach can require. */
+#define SPD_SPLIT_RESERVE_WEIGHT 400000
+/* CLI exit status for RPC_INVALID_ADDRESS_OR_KEY (-5): definite absence from
+ * mempool/chain, distinct from transport or daemon errors. */
+#define SPD_CLI_EXIT_NOT_FOUND 5
+
+/* One unconfirmed fee-change output produced by a broadcast transaction of
+ * this daemon, available to fund another simultaneous breach/sweep/update. */
+struct pending_change {
+	struct bitcoin_outpoint op;	/* txid:vout of our change output */
+	u64 value;			/* atoms of asset33 */
+	u8 *spk;
+	u8 asset33[33];
+	char *asset_hex;
+};
+
+/* One spendable coin of the fee wallet (confirmed, safe 0-conf wallet change,
+ * or an unconfirmed change output produced by one of our own active
+ * broadcast transactions). */
+struct fee_coin {
+	u8 asset33[33];			/* 0x01 + id, internal byte order */
+	char *asset_hex;		/* display order, as the RPC shows it */
+	struct bitcoin_outpoint op;
+	u64 value;			/* atoms of asset33 */
+	u8 *spk;
+	bool unconfirmed;		/* false == confirmed (>=1 conf) */
+	u32 ancestor_count;		/* 0 if confirmed, >=1 unconfirmed ancestors */
+	u32 external_descendants;	/* >0 if from external 0-conf wallet tx */
+	u64 external_anc_vsize;		/* external 0-conf root ancestorsize (vB) */
+	u64 external_desc_vsize;	/* external 0-conf root descendantsize (vB) */
+	const struct justice_state *owner; /* non-NULL for tracked own change */
+};
 
 /* Persistent (cross-poll) per-blob state: the chosen fee UTXO (reused across
  * RBF rungs so each replacement keeps the SAME inputs and only raises the fee),
- * the escalation rung, the last broadcast txid, and the confirmed flag (once the
- * justice tx confirms we STOP re-broadcasting -- the broadcast de-dup). */
+ * the escalation rung, the last broadcast txid, and any unconfirmed change
+ * outputs that transaction created.  On confirmation the reservation is
+ * released while the metadata is retained so a reorg returning the transaction
+ * to the mempool restores its reservation, fee, and rung. */
 struct justice_state {
 	char *key;			/* "<locator>:justice" for a breach,
 					 * "sweep:<txid>:<output>:<kind>" */
-	bool have_feeutxo;
+	bool have_feeutxo;		/* true while actively reserving feeutxo */
+	bool confirmed;			/* archived confirmed tx (restorable on reorg) */
 	struct bitcoin_outpoint feeutxo;
 	u64 feeutxo_val;		/* satoshis (exact) */
 	u8 *feeutxo_spk;		/* fee UTXO scriptPubKey (change goes back here) */
 	u8 fee_asset33[33];		/* the fee UTXO's asset */
 	char *fee_asset_hex;		/* the same, display order */
+	bool feeutxo_unconfirmed;	/* true if feeutxo was 0-conf when selected */
+	u32 feeutxo_depth;		/* 0 if confirmed, else ancestor depth of feeutxo's tx */
+	u32 external_base_depth;	/* >0 if feeutxo came from external 0-conf wallet tx */
+	u32 external_base_descendants;	/* external root tx's descendant count */
+	u64 external_base_anc_vsize;	/* external root tx's ancestorsize (vB) */
+	u64 external_base_desc_vsize;	/* external root tx's descendantsize (vB) */
+	bool split_change;		/* fan out change outputs when ample */
 	char *no_fee_coin;		/* why no fee coin was found, as last said */
 	u32 rung;			/* RBF escalation counter */
 	char *broadcast_txid;		/* last justice txid we broadcast */
+	struct bitcoin_txid broadcast_txid_bin;
+	bool have_broadcast_txid;
+	char *last_bcast_tip;		/* bestblockhash when broadcast_txid was sent */
+	struct sha256 last_live_hash;	/* digest of live blob outpoints last broadcast */
+	bool have_live_hash;
 	struct amount_sat fee_paid;	/* its fee, in atoms of fee_asset33 */
+	struct amount_sat fee_paid_ref;	/* its fee, in reference atoms */
+	size_t last_tx_weight;		/* exact weight of broadcast_txid (wu) */
+	size_t last_est_weight;		/* selection estimate weight (wu) */
+	u32 last_feerate_perkw;		/* reference feerate last requested */
+	u32 deadline_window;		/* urgency window (blocks; 0 == no urgency) */
+	long last_bcast_height;		/* chain height when broadcast_txid was sent */
+	struct pending_change *changes;	/* change outputs of broadcast_txid */
+
+	/* Staged transaction state: committed atomically on sendrawtransaction
+	 * success (or on reconciliation if the node accepted an ambiguously
+	 * failed broadcast), discarded on definite rejection. */
+	bool have_staged_coin;
+	struct bitcoin_outpoint staged_feeutxo;
+	u64 staged_feeutxo_val;
+	u8 *staged_feeutxo_spk;
+	u8 staged_fee_asset33[33];
+	char *staged_fee_asset_hex;
+	bool staged_feeutxo_unconfirmed;
+	u32 staged_feeutxo_depth;
+	u32 staged_external_base_depth;
+	u32 staged_external_base_descendants;
+	u64 staged_external_base_anc_vsize;
+	u64 staged_external_base_desc_vsize;
+	bool staged_split_change;
+	struct pending_change *staged_changes;
+	struct amount_sat staged_fee;
+	struct amount_sat staged_fee_ref;
+	size_t staged_tx_weight;
+	size_t staged_est_weight;
+	u32 staged_feerate_perkw;
+	u32 staged_deadline_window;
+	struct bitcoin_txid staged_txid;
+	bool have_staged_txid;
+	char *staged_tip_hash;
+	struct sha256 staged_live_hash;
+	bool have_staged_live_hash;
+	struct bitcoin_outpoint *staged_live_ops;
+	bool parent_evicted;		/* invalidated mid-round by parent RBF */
+	const struct justice_state *evicted_by; /* parent whose change is held */
+	u32 evicted_defer_rounds;	/* remaining recovery polls before expiry */
+	size_t evicted_prev_weight;	/* previous tx weight before parent RBF */
+	u32 evicted_prev_feerate;	/* previous requested feerate before RBF */
+	u32 evicted_prev_deadline;	/* previous deadline window before RBF */
+	long evicted_prev_height;	/* previous broadcast height before RBF */
+	struct bitcoin_outpoint *last_live_ops; /* outpoints protected by broadcast_txid */
+	struct bitcoin_outpoint *prev_protected_ops; /* subset preserved across parent RBF */
+	bool seen_in_pass;		/* visited on a live path in current pass */
 };
 static struct justice_state **g_states;	/* persistent registry */
+static struct justice_state **g_confirmed_archive; /* prior confirmed txs overwritten by follow-up */
 static struct spd_sym *read_sym(const tal_t *ctx, const char *chandir);
 static const tal_t *g_state_ctx;	/* owns g_states + entries (== top) */
+static bool g_deferred_unfunded;	/* brand-new state deferred for evicted child */
+static bool g_pass_progress;		/* any broadcast succeeded in current pass */
+static long g_current_tip_height = -1;	/* chain height of current poll round */
 
 static void handle_sig(int s UNUSED)
 {
 	g_stop = 1;
 }
 
-static struct justice_state *spd_get_state(const char *key)
+/* True iff @st currently owns an active, unconfirmed mempool transaction that
+ * a subsequent broadcast would replace via BIP125 RBF. */
+static bool spd_is_replacing(const struct justice_state *st)
 {
-	struct justice_state *st;
+	return st && st->have_feeutxo && st->have_broadcast_txid
+		&& !st->confirmed;
+}
 
+static struct justice_state *spd_find_state(const char *key)
+{
 	for (size_t i = 0; i < tal_count(g_states); i++)
 		if (streq(g_states[i]->key, key))
 			return g_states[i];
+	return NULL;
+}
 
-	st = tal(g_state_ctx, struct justice_state);
+static struct justice_state *spd_get_state(const char *key)
+{
+	struct justice_state *st = spd_find_state(key);
+
+	if (st)
+		return st;
+
+	st = talz(g_state_ctx, struct justice_state);
 	st->key = tal_strdup(st, key);
-	st->have_feeutxo = false;
-	st->feeutxo_val = 0;
-	st->feeutxo_spk = NULL;
-	st->fee_asset_hex = NULL;
-	st->no_fee_coin = NULL;
-	st->fee_paid = AMOUNT_SAT(0);
-	st->rung = 0;
-	st->broadcast_txid = NULL;
+	st->last_bcast_height = -1;
 	tal_arr_expand(&g_states, st);
 	return st;
+}
+
+static void spd_clear_staged(struct justice_state *st)
+{
+	st->have_staged_coin = false;
+	st->staged_feeutxo_val = 0;
+	st->staged_feeutxo_spk = tal_free(st->staged_feeutxo_spk);
+	st->staged_fee_asset_hex = tal_free(st->staged_fee_asset_hex);
+	st->staged_feeutxo_unconfirmed = false;
+	st->staged_feeutxo_depth = 0;
+	st->staged_external_base_depth = 0;
+	st->staged_external_base_descendants = 0;
+	st->staged_external_base_anc_vsize = 0;
+	st->staged_external_base_desc_vsize = 0;
+	st->staged_split_change = false;
+	st->staged_changes = tal_free(st->staged_changes);
+	st->staged_fee = AMOUNT_SAT(0);
+	st->staged_fee_ref = AMOUNT_SAT(0);
+	st->staged_tx_weight = 0;
+	st->staged_est_weight = 0;
+	st->staged_feerate_perkw = 0;
+	st->staged_deadline_window = 0;
+	st->have_staged_txid = false;
+	st->staged_tip_hash = tal_free(st->staged_tip_hash);
+	st->have_staged_live_hash = false;
+	st->staged_live_ops = tal_free(st->staged_live_ops);
+}
+
+static void spd_stage_coin(struct justice_state *st, const struct fee_coin *c,
+			   bool want_split)
+{
+	st->have_staged_coin = true;
+	st->staged_feeutxo = c->op;
+	st->staged_feeutxo_val = c->value;
+	tal_free(st->staged_feeutxo_spk);
+	st->staged_feeutxo_spk = tal_dup_talarr(g_state_ctx, u8, c->spk);
+	memcpy(st->staged_fee_asset33, c->asset33, 33);
+	tal_free(st->staged_fee_asset_hex);
+	st->staged_fee_asset_hex = tal_strdup(g_state_ctx, c->asset_hex);
+	st->staged_feeutxo_unconfirmed = c->unconfirmed;
+	st->staged_feeutxo_depth = c->ancestor_count;
+	st->staged_external_base_depth = (c->unconfirmed && !c->owner)
+		? c->ancestor_count : 0;
+	st->staged_external_base_descendants = (c->unconfirmed && !c->owner)
+		? c->external_descendants : 0;
+	st->staged_external_base_anc_vsize = (c->unconfirmed && !c->owner)
+		? c->external_anc_vsize : 0;
+	st->staged_external_base_desc_vsize = (c->unconfirmed && !c->owner)
+		? c->external_desc_vsize : 0;
+	st->staged_split_change = want_split;
+}
+
+static void spd_stage_existing_coin(struct justice_state *st)
+{
+	st->have_staged_coin = true;
+	st->staged_feeutxo = st->feeutxo;
+	st->staged_feeutxo_val = st->feeutxo_val;
+	tal_free(st->staged_feeutxo_spk);
+	st->staged_feeutxo_spk = tal_dup_talarr(g_state_ctx, u8,
+						st->feeutxo_spk);
+	memcpy(st->staged_fee_asset33, st->fee_asset33, 33);
+	tal_free(st->staged_fee_asset_hex);
+	st->staged_fee_asset_hex = tal_strdup(g_state_ctx, st->fee_asset_hex);
+	st->staged_feeutxo_unconfirmed = st->feeutxo_unconfirmed;
+	st->staged_feeutxo_depth = st->feeutxo_depth;
+	st->staged_external_base_depth = st->external_base_depth;
+	st->staged_external_base_descendants = st->external_base_descendants;
+	st->staged_external_base_anc_vsize = st->external_base_anc_vsize;
+	st->staged_external_base_desc_vsize = st->external_base_desc_vsize;
+	st->staged_split_change = st->split_change;
+}
+
+static void spd_clear_fee_state(struct justice_state *st,
+				const struct justice_state *evicted_by,
+				bool preserve_rung)
+{
+	if (evicted_by) {
+		st->evicted_prev_weight = st->last_tx_weight
+			? st->last_tx_weight : 2000;
+		st->evicted_prev_feerate = st->last_feerate_perkw;
+		st->evicted_prev_deadline = st->deadline_window;
+		st->evicted_prev_height = st->last_bcast_height;
+	} else {
+		st->evicted_prev_weight = 0;
+		st->evicted_prev_feerate = 0;
+		st->evicted_prev_deadline = 0;
+		st->evicted_prev_height = -1;
+	}
+	if (evicted_by && st->last_live_ops) {
+		tal_free(st->prev_protected_ops);
+		st->prev_protected_ops = st->last_live_ops;
+		st->last_live_ops = NULL;
+	} else {
+		st->last_live_ops = tal_free(st->last_live_ops);
+		if (!evicted_by)
+			st->prev_protected_ops = tal_free(st->prev_protected_ops);
+	}
+	st->have_feeutxo = false;
+	st->confirmed = false;
+	st->feeutxo_val = 0;
+	st->feeutxo_spk = tal_free(st->feeutxo_spk);
+	st->fee_asset_hex = tal_free(st->fee_asset_hex);
+	st->feeutxo_unconfirmed = false;
+	st->feeutxo_depth = 0;
+	st->external_base_depth = 0;
+	st->external_base_descendants = 0;
+	st->external_base_anc_vsize = 0;
+	st->external_base_desc_vsize = 0;
+	st->split_change = false;
+	if (!preserve_rung)
+		st->rung = 0;
+	st->broadcast_txid = tal_free(st->broadcast_txid);
+	st->have_broadcast_txid = false;
+	st->last_bcast_tip = tal_free(st->last_bcast_tip);
+	st->have_live_hash = false;
+	st->fee_paid = AMOUNT_SAT(0);
+	st->fee_paid_ref = AMOUNT_SAT(0);
+	st->last_tx_weight = 0;
+	st->last_est_weight = 0;
+	st->last_feerate_perkw = 0;
+	st->deadline_window = 0;
+	st->last_bcast_height = -1;
+	st->changes = tal_free(st->changes);
+	spd_clear_staged(st);
+	if (evicted_by) {
+		st->parent_evicted = true;
+		st->evicted_by = evicted_by;
+		st->evicted_defer_rounds = 1;
+	} else {
+		st->parent_evicted = false;
+		st->evicted_by = NULL;
+		st->evicted_defer_rounds = 0;
+	}
+}
+
+static void spd_abandon_tx(const struct bitcoin_txid *txid);
+
+static bool spd_invalidate_descendants(const struct bitcoin_txid *parent_txid,
+				       const struct justice_state *evicted_by)
+{
+	bool invalidated = false;
+
+	for (size_t i = 0; i < tal_count(g_states); i++) {
+		struct justice_state *s = g_states[i];
+
+		if (!s->have_feeutxo
+		    || !bitcoin_txid_eq(&s->feeutxo.txid, parent_txid))
+			continue;
+		{
+			bool had_bcast = s->have_broadcast_txid;
+			struct bitcoin_txid child_txid = s->broadcast_txid_bin;
+
+			if (had_bcast)
+				spd_abandon_tx(&child_txid);
+			spd_clear_fee_state(s, evicted_by, false);
+			invalidated = true;
+			if (had_bcast)
+				spd_invalidate_descendants(&child_txid,
+							   evicted_by);
+		}
+	}
+	return invalidated;
+}
+
+/* Recompute feeutxo_depth and feeutxo_unconfirmed for every active state in
+ * g_states from scratch, independent of registry iteration order. */
+static void spd_rebuild_active_depths(void)
+{
+	size_t n = tal_count(g_states);
+	size_t na = tal_count(g_confirmed_archive);
+
+	for (size_t i = 0; i < n; i++) {
+		struct justice_state *s = g_states[i];
+		const struct justice_state *cur = s;
+		u32 hops = 0;
+		u32 base_depth = 0;
+
+		if (!s->have_feeutxo || s->confirmed)
+			continue;
+		for (size_t step = 0; step < n + na; step++) {
+			const struct justice_state *p = NULL;
+
+			for (size_t j = 0; j < n; j++) {
+				const struct justice_state *cand = g_states[j];
+
+				if (cand == cur || !cand->have_feeutxo
+				    || cand->confirmed
+				    || !cand->have_broadcast_txid)
+					continue;
+				if (bitcoin_txid_eq(&cand->broadcast_txid_bin,
+						    &cur->feeutxo.txid)) {
+					p = cand;
+					break;
+				}
+			}
+			if (!p) {
+				for (size_t j = 0; j < na; j++) {
+					const struct justice_state *cand
+						= g_confirmed_archive[j];
+
+					if (cand == cur || !cand->have_feeutxo
+					    || cand->confirmed
+					    || !cand->have_broadcast_txid)
+						continue;
+					if (bitcoin_txid_eq(&cand->broadcast_txid_bin,
+							    &cur->feeutxo.txid)) {
+						p = cand;
+						break;
+					}
+				}
+			}
+			if (!p) {
+				base_depth = cur->external_base_depth;
+				break;
+			}
+			hops++;
+			cur = p;
+		}
+		s->feeutxo_depth = hops + base_depth;
+		s->feeutxo_unconfirmed = (s->feeutxo_depth > 0);
+	}
+}
+
+/* Mark a broadcast state as confirmed: stop reserving its spent feeutxo and
+ * stop advertising unconfirmed changes, rebuild children's depths so direct
+ * children are promoted to confirmed, and retain metadata so a reorg back to
+ * the mempool can restore it seamlessly. */
+static void spd_mark_confirmed(struct justice_state *st)
+{
+	spd_clear_staged(st);
+	st->have_feeutxo = false;
+	st->confirmed = true;
+	st->parent_evicted = false;
+	st->evicted_by = NULL;
+	st->evicted_defer_rounds = 0;
+	spd_rebuild_active_depths();
+}
+
+static void spd_restore_from_confirmed(struct justice_state *st)
+{
+	st->confirmed = false;
+	st->have_feeutxo = true;
+	st->last_bcast_tip = tal_free(st->last_bcast_tip);
+}
+
+static bool spd_txid_is_tracked(const struct bitcoin_txid *txid)
+{
+	for (size_t i = 0; i < tal_count(g_states); i++) {
+		const struct justice_state *s = g_states[i];
+
+		if (s->have_feeutxo && s->have_broadcast_txid
+		    && bitcoin_txid_eq(&s->broadcast_txid_bin, txid))
+			return true;
+	}
+	for (size_t i = 0; i < tal_count(g_confirmed_archive); i++) {
+		const struct justice_state *s = g_confirmed_archive[i];
+
+		if (s->have_feeutxo && !s->confirmed && s->have_broadcast_txid
+		    && bitcoin_txid_eq(&s->broadcast_txid_bin, txid))
+			return true;
+	}
+	return false;
+}
+
+static bool spd_outpoint_reserved_by_other(const struct bitcoin_outpoint *op,
+					   const struct justice_state *self)
+{
+	for (size_t i = 0; i < tal_count(g_states); i++) {
+		const struct justice_state *s = g_states[i];
+
+		if (s == self)
+			continue;
+		if (s->have_feeutxo && bitcoin_outpoint_eq(&s->feeutxo, op))
+			return true;
+		/* Protect unresolved staged broadcasts (ambiguous RPC failure)
+		 * so another breach cannot double-spend the same coin! */
+		if (s->have_staged_txid && s->have_staged_coin
+		    && bitcoin_outpoint_eq(&s->staged_feeutxo, op))
+			return true;
+	}
+	for (size_t i = 0; i < tal_count(g_confirmed_archive); i++) {
+		const struct justice_state *s = g_confirmed_archive[i];
+
+		if (s->have_feeutxo && bitcoin_outpoint_eq(&s->feeutxo, op))
+			return true;
+	}
+	return false;
+}
+
+static void spd_archive_confirmed_copy(const struct justice_state *st)
+{
+	struct justice_state *copy;
+
+	if (!st->confirmed || !st->have_broadcast_txid)
+		return;
+	for (size_t i = 0; i < tal_count(g_confirmed_archive); i++)
+		if (bitcoin_txid_eq(&g_confirmed_archive[i]->broadcast_txid_bin,
+				    &st->broadcast_txid_bin))
+			return;
+	copy = talz(g_state_ctx, struct justice_state);
+	copy->key = tal_strdup(copy, st->key);
+	copy->confirmed = true;
+	copy->have_feeutxo = false;
+	copy->feeutxo = st->feeutxo;
+	copy->feeutxo_val = st->feeutxo_val;
+	copy->feeutxo_spk = st->feeutxo_spk
+		? tal_dup_talarr(copy, u8, st->feeutxo_spk) : NULL;
+	memcpy(copy->fee_asset33, st->fee_asset33, 33);
+	copy->fee_asset_hex = st->fee_asset_hex
+		? tal_strdup(copy, st->fee_asset_hex) : NULL;
+	copy->feeutxo_unconfirmed = st->feeutxo_unconfirmed;
+	copy->feeutxo_depth = st->feeutxo_depth;
+	copy->external_base_depth = st->external_base_depth;
+	copy->external_base_descendants = st->external_base_descendants;
+	copy->external_base_anc_vsize = st->external_base_anc_vsize;
+	copy->external_base_desc_vsize = st->external_base_desc_vsize;
+	copy->split_change = st->split_change;
+	copy->rung = st->rung;
+	copy->broadcast_txid = st->broadcast_txid
+		? tal_strdup(copy, st->broadcast_txid) : NULL;
+	copy->broadcast_txid_bin = st->broadcast_txid_bin;
+	copy->have_broadcast_txid = true;
+	copy->fee_paid = st->fee_paid;
+	copy->fee_paid_ref = st->fee_paid_ref;
+	copy->last_tx_weight = st->last_tx_weight;
+	copy->last_est_weight = st->last_est_weight;
+	copy->last_feerate_perkw = st->last_feerate_perkw;
+	copy->deadline_window = st->deadline_window;
+	copy->last_bcast_height = st->last_bcast_height;
+	if (st->changes) {
+		copy->changes = tal_arr(copy, struct pending_change,
+					tal_count(st->changes));
+		for (size_t i = 0; i < tal_count(st->changes); i++) {
+			copy->changes[i] = st->changes[i];
+			copy->changes[i].spk = tal_dup_talarr(copy->changes, u8,
+							      st->changes[i].spk);
+			copy->changes[i].asset_hex
+				= tal_strdup(copy->changes,
+					     st->changes[i].asset_hex);
+		}
+	}
+	tal_arr_expand(&g_confirmed_archive, copy);
+}
+
+static const struct justice_state *
+spd_find_parent_state(const struct justice_state *st)
+{
+	if (!st || !st->have_feeutxo || !st->feeutxo_unconfirmed)
+		return NULL;
+	for (size_t i = 0; i < tal_count(g_states); i++) {
+		const struct justice_state *s = g_states[i];
+
+		if (s != st && s->have_feeutxo && !s->confirmed
+		    && s->have_broadcast_txid
+		    && bitcoin_txid_eq(&s->broadcast_txid_bin, &st->feeutxo.txid))
+			return s;
+	}
+	for (size_t i = 0; i < tal_count(g_confirmed_archive); i++) {
+		const struct justice_state *s = g_confirmed_archive[i];
+
+		if (s != st && s->have_feeutxo && !s->confirmed
+		    && s->have_broadcast_txid
+		    && bitcoin_txid_eq(&s->broadcast_txid_bin, &st->feeutxo.txid))
+			return s;
+	}
+	return NULL;
+}
+
+static bool spd_is_descendant_of(const struct justice_state *cand,
+				 const struct justice_state *anc)
+{
+	const struct justice_state *cur = cand;
+	size_t limit = tal_count(g_states) + tal_count(g_confirmed_archive);
+
+	for (size_t step = 0; cur && step <= limit; step++) {
+		if (cur == anc)
+			return true;
+		cur = spd_find_parent_state(cur);
+	}
+	return false;
+}
+
+static const struct justice_state *
+spd_root_of(const struct justice_state *st)
+{
+	const struct justice_state *cur = st;
+	size_t limit = tal_count(g_states) + tal_count(g_confirmed_archive);
+
+	for (size_t step = 0; step < limit; step++) {
+		const struct justice_state *p = spd_find_parent_state(cur);
+		if (!p)
+			break;
+		cur = p;
+	}
+	return cur;
+}
+
+static u64 spd_tx_vsize(const struct justice_state *s)
+{
+	size_t w = s->last_tx_weight ? s->last_tx_weight
+		: (s->last_est_weight ? s->last_est_weight : 2000);
+	return (u64)((w + 3) / 4);
+}
+
+static u64 spd_ancestors_vsize(const struct justice_state *s)
+{
+	const struct justice_state *cur = s;
+	size_t limit = tal_count(g_states) + tal_count(g_confirmed_archive);
+	u64 total = 0;
+
+	for (size_t step = 0; cur && step <= limit; step++) {
+		const struct justice_state *p = spd_find_parent_state(cur);
+
+		total += spd_tx_vsize(cur);
+		if (!p) {
+			total += cur->external_base_anc_vsize;
+			break;
+		}
+		cur = p;
+	}
+	return total;
+}
+
+static void spd_subtree_stats(const struct justice_state *root,
+			      size_t *count_out, u64 *vsize_out)
+{
+	size_t ns = tal_count(g_states);
+	size_t na = tal_count(g_confirmed_archive);
+	size_t n = ns + na;
+	const struct justice_state **all;
+	bool *visited;
+	size_t *queue;
+	size_t qh = 0, qt = 0, count = 0;
+	u64 total_vs = 0;
+
+	*count_out = 0;
+	*vsize_out = 0;
+	if (!root || n == 0)
+		return;
+	all = tal_arr(tmpctx, const struct justice_state *, n);
+	for (size_t i = 0; i < ns; i++)
+		all[i] = g_states[i];
+	for (size_t i = 0; i < na; i++)
+		all[ns + i] = g_confirmed_archive[i];
+	visited = tal_arrz(tmpctx, bool, n);
+	queue = tal_arr(tmpctx, size_t, n);
+
+	for (size_t i = 0; i < n; i++) {
+		if (all[i] == root) {
+			visited[i] = true;
+			queue[qt++] = i;
+			count = 1;
+			total_vs = spd_tx_vsize(root);
+			break;
+		}
+	}
+	while (qh < qt) {
+		const struct justice_state *cur = all[queue[qh++]];
+
+		if (!cur->have_feeutxo || cur->confirmed
+		    || !cur->have_broadcast_txid)
+			continue;
+		for (size_t i = 0; i < n; i++) {
+			const struct justice_state *s = all[i];
+
+			if (visited[i] || !s->have_feeutxo || s->confirmed)
+				continue;
+			if (bitcoin_txid_eq(&s->feeutxo.txid,
+					    &cur->broadcast_txid_bin)) {
+				visited[i] = true;
+				queue[qt++] = i;
+				count++;
+				total_vs += spd_tx_vsize(s);
+			}
+		}
+	}
+	*count_out = count;
+	*vsize_out = total_vs;
+}
+
+static u64 asset_rate(const char *asset_hex);
+
+static struct amount_sat fee_to_ref(struct amount_sat fee, u64 rate)
+{
+	if (rate == 0 || rate == EXCHANGE_RATE_SCALE)
+		return fee;
+	return amount_sat(u64_mul_add_div(fee.satoshis,	/* Raw: rate scale */
+					  rate,
+					  EXCHANGE_RATE_SCALE - 1,
+					  EXCHANGE_RATE_SCALE));
+}
+
+/* Floor reference-atom conversion matching Sequentia's ConvertAmountToValue
+ * ((atoms * rate) / EXCHANGE_RATE_SCALE). */
+static struct amount_sat fee_to_ref_floor(struct amount_sat fee, u64 rate)
+{
+	if (rate == 0)
+		return AMOUNT_SAT(0);
+	if (rate == EXCHANGE_RATE_SCALE)
+		return fee;
+	return amount_sat(u64_mul_add_div(fee.satoshis,	/* Raw: rate scale */
+					  rate, 0, EXCHANGE_RATE_SCALE));
+}
+
+/* Upper bound on a live mempool tx's fee value in reference atoms, accounting
+ * for both its original valuation and any setfeeexchangerates ->
+ * CTxMemPool::RecomputeFees() upward rate change. */
+static struct amount_sat live_fee_ref(struct amount_sat fee_paid,
+				      struct amount_sat fee_paid_ref,
+				      const char *asset_hex)
+{
+	u64 cur_rate = asset_hex ? asset_rate(asset_hex) : 0;
+	struct amount_sat cur_ref = cur_rate ? fee_to_ref(fee_paid, cur_rate)
+		: AMOUNT_SAT(0);
+	return amount_sat_greater(cur_ref, fee_paid_ref) ? cur_ref : fee_paid_ref;
+}
+
+/* Rate-converted dust floor: SPD_DUST_SAT (1,000 reference atoms) expressed
+ * in atoms of an asset at @rate (rounded up, at least 1 atom), safely above
+ * Sequentia's GetDustThreshold() for cheap assets and avoiding over-rejection
+ * on high-value assets. */
+static struct amount_sat dust_in_asset(u64 rate)
+{
+	return amount_sat_in_asset(SPD_DUST_SAT, rate);
+}
+
+static struct amount_sat target_fee_in_asset(u32 ref_perkw, size_t weight,
+					     u64 rate);
+
+/* Compute descendant count, total descendant fees (in @active_asset33 at
+ * @active_rate), and the minimum change budget needed to re-fund every evicted
+ * descendant at its actual deadline-adjusted feerate so parent RBF can never
+ * strand a live child or grandchild. */
+static bool spd_descendant_info(const struct justice_state *st,
+				const u8 active_asset33[33], u64 active_rate,
+				size_t *desc_count_out,
+				struct amount_sat *desc_fees_out,
+				struct amount_sat *desc_refund_fees_out,
+				struct amount_sat *max_child_need_out)
+{
+	size_t n = tal_count(g_states);
+	bool *visited;
+	size_t *queue;
+	size_t qh = 0, qt = 0, count = 0;
+	struct amount_sat total_fees = AMOUNT_SAT(0);
+	struct amount_sat refund_fees = AMOUNT_SAT(0);
+	struct amount_sat max_child_need = AMOUNT_SAT(0);
+
+	*desc_count_out = 0;
+	*desc_fees_out = AMOUNT_SAT(0);
+	*desc_refund_fees_out = AMOUNT_SAT(0);
+	*max_child_need_out = AMOUNT_SAT(0);
+	if (!spd_is_replacing(st) || n == 0)
+		return true;
+
+	visited = tal_arrz(tmpctx, bool, n);
+	queue = tal_arr(tmpctx, size_t, n);
+	for (size_t i = 0; i < n; i++) {
+		if (g_states[i] == st) {
+			visited[i] = true;
+			queue[qt++] = i;
+			break;
+		}
+	}
+	while (qh < qt) {
+		const struct justice_state *cur = g_states[queue[qh++]];
+
+		if (!cur->have_broadcast_txid)
+			continue;
+		for (size_t i = 0; i < n; i++) {
+			const struct justice_state *s = g_states[i];
+			struct amount_sat s_fee = AMOUNT_SAT(0);
+			struct amount_sat child_fee, child_sel_fee, child_need;
+			size_t cw, sw;
+			u32 ref_fr;
+			bool spends_cur = false;
+
+			if (visited[i])
+				continue;
+			if (s->have_feeutxo && !s->confirmed
+			    && bitcoin_txid_eq(&s->feeutxo.txid,
+					       &cur->broadcast_txid_bin))
+				spends_cur = true;
+			else if (s->have_staged_txid && s->have_staged_coin
+				 && bitcoin_txid_eq(&s->staged_feeutxo.txid,
+						    &cur->broadcast_txid_bin))
+				spends_cur = true;
+			if (!spends_cur)
+				continue;
+			visited[i] = true;
+			queue[qt++] = i;
+			count++;
+
+			if (s->have_broadcast_txid && !s->confirmed) {
+				if (memcmp(s->fee_asset33, active_asset33, 33) == 0) {
+					s_fee = s->fee_paid;
+				} else {
+					struct amount_sat s_ref = live_fee_ref(
+						s->fee_paid, s->fee_paid_ref,
+						s->fee_asset_hex);
+					s_fee = amount_sat_in_asset(s_ref,
+								    active_rate);
+				}
+				if (!amount_sat_add(&total_fees, total_fees, s_fee))
+					return false;
+			} else if (s->have_staged_txid) {
+				if (memcmp(s->staged_fee_asset33,
+					   active_asset33, 33) == 0) {
+					s_fee = s->staged_fee;
+				} else {
+					struct amount_sat s_ref = live_fee_ref(
+						s->staged_fee, s->staged_fee_ref,
+						s->staged_fee_asset_hex);
+					s_fee = amount_sat_in_asset(s_ref,
+								    active_rate);
+				}
+				if (!amount_sat_add(&total_fees, total_fees, s_fee))
+					return false;
+			}
+
+			/* Upper bound on the deadline-adjusted feerate @s will
+			 * request when rebuilt on this block: last requested
+			 * feerate plus urgency slope over all blocks elapsed
+			 * since @s last broadcast, capped at g_fee_max_perkw. */
+			ref_fr = s->last_feerate_perkw > g_fee_base_perkw
+				? s->last_feerate_perkw : g_fee_base_perkw;
+			if (s->deadline_window > 0 && g_fee_max_perkw > g_fee_base_perkw) {
+				u64 blocks = 1;
+				u64 step;
+
+				if (g_current_tip_height >= 0
+				    && s->last_bcast_height >= 0
+				    && g_current_tip_height > s->last_bcast_height)
+					blocks = (u64)(g_current_tip_height
+						       - s->last_bcast_height);
+				step = (blocks
+					* (u64)(g_fee_max_perkw - g_fee_base_perkw)
+					+ s->deadline_window - 1)
+					/ s->deadline_window;
+				if ((u64)ref_fr + step > g_fee_max_perkw)
+					ref_fr = g_fee_max_perkw;
+				else
+					ref_fr += (u32)step;
+			}
+			if (ref_fr > g_fee_max_perkw)
+				ref_fr = g_fee_max_perkw;
+			if (ref_fr < FEERATE_FLOOR)
+				ref_fr = FEERATE_FLOOR;
+
+			cw = s->last_tx_weight ? s->last_tx_weight
+				: (s->staged_tx_weight ? s->staged_tx_weight : 2000);
+			sw = s->last_est_weight > cw ? s->last_est_weight : cw;
+			child_fee = target_fee_in_asset(ref_fr, cw, active_rate);
+			if (amount_sat_greater(s_fee, child_fee))
+				child_fee = s_fee;
+			child_sel_fee = target_fee_in_asset(
+				g_fee_base_perkw > FEERATE_FLOOR
+				? g_fee_base_perkw : FEERATE_FLOOR,
+				sw, active_rate);
+			if (amount_sat_greater(child_sel_fee, child_fee))
+				child_fee = child_sel_fee;
+
+			if (!amount_sat_add(&refund_fees, refund_fees, child_fee))
+				return false;
+			if (!amount_sat_add(&child_need, child_fee,
+					    dust_in_asset(active_rate)))
+				return false;
+			if (amount_sat_greater(child_need, max_child_need))
+				max_child_need = child_need;
+		}
+	}
+	*desc_count_out = count;
+	*desc_fees_out = total_fees;
+	*desc_refund_fees_out = refund_fees;
+	*max_child_need_out = max_child_need;
+	return true;
+}
+
+static bool spd_any_parent_evicted(void)
+{
+	for (size_t i = 0; i < tal_count(g_states); i++)
+		if (g_states[i]->parent_evicted)
+			return true;
+	return false;
+}
+
+/* True if @parent's change outputs are currently held for a child evicted by
+ * @parent's RBF replacement and @self is not one of those evicted children. */
+static bool spd_parent_held_for_evicted(const struct justice_state *parent,
+					const struct justice_state *self)
+{
+	if (!parent)
+		return false;
+	if (self && self->parent_evicted && self->evicted_by == parent)
+		return false;
+	for (size_t i = 0; i < tal_count(g_states); i++) {
+		const struct justice_state *e = g_states[i];
+
+		if (e != self && e->parent_evicted && e->evicted_by == parent)
+			return true;
+	}
+	return false;
+}
+
+/* Minimum change budget (in atoms at @rate) required to re-fund all OTHER
+ * evicted siblings sharing @self->evicted_by so an expanded child does not
+ * starve another previously protected descendant. */
+static bool spd_evicted_siblings_need(const struct justice_state *self,
+				      u64 rate, struct amount_sat *need_out)
+{
+	struct amount_sat total = AMOUNT_SAT(0);
+	bool any = false;
+
+	*need_out = AMOUNT_SAT(0);
+	if (!self || !self->parent_evicted || !self->evicted_by)
+		return true;
+
+	for (size_t i = 0; i < tal_count(g_states); i++) {
+		const struct justice_state *e = g_states[i];
+		u32 ref_fr;
+		struct amount_sat e_fee;
+
+		if (e == self || !e->parent_evicted
+		    || e->evicted_by != self->evicted_by)
+			continue;
+		any = true;
+		ref_fr = e->evicted_prev_feerate > g_fee_base_perkw
+			? e->evicted_prev_feerate : g_fee_base_perkw;
+		if (e->evicted_prev_deadline > 0
+		    && g_fee_max_perkw > g_fee_base_perkw) {
+			u64 blocks = 1;
+			u64 step;
+
+			if (g_current_tip_height >= 0
+			    && e->evicted_prev_height >= 0
+			    && g_current_tip_height > e->evicted_prev_height)
+				blocks = (u64)(g_current_tip_height
+					       - e->evicted_prev_height);
+			step = (blocks
+				* (u64)(g_fee_max_perkw - g_fee_base_perkw)
+				+ e->evicted_prev_deadline - 1)
+				/ e->evicted_prev_deadline;
+			if ((u64)ref_fr + step > g_fee_max_perkw)
+				ref_fr = g_fee_max_perkw;
+			else
+				ref_fr += (u32)step;
+		}
+		if (ref_fr > g_fee_max_perkw)
+			ref_fr = g_fee_max_perkw;
+		if (ref_fr < FEERATE_FLOOR)
+			ref_fr = FEERATE_FLOOR;
+		e_fee = target_fee_in_asset(ref_fr,
+					    e->evicted_prev_weight
+					    ? e->evicted_prev_weight : 2000,
+					    rate);
+		if (!amount_sat_add(&total, total, e_fee))
+			return false;
+	}
+	if (!any)
+		return true;
+	return amount_sat_add(need_out, total, dust_in_asset(rate));
+}
+
+/* Age out parent-evicted recovery reservations at the end of a poll round so a
+ * persistently unrecoverable child can never hold a parent's change outputs
+ * indefinitely. */
+static void spd_end_round_eviction_budget(void)
+{
+	for (size_t i = 0; i < tal_count(g_states); i++) {
+		struct justice_state *s = g_states[i];
+
+		if (!s->parent_evicted)
+			continue;
+		if (s->evicted_defer_rounds > 0) {
+			s->evicted_defer_rounds--;
+		} else {
+			s->parent_evicted = false;
+			s->evicted_by = NULL;
+		}
+	}
 }
 
 static struct spd_blob *spd_blob_decode(const tal_t *ctx,
@@ -528,7 +1430,7 @@ static void load_justice(struct revoked_commit *rc)
 }
 
 /* ---- elements-cli RPC (fork/exec/pipe; no shell, box-controlled argv) ----- */
-static char *run_cliv(const tal_t *ctx, const char **args)
+static char *run_cliv_ex(const tal_t *ctx, const char **args, int *exit_code)
 {
 	int pipefd[2];
 	pid_t pid;
@@ -537,6 +1439,8 @@ static char *run_cliv(const tal_t *ctx, const char **args)
 	ssize_t n;
 	int status;
 
+	if (exit_code)
+		*exit_code = -1;
 	if (pipe(pipefd) != 0)
 		return NULL;
 	pid = fork();
@@ -569,14 +1473,21 @@ static char *run_cliv(const tal_t *ctx, const char **args)
 	waitpid(pid, &status, 0);
 	tal_resize(&out, tal_count(out) + 1);
 	out[tal_count(out) - 1] = '\0';
-	if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
-		return tal_free(out);
-	return out;
+	if (WIFEXITED(status)) {
+		if (exit_code)
+			*exit_code = WEXITSTATUS(status);
+		if (WEXITSTATUS(status) == 0)
+			return out;
+	}
+	return tal_free(out);
 }
 
-/* Build [cli_base..., method, extra..., NULL] and run it. */
-static char *run_cli(const tal_t *ctx, const char *method,
-		     const char **extra)
+static char *(*g_run_cliv_ex)(const tal_t *ctx, const char **args,
+			      int *exit_code) = run_cliv_ex;
+
+/* Build [cli_base..., method, extra..., NULL] and run it, capturing CLI exit. */
+static char *run_cli_ex(const tal_t *ctx, const char *method,
+			const char **extra, int *exit_code)
 {
 	const char **args = tal_arr(tmpctx, const char *, 0);
 	size_t i;
@@ -587,7 +1498,13 @@ static char *run_cli(const tal_t *ctx, const char *method,
 	for (i = 0; extra && i < tal_count(extra); i++)
 		tal_arr_expand(&args, extra[i]);
 	tal_arr_expand(&args, (const char *)NULL);
-	return run_cliv(ctx, args);
+	return g_run_cliv_ex(ctx, args, exit_code);
+}
+
+static char *run_cli(const tal_t *ctx, const char *method,
+		     const char **extra)
+{
+	return run_cli_ex(ctx, method, extra, NULL);
 }
 
 /* Minimal JSON scalar scrape: find "key" then the following integer. */
@@ -624,6 +1541,396 @@ static long rpc_tx_confirmations(const tal_t *ctx, const char *txid_hex)
 
 static char *json_find_string(const tal_t *ctx, const char *s, const char *key);
 
+/* Four-state mempool/chain lookup: only definite absence (RPC -5, or a
+ * txindex entry for a disconnected block with confirmations=0 absent from
+ * mempool) clears live state; transient RPC/daemon errors return UNKNOWN and
+ * preserve state. */
+enum spd_tx_status {
+	SPD_TX_IN_MEMPOOL,
+	SPD_TX_CONFIRMED,
+	SPD_TX_ABSENT,
+	SPD_TX_UNKNOWN,
+};
+
+static enum spd_tx_status rpc_tx_status(const tal_t *ctx, const char *txid_hex)
+{
+	const char **extra = tal_arr(tmpctx, const char *, 1);
+	char *res;
+	int code = -1;
+
+	extra[0] = txid_hex;
+	res = run_cli_ex(ctx, "getmempoolentry", extra, &code);
+	if (res)
+		return SPD_TX_IN_MEMPOOL;
+	if (code != SPD_CLI_EXIT_NOT_FOUND)
+		return SPD_TX_UNKNOWN;
+
+	extra = tal_arr(tmpctx, const char *, 2);
+	extra[0] = txid_hex;
+	extra[1] = "true";
+	res = run_cli_ex(ctx, "getrawtransaction", extra, &code);
+	if (res) {
+		long confs = json_find_int(res, "confirmations");
+		if (confs >= 1)
+			return SPD_TX_CONFIRMED;
+		if (confs == 0 && json_find_string(tmpctx, res, "blockhash")) {
+			/* Under txindex=1, a disconnected block's tx returns
+			 * blockhash with confirmations=0.  Re-check mempool to
+			 * distinguish reorg-into-mempool from definite absence. */
+			extra = tal_arr(tmpctx, const char *, 1);
+			extra[0] = txid_hex;
+			code = -1;
+			if (run_cli_ex(ctx, "getmempoolentry", extra, &code))
+				return SPD_TX_IN_MEMPOOL;
+			if (code == SPD_CLI_EXIT_NOT_FOUND)
+				return SPD_TX_ABSENT;
+			return SPD_TX_UNKNOWN;
+		}
+		/* Tx appeared in mempool between calls or lacks confs. */
+		return SPD_TX_UNKNOWN;
+	}
+	if (code == SPD_CLI_EXIT_NOT_FOUND)
+		return SPD_TX_ABSENT;
+	return SPD_TX_UNKNOWN;
+}
+
+static void spd_on_broadcast_success(struct justice_state *st,
+				     const char *txid_hex,
+				     const char *tip_hash,
+				     const struct sha256 *live_hash);
+
+/* Resolve an unresolved staged broadcast (from an ambiguous RPC failure)
+ * before touching live state.
+ * Returns:  1 if staged tx was accepted/confirmed and committed,
+ *           0 if staged tx was absent/cleared,
+ *          -1 if status is UNKNOWN (preserve staged state). */
+static int spd_reconcile_staged(struct justice_state *st)
+{
+	const char *staged_hex;
+	enum spd_tx_status cand;
+
+	if (!st->have_staged_txid) {
+		spd_clear_staged(st);
+		return 0;
+	}
+	staged_hex = fmt_bitcoin_txid(tmpctx, &st->staged_txid);
+	cand = rpc_tx_status(tmpctx, staged_hex);
+	if (cand == SPD_TX_UNKNOWN)
+		return -1;
+	if (cand == SPD_TX_IN_MEMPOOL || cand == SPD_TX_CONFIRMED) {
+		char *tip_copy = st->staged_tip_hash
+			? tal_strdup(tmpctx, st->staged_tip_hash) : NULL;
+		struct sha256 lh = st->staged_live_hash;
+		bool has_lh = st->have_staged_live_hash;
+
+		spd_on_broadcast_success(st, staged_hex, tip_copy,
+					 has_lh ? &lh : NULL);
+		if (cand == SPD_TX_CONFIRMED)
+			spd_mark_confirmed(st);
+		return 1;
+	}
+	spd_clear_staged(st);
+	return 0;
+}
+
+static char *run_cli_wallet(const tal_t *ctx, const char *method,
+			    const char **extra);
+
+/* Best-effort abandontransaction on the fee wallet when a previously broadcast
+ * tx is definitely absent from mempool and chain (e.g., mempool trim or parent
+ * RBF eviction).  Without this, Core/Elements CWallet::IsSpent() keeps hiding
+ * the evicted tx's fee coin from listunspent until manually abandoned or
+ * conflicted by a block. */
+static void spd_abandon_tx(const struct bitcoin_txid *txid)
+{
+	const char **extra;
+
+	if (!g_fee_wallet || !txid)
+		return;
+	extra = tal_arr(tmpctx, const char *, 1);
+	extra[0] = fmt_bitcoin_txid(tmpctx, txid);
+	tal_free(run_cli_wallet(tmpctx, "abandontransaction", extra));
+}
+
+static void spd_reconcile_one(struct justice_state *st, bool check_confirmed)
+{
+	enum spd_tx_status status;
+
+	if (spd_reconcile_staged(st) != 0)
+		return;
+	if (st->confirmed) {
+		if (!check_confirmed || !st->have_broadcast_txid)
+			return;
+		status = rpc_tx_status(tmpctx, st->broadcast_txid);
+		if (status == SPD_TX_IN_MEMPOOL) {
+			spd_restore_from_confirmed(st);
+		} else if (status == SPD_TX_ABSENT) {
+			struct bitcoin_txid txid = st->broadcast_txid_bin;
+			spd_abandon_tx(&txid);
+			spd_clear_fee_state(st, NULL, false);
+			spd_invalidate_descendants(&txid, NULL);
+		}
+		return;
+	}
+	if (!st->have_feeutxo)
+		return;
+	if (!st->have_broadcast_txid) {
+		spd_clear_fee_state(st, NULL, false);
+		return;
+	}
+	status = rpc_tx_status(tmpctx, st->broadcast_txid);
+	if (status == SPD_TX_IN_MEMPOOL || status == SPD_TX_UNKNOWN)
+		return;
+	if (status == SPD_TX_CONFIRMED) {
+		spd_mark_confirmed(st);
+	} else {
+		struct bitcoin_txid txid = st->broadcast_txid_bin;
+		spd_abandon_tx(&txid);
+		spd_clear_fee_state(st, NULL, true);
+		spd_invalidate_descendants(&txid, NULL);
+	}
+}
+
+static bool rpc_external_unconf_ok(const struct bitcoin_txid *txid,
+				   u32 *anc_out, u32 *desc_out,
+				   u64 *anc_vsize_out, u64 *desc_vsize_out);
+
+static void spd_reconcile_states(bool check_confirmed)
+{
+	for (size_t i = 0; i < tal_count(g_states); i++)
+		spd_reconcile_one(g_states[i], check_confirmed);
+
+	/* Reconcile archived confirmed txs that were superseded by a follow-up
+	 * tx under the same locator: if a reorg returns one to the mempool,
+	 * restore its reservation so children and depth rebuild still see it,
+	 * and continue reconciling restored entries on every subsequent round. */
+	for (size_t i = 0; i < tal_count(g_confirmed_archive); i++) {
+		struct justice_state *a = g_confirmed_archive[i];
+		enum spd_tx_status status;
+
+		if (!a->have_broadcast_txid)
+			continue;
+		if (a->confirmed && !check_confirmed)
+			continue;
+		status = rpc_tx_status(tmpctx, a->broadcast_txid);
+		if (status == SPD_TX_IN_MEMPOOL) {
+			a->confirmed = false;
+			a->have_feeutxo = true;
+		} else if (status == SPD_TX_CONFIRMED) {
+			a->confirmed = true;
+			a->have_feeutxo = false;
+		} else if (status == SPD_TX_ABSENT) {
+			struct bitcoin_txid txid = a->broadcast_txid_bin;
+			spd_abandon_tx(&txid);
+			a->confirmed = false;
+			a->have_feeutxo = false;
+			a->have_broadcast_txid = false;
+			spd_invalidate_descendants(&txid, NULL);
+		}
+	}
+
+	/* Refresh external 0-conf root statuses so confirmed external parents
+	 * stop imposing stale descendant counts.  Keep external_base_descendants
+	 * as the external-only baseline (do not overwrite with mempool
+	 * descendantcount, which already includes our accepted subtree). */
+	for (size_t i = 0; i < tal_count(g_states); i++) {
+		struct justice_state *s = g_states[i];
+
+		if (!s->have_feeutxo || s->confirmed
+		    || s->external_base_depth == 0)
+			continue;
+		if (rpc_tx_status(tmpctx,
+				  fmt_bitcoin_txid(tmpctx,
+						   &s->feeutxo.txid))
+		    == SPD_TX_CONFIRMED) {
+			s->external_base_depth = 0;
+			s->external_base_descendants = 0;
+			s->external_base_anc_vsize = 0;
+			s->external_base_desc_vsize = 0;
+		}
+	}
+
+	/* Reconstruct active parent/child depths in a second pass so reorgs
+	 * returning an entire confirmed chain (including archived parents)
+	 * are order-independent. */
+	spd_rebuild_active_depths();
+}
+
+static void spd_release_resolved_state(struct justice_state *st)
+{
+	enum spd_tx_status status;
+
+	if (!st)
+		return;
+	st->parent_evicted = false;
+	st->evicted_by = NULL;
+	st->evicted_defer_rounds = 0;
+	st->prev_protected_ops = tal_free(st->prev_protected_ops);
+	if (!st->have_feeutxo)
+		return;
+	if (!st->have_broadcast_txid) {
+		spd_clear_fee_state(st, NULL, false);
+		return;
+	}
+	status = rpc_tx_status(tmpctx, st->broadcast_txid);
+	if (status == SPD_TX_IN_MEMPOOL || status == SPD_TX_UNKNOWN)
+		return;
+	if (status == SPD_TX_CONFIRMED) {
+		spd_mark_confirmed(st);
+	} else {
+		struct bitcoin_txid txid = st->broadcast_txid_bin;
+		spd_abandon_tx(&txid);
+		spd_clear_fee_state(st, NULL, false);
+		spd_invalidate_descendants(&txid, NULL);
+	}
+}
+
+static void spd_on_broadcast_success(struct justice_state *st,
+				     const char *txid_hex,
+				     const char *tip_hash,
+				     const struct sha256 *live_hash)
+{
+	struct bitcoin_txid new_txid;
+	bool parsed = bitcoin_txid_from_hex(txid_hex, strlen(txid_hex),
+					    &new_txid);
+	bool was_replacing = spd_is_replacing(st);
+	bool was_confirmed = st->confirmed;
+
+	/* Preserve previously confirmed tx metadata separately before a
+	 * follow-up tx overwrites @st, so a later reorg still tracks it. */
+	if (was_confirmed)
+		spd_archive_confirmed_copy(st);
+
+	/* Only invalidate descendants when replacing an ACTIVE mempool tx.
+	 * Never wipe children spending a previously confirmed tx's change! */
+	if (was_replacing
+	    && (!parsed || !bitcoin_txid_eq(&st->broadcast_txid_bin, &new_txid))) {
+		struct bitcoin_txid old_txid = st->broadcast_txid_bin;
+		spd_abandon_tx(&old_txid);
+		spd_invalidate_descendants(&old_txid, st);
+	}
+
+	if (st->have_staged_coin) {
+		st->feeutxo = st->staged_feeutxo;
+		st->feeutxo_val = st->staged_feeutxo_val;
+		tal_free(st->feeutxo_spk);
+		st->feeutxo_spk = tal_steal(g_state_ctx, st->staged_feeutxo_spk);
+		st->staged_feeutxo_spk = NULL;
+		memcpy(st->fee_asset33, st->staged_fee_asset33, 33);
+		tal_free(st->fee_asset_hex);
+		st->fee_asset_hex = tal_steal(g_state_ctx,
+					      st->staged_fee_asset_hex);
+		st->staged_fee_asset_hex = NULL;
+		st->feeutxo_unconfirmed = st->staged_feeutxo_unconfirmed;
+		st->feeutxo_depth = st->staged_feeutxo_depth;
+		st->external_base_depth = st->staged_external_base_depth;
+		st->external_base_descendants = st->staged_external_base_descendants;
+		st->external_base_anc_vsize = st->staged_external_base_anc_vsize;
+		st->external_base_desc_vsize = st->staged_external_base_desc_vsize;
+		st->split_change = st->staged_split_change;
+		st->have_feeutxo = true;
+		st->confirmed = false;
+		st->have_staged_coin = false;
+	}
+
+	tal_free(st->changes);
+	st->changes = NULL;
+	if (parsed && st->staged_changes) {
+		st->changes = tal_steal(g_state_ctx, st->staged_changes);
+		st->staged_changes = NULL;
+		for (size_t i = 0; i < tal_count(st->changes); i++)
+			st->changes[i].op.txid = new_txid;
+	} else {
+		st->staged_changes = tal_free(st->staged_changes);
+	}
+
+	st->fee_paid = st->staged_fee;
+	st->fee_paid_ref = st->staged_fee_ref;
+	st->last_tx_weight = st->staged_tx_weight;
+	st->last_est_weight = st->staged_est_weight;
+	st->last_feerate_perkw = st->staged_feerate_perkw;
+	st->deadline_window = st->staged_deadline_window;
+	st->last_bcast_height = g_current_tip_height;
+	if (st->staged_live_ops) {
+		tal_free(st->last_live_ops);
+		st->last_live_ops = tal_steal(g_state_ctx, st->staged_live_ops);
+		st->staged_live_ops = NULL;
+	}
+	spd_clear_staged(st);
+	tal_free(st->broadcast_txid);
+	st->broadcast_txid = tal_strdup(g_state_ctx, txid_hex);
+	if (parsed) {
+		st->broadcast_txid_bin = new_txid;
+		st->have_broadcast_txid = true;
+	} else {
+		st->have_broadcast_txid = false;
+	}
+	tal_free(st->last_bcast_tip);
+	st->last_bcast_tip = tip_hash ? tal_strdup(g_state_ctx, tip_hash) : NULL;
+	if (live_hash) {
+		st->last_live_hash = *live_hash;
+		st->have_live_hash = true;
+	}
+	st->rung = was_confirmed ? 1 : (st->rung + 1);
+	st->parent_evicted = false;
+	st->evicted_by = NULL;
+	st->evicted_defer_rounds = 0;
+	st->prev_protected_ops = tal_free(st->prev_protected_ops);
+	g_pass_progress = true;
+}
+
+static void spd_on_broadcast_failure(struct justice_state *st,
+				     const char *tip_hash,
+				     const struct sha256 *live_hash)
+{
+	/* Record context on staged tx in case status lookup is UNKNOWN now and
+	 * must be resolved on the next round's reconciliation. */
+	if (st->have_staged_txid) {
+		tal_free(st->staged_tip_hash);
+		st->staged_tip_hash = tip_hash
+			? tal_strdup(g_state_ctx, tip_hash) : NULL;
+		if (live_hash) {
+			st->staged_live_hash = *live_hash;
+			st->have_staged_live_hash = true;
+		}
+		if (spd_reconcile_staged(st) != 0)
+			return;
+	} else {
+		spd_clear_staged(st);
+	}
+
+	/* Definite rejection of an evicted child's recovery broadcast releases
+	 * its hold on the parent's replacement change so other breaches are
+	 * not blocked by a conflicting or unspendable child. */
+	if (st->parent_evicted) {
+		st->parent_evicted = false;
+		st->evicted_by = NULL;
+		st->evicted_defer_rounds = 0;
+	}
+
+	if (!st->have_feeutxo)
+		return;
+	if (!st->have_broadcast_txid) {
+		spd_clear_fee_state(st, NULL, false);
+		return;
+	}
+	switch (rpc_tx_status(tmpctx, st->broadcast_txid)) {
+	case SPD_TX_IN_MEMPOOL:
+	case SPD_TX_UNKNOWN:
+		return;
+	case SPD_TX_CONFIRMED:
+		spd_mark_confirmed(st);
+		return;
+	case SPD_TX_ABSENT: {
+		struct bitcoin_txid old_txid = st->broadcast_txid_bin;
+		spd_abandon_tx(&old_txid);
+		spd_clear_fee_state(st, NULL, true);
+		spd_invalidate_descendants(&old_txid, NULL);
+		return;
+	}
+	}
+}
+
 /* Tri-state of a specific outpoint in the CONFIRMED UTXO set (gettxout with
  * include_mempool=false). */
 enum spd_txout_state {
@@ -638,15 +1945,16 @@ enum spd_txout_state {
  * broadcasting); the literal 'null' (exit 0) means spent/absent -> done for THIS
  * round only, NEVER latched, so a later reorg re-exposing it auto-resumes.  An
  * RPC error (run_cli -> NULL) is UNKNOWN -> conservatively keep defending. */
-static enum spd_txout_state rpc_txout_state(const tal_t *ctx,
-					    const char *txid_hex, u32 vout)
+static enum spd_txout_state rpc_txout_state_ex(const tal_t *ctx,
+					       const char *txid_hex, u32 vout,
+					       bool include_mempool)
 {
 	const char **extra = tal_arr(tmpctx, const char *, 3);
 	char *res, *best;
 
 	extra[0] = txid_hex;
 	extra[1] = tal_fmt(tmpctx, "%u", vout);
-	extra[2] = "false";		/* include_mempool=false: confirmed set only */
+	extra[2] = include_mempool ? "true" : "false";
 	res = run_cli(ctx, "gettxout", extra);
 	if (!res)
 		return SPD_TXOUT_UNKNOWN;
@@ -656,6 +1964,12 @@ static enum spd_txout_state rpc_txout_state(const tal_t *ctx,
 	if (best)
 		return SPD_TXOUT_UNSPENT;
 	return SPD_TXOUT_SPENT;
+}
+
+static enum spd_txout_state rpc_txout_state(const tal_t *ctx,
+					    const char *txid_hex, u32 vout)
+{
+	return rpc_txout_state_ex(ctx, txid_hex, vout, false);
 }
 
 static char *rpc_getbestblockhash(const tal_t *ctx)
@@ -705,7 +2019,7 @@ static char *run_cli_wallet(const tal_t *ctx, const char *method,
 	for (i = 0; extra && i < tal_count(extra); i++)
 		tal_arr_expand(&args, extra[i]);
 	tal_arr_expand(&args, (const char *)NULL);
-	return run_cliv(ctx, args);
+	return g_run_cliv_ex(ctx, args, NULL);
 }
 
 /* Extract the string value following "key":"..." (txid / scriptPubKey / hex). */
@@ -778,16 +2092,6 @@ static char *asset33_to_rpchex(const tal_t *ctx, const u8 asset33[33])
 	return tal_hexstr(ctx, tag, 32);
 }
 
-/* One spendable, confirmed coin of the fee wallet.  Confirmed-only keeps RBF
- * replacements from adding new *unconfirmed* inputs (BIP125). */
-struct fee_coin {
-	u8 asset33[33];			/* 0x01 + id, internal byte order */
-	char *asset_hex;		/* display order, as the RPC shows it */
-	struct bitcoin_outpoint op;
-	u64 value;			/* atoms of asset33 */
-	u8 *spk;
-};
-
 /* The 33-byte version+tag of a display-hex asset id. */
 static bool asset_from_rpchex(const char *hex, u8 asset33[33])
 {
@@ -798,7 +2102,41 @@ static bool asset_from_rpchex(const char *hex, u8 asset33[33])
 	return true;
 }
 
-/* Every spendable, confirmed coin of the fee wallet, in any asset. */
+/* Verify that an external (non-tracked) 0-conf wallet coin comes from a root
+ * mempool transaction (ancestorcount == 1, so no hidden saturated ancestors)
+ * whose descendant count and ancestor/descendant virtual sizes are safely
+ * below the mempool package caps. */
+static bool rpc_external_unconf_ok(const struct bitcoin_txid *txid,
+				   u32 *anc_out, u32 *desc_out,
+				   u64 *anc_vsize_out, u64 *desc_vsize_out)
+{
+	const char **extra = tal_arr(tmpctx, const char *, 1);
+	char *res;
+	long anc, desc, anc_vs, desc_vs;
+
+	extra[0] = fmt_bitcoin_txid(tmpctx, txid);
+	res = run_cli(tmpctx, "getmempoolentry", extra);
+	if (!res)
+		return false;
+	anc = json_find_int(res, "ancestorcount");
+	desc = json_find_int(res, "descendantcount");
+	anc_vs = json_find_int(res, "ancestorsize");
+	desc_vs = json_find_int(res, "descendantsize");
+	if (anc != 1 || desc < 1 || anc_vs < 1 || desc_vs < 1)
+		return false;
+	if ((u32)desc >= SPD_MAX_UNCONF_DESCENDANTS
+	    || (u64)anc_vs >= SPD_MAX_UNCONF_VSIZE
+	    || (u64)desc_vs >= SPD_MAX_UNCONF_VSIZE)
+		return false;
+	*anc_out = (u32)anc;
+	*desc_out = (u32)desc;
+	*anc_vsize_out = (u64)anc_vs;
+	*desc_vsize_out = (u64)desc_vs;
+	return true;
+}
+
+/* Every spendable coin of the fee wallet (confirmed + safe 0-conf change),
+ * in any asset.  include_unsafe=false excludes third-party 0-conf sends. */
 static struct fee_coin *list_fee_coins(const tal_t *ctx)
 {
 	const char **extra = tal_arr(tmpctx, const char *, 4);
@@ -807,7 +2145,7 @@ static struct fee_coin *list_fee_coins(const tal_t *ctx)
 	char *res;
 	size_t i;
 
-	extra[0] = "1";			/* minconf: confirmed only */
+	extra[0] = "0";			/* minconf: confirmed + safe 0-conf */
 	extra[1] = "9999999";		/* maxconf */
 	extra[2] = "[]";		/* addresses */
 	extra[3] = "false";		/* include_unsafe */
@@ -823,17 +2161,29 @@ static struct fee_coin *list_fee_coins(const tal_t *ctx)
 		const jsmntok_t *spk = json_get_member(res, t, "scriptPubKey");
 		const jsmntok_t *asset = json_get_member(res, t, "asset");
 		const jsmntok_t *spendable = json_get_member(res, t, "spendable");
+		const jsmntok_t *safe = json_get_member(res, t, "safe");
+		const jsmntok_t *confs_tok = json_get_member(res, t, "confirmations");
+		const jsmntok_t *anc_tok = json_get_member(res, t, "ancestorcount");
 		const char *obj = json_strdup(tmpctx, res, t);
 		struct fee_coin c;
 		char *hex;
-		u32 n;
-		bool can_spend;
+		u32 n, anc = 0;
+		s64 confs;
+		bool can_spend, is_safe = true;
 
-		if (!txid || !vout || !spk || !asset || !spendable
+		if (!txid || !vout || !spk || !asset || !spendable || !confs_tok
 		    || !json_to_bool(res, spendable, &can_spend) || !can_spend
+		    || !json_to_s64(res, confs_tok, &confs) || confs < 0
 		    || !json_to_u32(res, vout, &n)
 		    || !json_find_btc_sat(obj, "amount", &c.value))
 			continue;
+		if (safe) {
+			if (!json_to_bool(res, safe, &is_safe) || !is_safe)
+				continue;
+		} else if (confs == 0) {
+			/* Require explicit safe=true for 0-conf wallet coins. */
+			continue;
+		}
 		hex = json_strdup(tmpctx, res, txid);
 		if (!bitcoin_txid_from_hex(hex, strlen(hex), &c.op.txid))
 			continue;
@@ -845,6 +2195,19 @@ static struct fee_coin *list_fee_coins(const tal_t *ctx)
 		c.spk = tal_hexdata(coins, hex, strlen(hex));
 		if (!c.spk)
 			continue;
+		c.unconfirmed = (confs == 0);
+		if (c.unconfirmed) {
+			if (anc_tok && json_to_u32(res, anc_tok, &anc) && anc > 0)
+				c.ancestor_count = anc;
+			else
+				c.ancestor_count = UINT32_MAX;
+		} else {
+			c.ancestor_count = 0;
+		}
+		c.external_descendants = 0;
+		c.external_anc_vsize = 0;
+		c.external_desc_vsize = 0;
+		c.owner = NULL;
 		tal_arr_expand(&coins, c);
 	}
 	return coins;
@@ -861,81 +2224,411 @@ static u64 per_kvb(u64 rate)
 	return f ? f : 1;
 }
 
-/* The fee coin of a justice or sweep transaction in @channel_asset33, chosen
- * as a wallet chooses the fee coin of an exit: in the channel's own asset
- * when the node accepts it for fees and the wallet holds it, otherwise in the
- * accepted asset whose largest coin covers the most fees (its value over the
- * fee of a kvB in it), no asset preferred for what it is; ties go to the
- * lower asset id.  The coin is the largest of that asset, and must cover
- * @need of it (a function of the asset's rate).  Returns false, with *why
- * saying so, when the wallet holds no such coin. */
-static bool choose_fee_coin(const tal_t *ctx, const u8 channel_asset33[33],
-			    size_t weight, struct fee_coin *out,
-			    const char **why)
+/* Exact 1-change weight estimate of a justice transaction built from @blobs
+ * (using the actual base tx weight plus P2WPKH fee input + witness + 1 change
+ * output + Elements fee output), avoiding over-rejection of valid coins. */
+static size_t spd_estimate_blobs_weight(struct spd_blob *const *blobs,
+					const u8 asset33[33]);
+
+static struct amount_sat min_fee_in_asset(size_t weight, u64 rate);
+static struct amount_sat target_fee_in_asset(u32 ref_perkw, size_t weight,
+					     u64 rate);
+static struct amount_sat max_fee_in_asset(size_t weight, u64 rate);
+
+/* Usable fee capacity of a coin (value minus rate-converted dust) expressed in
+ * reference atoms via floor conversion, for cross-asset upgrade comparisons. */
+static u64 usable_fee_ref(u64 coin_val, u64 rate)
 {
-	struct fee_coin *coins = list_fee_coins(tmpctx);
+	struct amount_sat dust = dust_in_asset(rate);
+
+	if (rate == 0 || coin_val <= dust.satoshis) /* Raw: dust check */
+		return 0;
+	return fee_to_ref_floor(
+		amount_sat(coin_val - dust.satoshis), /* Raw: usable fee */
+		rate).satoshis; /* Raw: ref atoms */
+}
+
+static bool coin_covers_feerate(const struct fee_coin *c, u32 ref_feerate_perkw,
+				size_t weight, bool allow_coarse_atom,
+				struct amount_sat *need_out)
+{
+	u64 rate = asset_rate(c->asset_hex);
+	struct amount_sat fee, minfee, maxfee;
+
+	*need_out = AMOUNT_SAT(0);
+	if (rate == 0)
+		return false;
+	minfee = min_fee_in_asset(weight, rate);
+	maxfee = max_fee_in_asset(weight, rate);
+	if (amount_sat_less(maxfee, minfee)) {
+		if (!allow_coarse_atom || g_fee_max_perkw < FEERATE_FLOOR)
+			return false;
+		maxfee = minfee;
+	}
+	fee = target_fee_in_asset(ref_feerate_perkw, weight, rate);
+	if (amount_sat_less(fee, minfee))
+		fee = minfee;
+	if (amount_sat_greater(fee, maxfee))
+		fee = maxfee;
+	if (!amount_sat_add(need_out, fee, dust_in_asset(rate)))
+		return false;
+	return c->value >= need_out->satoshis;	/* Raw: an atom count */
+}
+
+/* Pick the best eligible coin from @coins for a given tier:
+ * confirmed vs unconfirmed, and covering @target_perkw + dust.
+ * Unconfirmed selection minimizes ancestor depth first so sibling change
+ * outputs are exhausted before deepening a mempool chain, then applies the
+ * same channel-asset / fee-coverage preference.  When @min_usable_ref > 0
+ * (confirmed-coin upgrades), candidates across ALL assets must offer strictly
+ * more usable reference-atom fee capacity than @min_usable_ref. */
+static const struct fee_coin *
+pick_fee_coin_tier(const struct fee_coin *coins, bool want_unconfirmed,
+		   u32 target_perkw, const u8 channel_asset33[33],
+		   size_t weight, u64 min_usable_ref, bool allow_coarse_atom,
+		   const struct fee_coin **too_small_out,
+		   struct amount_sat *too_small_need)
+{
 	const struct fee_coin *best = NULL, *own = NULL;
 	u64 best_cover = 0;
-	struct amount_sat need;
+	u32 min_depth = UINT32_MAX;
 
-	/* The largest coin of each accepted asset. */
+	if (want_unconfirmed) {
+		for (size_t i = 0; i < tal_count(coins); i++) {
+			const struct fee_coin *c = &coins[i];
+			struct amount_sat need;
+			u64 rate = asset_rate(c->asset_hex);
+
+			if (!c->unconfirmed || rate == 0)
+				continue;
+			if (c->ancestor_count >= SPD_MAX_UNCONF_ANCESTORS)
+				continue;
+			if (min_usable_ref > 0
+			    && usable_fee_ref(c->value, rate) <= min_usable_ref)
+				continue;
+			if (!coin_covers_feerate(c, target_perkw, weight,
+						 allow_coarse_atom, &need))
+				continue;
+			if (c->ancestor_count < min_depth)
+				min_depth = c->ancestor_count;
+		}
+	}
+
 	for (size_t i = 0; i < tal_count(coins); i++) {
 		const struct fee_coin *c = &coins[i];
-		bool largest = true;
+		struct amount_sat need;
+		u64 rate = asset_rate(c->asset_hex);
 
-		if (asset_rate(c->asset_hex) == 0)
+		if (rate == 0 || c->unconfirmed != want_unconfirmed)
 			continue;
-		for (size_t j = 0; j < tal_count(coins); j++)
-			if (j != i
-			    && memcmp(coins[j].asset33, c->asset33, 33) == 0
-			    && (coins[j].value > c->value
-				|| (coins[j].value == c->value && j < i)))
-				largest = false;
-		if (!largest)
+		if (want_unconfirmed && c->ancestor_count >= SPD_MAX_UNCONF_ANCESTORS)
 			continue;
-		if (memcmp(c->asset33, channel_asset33, 33) == 0)
-			own = c;
+		if (min_usable_ref > 0
+		    && usable_fee_ref(c->value, rate) <= min_usable_ref)
+			continue;
+		if (!coin_covers_feerate(c, target_perkw, weight,
+					 allow_coarse_atom, &need)) {
+			if (too_small_out && target_perkw == g_fee_base_perkw
+			    && !amount_sat_is_zero(need)
+			    && (!*too_small_out
+				|| c->value > (*too_small_out)->value)) {
+				*too_small_out = c;
+				*too_small_need = need;
+			}
+			continue;
+		}
+		if (want_unconfirmed && c->ancestor_count != min_depth)
+			continue;
+
+		if (memcmp(c->asset33, channel_asset33, 33) == 0) {
+			if (!own || c->value > own->value)
+				own = c;
+		}
 		{
-			u64 cover = c->value / per_kvb(asset_rate(c->asset_hex));
+			u64 cover = c->value / per_kvb(rate);
+
 			if (!best || cover > best_cover
 			    || (cover == best_cover
-				&& memcmp(c->asset33, best->asset33, 33) < 0)) {
+				&& memcmp(c->asset33, best->asset33, 33) < 0)
+			    || (cover == best_cover
+				&& memcmp(c->asset33, best->asset33, 33) == 0
+				&& c->value > best->value)) {
 				best = c;
 				best_cover = cover;
 			}
 		}
 	}
-	if (own)
-		best = own;
-	if (!best) {
-		char *held = tal_strdup(tmpctx, "");
+	return own ? own : best;
+}
 
-		for (size_t i = 0; i < tal_count(coins); i++)
-			tal_append_fmt(&held, "%s%"PRIu64" atoms of %s",
-				       i ? ", " : "", coins[i].value,
-				       coins[i].asset_hex);
-		*why = tal_fmt(ctx, "the fee wallet holds no coin in an asset "
-			       "this node accepts for fees%s (it holds: %s)",
-			       asset_rate(asset33_to_rpchex(tmpctx, channel_asset33)) == 0
-			       ? ", nor is the channel asset accepted" : "",
-			       tal_count(coins) ? held : "nothing");
+/* The fee coin of a justice, sweep, or symmetric transaction in
+ * @channel_asset33: excludes any outpoint reserved by another active
+ * transaction in g_states.  Selection tiers prefer coins that can escalate all
+ * the way to g_fee_max_perkw (confirmed first, then unconfirmed change) before
+ * falling back to smaller coins covering only g_fee_base_perkw (confirmed,
+ * then unconfirmed), so a tiny confirmed coin cannot trap a breach when ample
+ * unconfirmed change is available.  When @confirmed_only is true (replacement
+ * coin switches), unconfirmed candidates are excluded to obey BIP125 rule 2. */
+static bool choose_fee_coin(const tal_t *ctx, const u8 channel_asset33[33],
+			    size_t weight, const struct justice_state *self,
+			    bool confirmed_only, u64 min_usable_ref,
+			    struct fee_coin *out, bool *want_split,
+			    const char **why)
+{
+	struct fee_coin *wallet_coins = list_fee_coins(tmpctx);
+	struct fee_coin *cands = tal_arr(tmpctx, struct fee_coin, 0);
+	const struct fee_coin *chosen = NULL, *too_small = NULL;
+	struct amount_sat too_small_need = AMOUNT_SAT(0);
+	size_t reserved_accepted = 0, package_limited = 0, evicted_reserved = 0;
+	u64 cand_vsize = (u64)((weight + 3) / 4);
+
+	/* Wallet coins: skip outpoints reserved by another state, and skip any
+	 * unconfirmed output of a transaction already tracked in g_states so
+	 * tracked outputs are always governed by the package-limit loop below. */
+	for (size_t i = 0; i < tal_count(wallet_coins); i++) {
+		struct fee_coin c = wallet_coins[i];
+
+		if (spd_outpoint_reserved_by_other(&c.op, self)) {
+			if (asset_rate(c.asset_hex) > 0)
+				reserved_accepted++;
+			continue;
+		}
+		if (c.unconfirmed) {
+			u32 anc = 0, desc = 0;
+			u64 anc_vs = 0, desc_vs = 0;
+
+			if (confirmed_only)
+				continue;
+			if (spd_txid_is_tracked(&c.op.txid))
+				continue;
+			if (asset_rate(c.asset_hex) == 0) {
+				tal_arr_expand(&cands, c);
+				continue;
+			}
+			if (!rpc_external_unconf_ok(&c.op.txid, &anc, &desc,
+						    &anc_vs, &desc_vs)
+			    || anc_vs + cand_vsize > SPD_MAX_UNCONF_VSIZE
+			    || desc_vs + cand_vsize > SPD_MAX_UNCONF_VSIZE) {
+				package_limited++;
+				continue;
+			}
+			c.ancestor_count = anc;
+			c.external_descendants = desc;
+			c.external_anc_vsize = anc_vs;
+			c.external_desc_vsize = desc_vs;
+		}
+		tal_arr_expand(&cands, c);
+	}
+
+	/* Tracked unconfirmed change outputs from our own active broadcasts
+	 * (including any archived confirmed tx restored to mempool by reorg). */
+	if (!confirmed_only) {
+		size_t ns = tal_count(g_states);
+		size_t na = tal_count(g_confirmed_archive);
+
+		for (size_t idx = 0; idx < ns + na; idx++) {
+			const struct justice_state *s = idx < ns
+				? g_states[idx] : g_confirmed_archive[idx - ns];
+			const struct justice_state *root;
+			u32 depth;
+			size_t sub_count = 0, pkg_desc = 0;
+			u64 sub_vsize = 0, anc_vsize = 0, pkg_desc_vsize = 0;
+
+			if (s == self || !s->have_feeutxo || s->confirmed
+			    || !s->have_broadcast_txid || !s->changes)
+				continue;
+			if (spd_is_descendant_of(s, self))
+				continue;
+			depth = s->feeutxo_depth + 1;
+			root = spd_root_of(s);
+			/* Hold a replaced ancestor's entire subtree change
+			 * outputs for its evicted descendants without blocking
+			 * unrelated coins. */
+			{
+				bool held = false;
+				const struct justice_state *anc = s;
+
+				for (size_t step = 0; anc && step <= ns + na; step++) {
+					if (spd_parent_held_for_evicted(anc, self)) {
+						held = true;
+						break;
+					}
+					anc = spd_find_parent_state(anc);
+				}
+				if (held) {
+					evicted_reserved++;
+					continue;
+				}
+			}
+			spd_subtree_stats(root, &sub_count, &sub_vsize);
+			anc_vsize = spd_ancestors_vsize(s);
+			if (root->external_base_depth > 0) {
+				u32 live_anc = 0, live_desc = 0;
+				u64 live_anc_vs = 0, live_desc_vs = 0;
+				enum spd_tx_status ext_st = rpc_tx_status(
+					tmpctx,
+					fmt_bitcoin_txid(tmpctx,
+							 &root->feeutxo.txid));
+
+				if (ext_st == SPD_TX_CONFIRMED) {
+					pkg_desc = sub_count;
+					pkg_desc_vsize = sub_vsize;
+					if (anc_vsize >= root->external_base_anc_vsize)
+						anc_vsize -= root->external_base_anc_vsize;
+				} else if (ext_st == SPD_TX_IN_MEMPOOL
+					   && rpc_external_unconf_ok(
+						   &root->feeutxo.txid,
+						   &live_anc, &live_desc,
+						   &live_anc_vs, &live_desc_vs)) {
+					/* live_desc/live_desc_vs already include
+					 * accepted tracked descendants of the
+					 * external root; take the max with
+					 * local accounting. */
+					size_t local_desc = root->external_base_descendants
+						+ sub_count;
+					u64 local_desc_vs = root->external_base_desc_vsize
+						+ sub_vsize;
+					pkg_desc = live_desc > local_desc
+						? live_desc : local_desc;
+					pkg_desc_vsize = live_desc_vs > local_desc_vs
+						? live_desc_vs : local_desc_vs;
+				} else {
+					pkg_desc = SPD_MAX_UNCONF_DESCENDANTS;
+					pkg_desc_vsize = SPD_MAX_UNCONF_VSIZE;
+				}
+			} else {
+				pkg_desc = sub_count;
+				pkg_desc_vsize = sub_vsize;
+			}
+			if (depth >= SPD_MAX_UNCONF_ANCESTORS
+			    || pkg_desc >= SPD_MAX_UNCONF_DESCENDANTS
+			    || anc_vsize + cand_vsize > SPD_MAX_UNCONF_VSIZE
+			    || pkg_desc_vsize + cand_vsize > SPD_MAX_UNCONF_VSIZE) {
+				if (asset_rate(s->fee_asset_hex) > 0)
+					package_limited++;
+				continue;
+			}
+			for (size_t k = 0; k < tal_count(s->changes); k++) {
+				const struct pending_change *pc = &s->changes[k];
+				struct fee_coin fc;
+
+				if (spd_outpoint_reserved_by_other(&pc->op, self)) {
+					if (asset_rate(pc->asset_hex) > 0)
+						reserved_accepted++;
+					continue;
+				}
+				/* Skip change outpoints already spent in the
+				 * mempool by an external wallet transaction. */
+				if (rpc_txout_state_ex(
+					    tmpctx,
+					    fmt_bitcoin_txid(tmpctx, &pc->op.txid),
+					    pc->op.n, true) == SPD_TXOUT_SPENT) {
+					if (asset_rate(pc->asset_hex) > 0)
+						reserved_accepted++;
+					continue;
+				}
+				memcpy(fc.asset33, pc->asset33, 33);
+				fc.asset_hex = pc->asset_hex;
+				fc.op = pc->op;
+				fc.value = pc->value;
+				fc.spk = pc->spk;
+				fc.unconfirmed = true;
+				fc.ancestor_count = depth;
+				fc.external_descendants = 0;
+				fc.external_anc_vsize = 0;
+				fc.external_desc_vsize = 0;
+				fc.owner = s;
+				tal_arr_expand(&cands, fc);
+			}
+		}
+	}
+
+	/* Tier 1: confirmed coin covering full escalation ceiling. */
+	chosen = pick_fee_coin_tier(cands, false, g_fee_max_perkw,
+				    channel_asset33, weight,
+				    min_usable_ref, false, NULL, NULL);
+	/* Tier 2: unconfirmed change covering full escalation ceiling. */
+	if (!chosen && !confirmed_only)
+		chosen = pick_fee_coin_tier(cands, true, g_fee_max_perkw,
+					    channel_asset33, weight,
+					    min_usable_ref, false, NULL, NULL);
+	/* Tier 3: confirmed coin covering at least base feerate + dust. */
+	if (!chosen)
+		chosen = pick_fee_coin_tier(cands, false, g_fee_base_perkw,
+					    channel_asset33, weight,
+					    min_usable_ref, false,
+					    &too_small, &too_small_need);
+	/* Tier 4: unconfirmed change covering at least base feerate + dust. */
+	if (!chosen && !confirmed_only)
+		chosen = pick_fee_coin_tier(cands, true, g_fee_base_perkw,
+					    channel_asset33, weight,
+					    min_usable_ref, false,
+					    &too_small, &too_small_need);
+	/* Tier 5 & 6 (last resort for first broadcasts): high-value asset
+	 * where a single indivisible atom exceeds --fee-max-perkw, so the
+	 * tower still defends when no finer-grained accepted asset is held. */
+	if (!chosen && !confirmed_only && g_fee_max_perkw >= FEERATE_FLOOR)
+		chosen = pick_fee_coin_tier(cands, false, g_fee_base_perkw,
+					    channel_asset33, weight,
+					    min_usable_ref, true,
+					    &too_small, &too_small_need);
+	if (!chosen && !confirmed_only && g_fee_max_perkw >= FEERATE_FLOOR)
+		chosen = pick_fee_coin_tier(cands, true, g_fee_base_perkw,
+					    channel_asset33, weight,
+					    min_usable_ref, true,
+					    &too_small, &too_small_need);
+
+	if (!chosen) {
+		if (evicted_reserved > 0)
+			g_deferred_unfunded = true;
+		if (too_small) {
+			*why = tal_fmt(ctx, "the fee wallet's largest coin of "
+				       "asset %s (%"PRIu64" atoms) does not "
+				       "cover %s of fee and change",
+				       too_small->asset_hex, too_small->value,
+				       fmt_amount_sat(tmpctx, too_small_need));
+		} else if (package_limited > 0) {
+			*why = tal_fmt(ctx, "unconfirmed fee-change chain "
+				       "reached the mempool ancestor/descendant "
+				       "limit; waiting for confirmation");
+		} else if (reserved_accepted > 0) {
+			*why = tal_fmt(ctx, "every coin in an accepted fee "
+				       "asset is currently reserved by another "
+				       "unconfirmed transaction");
+		} else {
+			char *held = tal_strdup(tmpctx, "");
+
+			for (size_t i = 0; i < tal_count(wallet_coins); i++)
+				tal_append_fmt(&held, "%s%"PRIu64" atoms of %s",
+					       i ? ", " : "",
+					       wallet_coins[i].value,
+					       wallet_coins[i].asset_hex);
+			*why = tal_fmt(ctx, "the fee wallet holds no coin in an "
+				       "asset this node accepts for fees%s "
+				       "(it holds: %s)",
+				       asset_rate(asset33_to_rpchex(tmpctx,
+						  channel_asset33)) == 0
+				       ? ", nor is the channel asset accepted" : "",
+				       tal_count(wallet_coins) ? held : "nothing");
+		}
 		return false;
 	}
-	if (!amount_sat_add(&need,
-			    amount_tx_fee(feerate_in_asset(g_fee_base_perkw,
-							   asset_rate(best->asset_hex)),
-					  weight),
-			    SPD_DUST_SAT)
-	    || best->value < need.satoshis) {	/* Raw: an atom count */
-		*why = tal_fmt(ctx, "the fee wallet's largest coin of asset %s "
-			       "(%"PRIu64" atoms) does not cover %s of fee and "
-			       "change", best->asset_hex, best->value,
-			       fmt_amount_sat(tmpctx, need));
-		return false;
+
+	if (want_split) {
+		size_t free_conf_in_asset = 0;
+
+		for (size_t i = 0; i < tal_count(cands); i++) {
+			if (!cands[i].unconfirmed
+			    && memcmp(cands[i].asset33, chosen->asset33, 33) == 0)
+				free_conf_in_asset++;
+		}
+		*want_split = chosen->unconfirmed
+			|| free_conf_in_asset < SPD_CHANGE_SPLIT_MAX;
 	}
-	*out = *best;
-	out->asset_hex = tal_strdup(ctx, best->asset_hex);
-	out->spk = tal_dup_talarr(ctx, u8, best->spk);
+
+	*out = *chosen;
+	out->asset_hex = tal_strdup(ctx, chosen->asset_hex);
+	out->spk = tal_dup_talarr(ctx, u8, chosen->spk);
 	return true;
 }
 
@@ -1039,6 +2732,503 @@ static u64 asset_rate(const char *asset_hex)
 	return 0;
 }
 
+/* Relay-floor fee in asset atoms: at least Core's 1000 sat/kvB (1 sat/vB) and
+ * floor(FEERATE_FLOOR * weight / 1000) in reference atoms, rounded up once to
+ * asset atoms so it never exceeds max_fee_in_asset at par when
+ * g_fee_max_perkw == FEERATE_FLOOR. */
+static struct amount_sat min_fee_in_asset(size_t weight, u64 rate)
+{
+	u64 vsize = (weight + 3) / 4;
+	u64 floor_ref = (u64)FEERATE_FLOOR * weight / 1000;
+	struct amount_sat ref;
+
+	if (floor_ref < vsize)
+		floor_ref = vsize;
+	ref = amount_sat(floor_ref);
+	if (rate == 0 || rate == EXCHANGE_RATE_SCALE)
+		return ref;
+	return amount_sat_in_asset(ref, rate);
+}
+
+/* Exact reference-denominated target fee converted to asset atoms with a single
+ * upward rounding step (avoiding double ceiling across feerate_in_asset +
+ * amount_tx_fee). */
+static struct amount_sat target_fee_in_asset(u32 ref_perkw, size_t weight,
+					     u64 rate)
+{
+	struct amount_sat ref_fee = amount_tx_fee(ref_perkw, weight);
+
+	if (rate == 0 || rate == EXCHANGE_RATE_SCALE)
+		return ref_fee;
+	return amount_sat_in_asset(ref_fee, rate);
+}
+
+/* Exact reference-denominated ceiling converted to asset atoms with downward
+ * rounding so an exchange-rate conversion never exceeds --fee-max-perkw. */
+static struct amount_sat max_fee_in_asset(size_t weight, u64 rate)
+{
+	u64 max_ref = (u64)g_fee_max_perkw * weight / 1000;
+
+	if (rate == 0 || rate == EXCHANGE_RATE_SCALE)
+		return amount_sat(max_ref);
+	return amount_sat(u64_mul_add_div(max_ref, EXCHANGE_RATE_SCALE, 0, rate));
+}
+
+/* Minimum fee (in atoms of asset at @rate) whose integer CFeeRate
+ * ((floor(atoms * rate / 1e8) * 1000) / new_vsize) strictly exceeds
+ * the replaced tx's CFeeRate ((prev_ref * 1000) / prev_vsize), with a
+ * +1 vB margin on new_vsize for ECDSA DER signature length jitter. */
+static bool min_strict_feerate_fee(struct amount_sat prev_ref, size_t prev_w,
+				   size_t new_w, u64 rate,
+				   struct amount_sat *out)
+{
+	size_t prev_vs, new_vs;
+	u64 old_per_kvb, needed_ref;
+	struct amount_sat atoms;
+
+	if (prev_w == 0 || rate == 0) {
+		*out = AMOUNT_SAT(0);
+		return true;
+	}
+	prev_vs = prev_w >= 4 ? (prev_w / 4) : 1;
+	new_vs = (new_w + 3) / 4 + 1;
+	old_per_kvb = u64_mul_add_div(prev_ref.satoshis, /* Raw: CFeeRate */
+				      1000, 0, prev_vs);
+	if (old_per_kvb == UINT64_MAX)
+		return false;
+	needed_ref = u64_mul_add_div(old_per_kvb + 1, new_vs, 999, 1000);
+	if (needed_ref == UINT64_MAX)
+		return false;
+	atoms = amount_sat_in_asset(amount_sat(needed_ref), rate);
+	/* Ensure floor ConvertAmountToValue((atoms * rate) / 1e8) >= needed_ref. */
+	if (fee_to_ref_floor(atoms, rate).satoshis < needed_ref) { /* Raw: check */
+		if (!amount_sat_add(&atoms, atoms, AMOUNT_SAT(1)))
+			return false;
+	}
+	*out = atoms;
+	return true;
+}
+
+/* Append the tower's staged fee input, 1..SPD_CHANGE_SPLIT_MAX change outputs,
+ * and (on Elements) the explicit fee output to @tx.  Enforces:
+ *  - relay floor (never builds a tx below FEERATE_FLOOR),
+ *  - --fee-max-perkw ceiling (never exceeds g_fee_max_perkw, even on RBF or
+ *    under non-par exchange rates),
+ *  - BIP125 Rules 3/4 + PaysMoreThanConflicts feerate rule against existing tx
+ *    and tracked descendants (converting via reference atoms across assets),
+ *  - descendant re-funding guarantee (never evicts live children unless the
+ *    replacement change can re-fund every evicted child),
+ *  - non-fragmenting change splitting (only splits when each piece covers
+ *    MAX_STANDARD_TX_WEIGHT up to g_fee_max_perkw).
+ * Sets *coin_too_small when the staged coin lacks value (so callers may try
+ * upgrading to a larger confirmed coin). */
+static bool spd_attach_fee_outputs(struct bitcoin_tx *tx,
+				   struct justice_state *st,
+				   u32 feerate_perkw, u64 rate,
+				   bool *coin_too_small)
+{
+	u64 uval = st->staged_feeutxo_val;
+	struct amount_sat dust = dust_in_asset(rate);
+	struct amount_sat feeamt, minfee, maxfee, max_fr_fee, fee_cap, changeamt;
+	struct amount_sat self_prev_fee = AMOUNT_SAT(0);
+	struct amount_sat self_prev_ref = AMOUNT_SAT(0);
+	struct amount_sat evicted_fees = AMOUNT_SAT(0);
+	struct amount_sat desc_refund_fees = AMOUNT_SAT(0);
+	struct amount_sat max_child_need = AMOUNT_SAT(0);
+	struct amount_sat min_split_sat, reserve_fee, typical_fee;
+	size_t desc_count = 0;
+	size_t max_splits, num_change = 1;
+	size_t base_w, out_wu, fee_out_wu, spk_len, weight, reserve_w;
+	int change_idx[SPD_CHANGE_SPLIT_MAX];
+	int fee_idx = -1;
+	bool replacing = spd_is_replacing(st);
+	u64 each, rem;
+
+	if (coin_too_small)
+		*coin_too_small = false;
+	st->staged_changes = tal_free(st->staged_changes);
+	st->staged_fee = AMOUNT_SAT(0);
+	st->staged_fee_ref = AMOUNT_SAT(0);
+	st->staged_tx_weight = 0;
+	st->have_staged_txid = false;
+
+	if (!amount_sat_sub(&maxfee, amount_sat(uval), dust)) {
+		if (coin_too_small)
+			*coin_too_small = true;
+		return false;
+	}
+
+	if (replacing) {
+		struct amount_sat desc_fees;
+
+		self_prev_ref = live_fee_ref(st->fee_paid, st->fee_paid_ref,
+					     st->fee_asset_hex);
+		if (memcmp(st->fee_asset33, st->staged_fee_asset33, 33) == 0) {
+			self_prev_fee = st->fee_paid;
+		} else {
+			self_prev_fee = amount_sat_in_asset(self_prev_ref, rate);
+			if (amount_sat_less(fee_to_ref_floor(self_prev_fee, rate),
+					    self_prev_ref)) {
+				if (!amount_sat_add(&self_prev_fee,
+						    self_prev_fee,
+						    AMOUNT_SAT(1)))
+					return false;
+			}
+		}
+		if (!spd_descendant_info(st, st->staged_fee_asset33, rate,
+					 &desc_count, &desc_fees,
+					 &desc_refund_fees, &max_child_need))
+			return false;
+		if (!amount_sat_add(&evicted_fees, self_prev_fee, desc_fees))
+			return false;
+	}
+
+	bitcoin_tx_set_output_asset(tx, st->staged_fee_asset33);
+	bitcoin_tx_add_input(tx, &st->staged_feeutxo, SPD_RBF_SEQUENCE, NULL,
+			     amount_sat(uval), st->staged_feeutxo_spk, NULL);
+
+	/* Weight before adding change + explicit fee outputs, incl. p2wpkh
+	 * witness (~108wu). */
+	base_w = bitcoin_tx_weight(tx) + 108;
+	spk_len = tal_bytelen(st->staged_feeutxo_spk);
+	out_wu = ((chainparams->is_elements ? 43 : 8)
+		  + (spk_len < 253 ? 1 : 3) + spk_len) * 4;
+	fee_out_wu = chainparams->is_elements ? 44 * 4 : 0;
+
+	if (!st->staged_split_change)
+		max_splits = 1;
+	else if (st->staged_feeutxo_unconfirmed)
+		max_splits = SPD_UNCONF_SPLIT_MAX;
+	else
+		max_splits = SPD_CHANGE_SPLIT_MAX;
+
+	/* Require each split output to cover MAX_STANDARD_TX_WEIGHT (400,000 wu)
+	 * all the way to g_fee_max_perkw plus dust so splitting can never
+	 * fragment a coin below what any standard simultaneous breach needs. */
+	reserve_w = base_w + out_wu + fee_out_wu;
+	if (reserve_w < SPD_SPLIT_RESERVE_WEIGHT)
+		reserve_w = SPD_SPLIT_RESERVE_WEIGHT;
+	reserve_fee = target_fee_in_asset(g_fee_max_perkw > FEERATE_FLOOR
+					  ? g_fee_max_perkw : FEERATE_FLOOR,
+					  reserve_w, rate);
+	typical_fee = target_fee_in_asset(feerate_perkw > FEERATE_FLOOR
+					  ? feerate_perkw : FEERATE_FLOOR,
+					  2000, rate);
+	if (!amount_sat_add(&min_split_sat, reserve_fee, dust)) {
+		max_splits = 1;
+		min_split_sat = dust;
+	} else {
+		struct amount_sat four_typ, dust_floor;
+
+		if (amount_sat_mul(&four_typ, typical_fee, 4)
+		    && amount_sat_add(&four_typ, four_typ, dust)
+		    && amount_sat_greater(four_typ, min_split_sat))
+			min_split_sat = four_typ;
+		if (amount_sat_mul(&dust_floor, dust, 4)
+		    && amount_sat_greater(dust_floor, min_split_sat))
+			min_split_sat = dust_floor;
+		if (desc_count > 0 && amount_sat_greater(max_child_need, min_split_sat))
+			min_split_sat = max_child_need;
+	}
+
+	for (size_t k = max_splits; k > 1; k--) {
+		size_t est_w = base_w + k * out_wu + fee_out_wu;
+		struct amount_sat est_fee = target_fee_in_asset(feerate_perkw,
+								est_w, rate);
+		struct amount_sat est_min = min_fee_in_asset(est_w, rate);
+		struct amount_sat est_max_fr = max_fee_in_asset(est_w, rate);
+		struct amount_sat est_cap, est_change;
+
+		/* Never let change splitting push a standard tx over
+		 * MAX_STANDARD_TX_WEIGHT. */
+		if (est_w > SPD_SPLIT_RESERVE_WEIGHT)
+			continue;
+		if (amount_sat_less(est_max_fr, est_min))
+			continue;
+		if (amount_sat_less(est_fee, est_min))
+			est_fee = est_min;
+		est_cap = amount_sat_less(est_max_fr, maxfee)
+			? est_max_fr : maxfee;
+		if (replacing) {
+			struct amount_sat inc, rbf_min, fr_min;
+
+			if (!amount_sat_add(&inc, est_min, AMOUNT_SAT(1))
+			    || !amount_sat_add(&rbf_min, evicted_fees, inc)
+			    || !min_strict_feerate_fee(self_prev_ref,
+						       st->last_tx_weight,
+						       est_w, rate, &fr_min))
+				continue;
+			if (amount_sat_greater(fr_min, rbf_min))
+				rbf_min = fr_min;
+			if (amount_sat_greater(rbf_min, est_fee))
+				est_fee = rbf_min;
+		}
+		if (amount_sat_greater(est_fee, est_cap))
+			continue;
+		if (!amount_sat_sub(&est_change, amount_sat(uval), est_fee))
+			continue;
+		if (desc_count > 0) {
+			struct amount_sat need_all, k_dust;
+
+			if (!amount_sat_mul(&k_dust, dust, k)
+			    || !amount_sat_add(&need_all, desc_refund_fees,
+					       k_dust)
+			    || amount_sat_less(est_change, need_all))
+				continue;
+		}
+		if (est_change.satoshis / k /* Raw: split comparison */
+		    >= min_split_sat.satoshis) { /* Raw: split comparison */
+			num_change = k;
+			break;
+		}
+	}
+
+	for (size_t j = 0; j < num_change; j++)
+		change_idx[j] = bitcoin_tx_add_output(tx, st->staged_feeutxo_spk,
+						      NULL, amount_sat(0));
+	if (chainparams->is_elements)
+		fee_idx = bitcoin_tx_add_output(tx, NULL, NULL, AMOUNT_SAT(0));
+
+	/* Exact weight incl. the p2wpkh fee-input witness (~108wu). */
+	weight = bitcoin_tx_weight(tx) + 108;
+	feeamt = target_fee_in_asset(feerate_perkw, weight, rate);
+	minfee = min_fee_in_asset(weight, rate);
+	max_fr_fee = max_fee_in_asset(weight, rate);
+	if (g_fee_max_perkw < FEERATE_FLOOR) {
+		fprintf(stderr, "speculad: %s: --fee-max-perkw (%u) is below "
+			"relay floor (%u) in asset %s\n", st->key,
+			g_fee_max_perkw, FEERATE_FLOOR,
+			st->staged_fee_asset_hex);
+		return false;
+	}
+	if (amount_sat_less(max_fr_fee, minfee)) {
+		/* For a first broadcast in a high-value asset whose indivisible
+		 * atom exceeds --fee-max-perkw, allow the minimum valid relay
+		 * atom count so the tower still defends rather than leaving a
+		 * breach unprotected; keep the strict ceiling for replacements. */
+		if (replacing) {
+			fprintf(stderr, "speculad: %s: --fee-max-perkw (%u) is "
+				"below relay floor (%u) in asset %s\n", st->key,
+				g_fee_max_perkw, FEERATE_FLOOR,
+				st->staged_fee_asset_hex);
+			return false;
+		}
+		max_fr_fee = minfee;
+	}
+	if (amount_sat_less(feeamt, minfee))
+		feeamt = minfee;
+	if (amount_sat_less(maxfee, minfee)) {
+		if (coin_too_small)
+			*coin_too_small = true;
+		return false;
+	}
+	fee_cap = amount_sat_less(max_fr_fee, maxfee) ? max_fr_fee : maxfee;
+
+	if (replacing) {
+		struct amount_sat inc, rbf_min, fr_min;
+
+		if (!amount_sat_add(&inc, minfee, AMOUNT_SAT(1))
+		    || !amount_sat_add(&rbf_min, evicted_fees, inc)
+		    || !min_strict_feerate_fee(self_prev_ref,
+					       st->last_tx_weight,
+					       weight, rate, &fr_min))
+			return false;
+		if (amount_sat_greater(fr_min, rbf_min))
+			rbf_min = fr_min;
+		/* Enforce --fee-max-perkw ceiling strictly. */
+		if (amount_sat_greater(rbf_min, max_fr_fee)) {
+			fprintf(stderr, "speculad: %s: replacement fee %s "
+				"would exceed --fee-max-perkw (%u); keeping "
+				"current mempool transaction %s\n",
+				st->key, fmt_amount_sat(tmpctx, rbf_min),
+				g_fee_max_perkw, st->broadcast_txid);
+			return false;
+		}
+		if (amount_sat_greater(rbf_min, maxfee)) {
+			if (coin_too_small)
+				*coin_too_small = true;
+			return false;
+		}
+		if (amount_sat_greater(rbf_min, feeamt))
+			feeamt = rbf_min;
+	}
+	if (amount_sat_greater(feeamt, fee_cap)) {
+		if (amount_sat_greater(feeamt, maxfee) && coin_too_small)
+			*coin_too_small = true;
+		feeamt = fee_cap;
+	}
+	if (amount_sat_less(feeamt, minfee)) {
+		if (coin_too_small)
+			*coin_too_small = true;
+		return false;
+	}
+	if (replacing && amount_sat_less_eq(feeamt, evicted_fees)) {
+		if (amount_sat_greater(evicted_fees, maxfee) && coin_too_small)
+			*coin_too_small = true;
+		return false;
+	}
+	if (!amount_sat_sub(&changeamt, amount_sat(uval), feeamt)) {
+		if (coin_too_small)
+			*coin_too_small = true;
+		return false;
+	}
+
+	/* Never replace a parent tx if the remaining change would be too small
+	 * to re-fund every evicted chained descendant at its current urgency! */
+	if (replacing && desc_count > 0) {
+		struct amount_sat min_desc_change;
+		u64 largest_out = changeamt.satoshis / num_change /* Raw: split */
+			+ changeamt.satoshis % num_change; /* Raw: split */
+
+		if (!amount_sat_add(&min_desc_change, desc_refund_fees, dust)
+		    || amount_sat_less(changeamt, min_desc_change)
+		    || largest_out < max_child_need.satoshis) { /* Raw: check */
+			if (coin_too_small)
+				*coin_too_small = true;
+			fprintf(stderr, "speculad: %s: skipping parent RBF "
+				"because remaining change %s cannot re-fund "
+				"%zu chained descendant(s)\n",
+				st->key, fmt_amount_sat(tmpctx, changeamt),
+				desc_count);
+			return false;
+		}
+	}
+
+	each = changeamt.satoshis / num_change;	/* Raw: exact split */
+	rem = changeamt.satoshis % num_change;	/* Raw: exact split */
+	if (each < dust.satoshis) {		/* Raw: dust check */
+		if (coin_too_small)
+			*coin_too_small = true;
+		return false;
+	}
+
+	st->staged_changes = tal_arr(g_state_ctx, struct pending_change,
+				     num_change);
+	for (size_t j = 0; j < num_change; j++) {
+		u64 out_val = each + (j == 0 ? rem : 0);
+
+		bitcoin_tx_output_set_amount(tx, change_idx[j],
+					     amount_sat(out_val));
+		memset(&st->staged_changes[j].op, 0,
+		       sizeof(st->staged_changes[j].op));
+		st->staged_changes[j].op.n = (u32)change_idx[j];
+		st->staged_changes[j].value = out_val;
+		st->staged_changes[j].spk = tal_dup_talarr(st->staged_changes,
+							   u8,
+							   st->staged_feeutxo_spk);
+		memcpy(st->staged_changes[j].asset33, st->staged_fee_asset33, 33);
+		st->staged_changes[j].asset_hex
+			= tal_strdup(st->staged_changes,
+				     st->staged_fee_asset_hex);
+	}
+	if (fee_idx >= 0)
+		bitcoin_tx_output_set_amount(tx, fee_idx, feeamt);
+	st->staged_fee = feeamt;
+	st->staged_fee_ref = fee_to_ref_floor(feeamt, rate);
+	st->staged_tx_weight = weight;
+	return true;
+}
+
+/* Stage the fee coin for a fresh or RBF transaction without mutating live
+ * reservation state until sendrawtransaction succeeds. */
+static bool spd_prepare_coin(struct justice_state *st,
+			     const u8 channel_asset33[33], size_t est_weight,
+			     const char *what_desc, bool *upgraded_out)
+{
+	*upgraded_out = false;
+
+	/* Never overwrite an unresolved ambiguous broadcast before we know
+	 * whether the node accepted it. */
+	if (st->have_staged_txid) {
+		if (spd_reconcile_staged(st) < 0)
+			return false;
+	}
+
+	/* If a previously confirmed tx was reorged back into the mempool,
+	 * restore its state before choosing a coin. */
+	if (st->confirmed) {
+		spd_reconcile_one(st, true);
+		spd_rebuild_active_depths();
+	}
+
+	if (st->have_feeutxo && asset_rate(st->fee_asset_hex) == 0) {
+		fprintf(stderr, "speculad: %s: fee asset %s is no longer "
+			"accepted for fees by this node; selecting replacement "
+			"coin\n", st->key, st->fee_asset_hex);
+		if (st->have_broadcast_txid) {
+			enum spd_tx_status status
+				= rpc_tx_status(tmpctx, st->broadcast_txid);
+
+			if (status == SPD_TX_CONFIRMED) {
+				spd_mark_confirmed(st);
+				return false;
+			}
+			if (status == SPD_TX_ABSENT) {
+				struct bitcoin_txid old_txid
+					= st->broadcast_txid_bin;
+				spd_abandon_tx(&old_txid);
+				spd_clear_fee_state(st, NULL, false);
+				spd_invalidate_descendants(&old_txid, NULL);
+			} else {
+				/* Keep the live mempool package intact while
+				 * staging a confirmed replacement coin in an
+				 * accepted asset (BIP125 rule 2). */
+				struct fee_coin coin;
+				bool want_split = false;
+				const char *why;
+
+				if (!choose_fee_coin(tmpctx, channel_asset33,
+						     est_weight, st, true, 0,
+						     &coin, &want_split, &why)) {
+					if (!st->no_fee_coin
+					    || !streq(st->no_fee_coin, why)) {
+						fprintf(stderr, "speculad: %s: "
+							"cannot replace %s: %s; "
+							"keeping live tx %s\n",
+							st->key, what_desc, why,
+							st->broadcast_txid);
+						tal_free(st->no_fee_coin);
+						st->no_fee_coin
+							= tal_strdup(g_state_ctx,
+								     why);
+					}
+					return false;
+				}
+				st->no_fee_coin = tal_free(st->no_fee_coin);
+				spd_stage_coin(st, &coin, want_split);
+				*upgraded_out = true;
+				return true;
+			}
+		} else {
+			spd_clear_fee_state(st, NULL, false);
+		}
+	}
+
+	if (!st->have_feeutxo) {
+		struct fee_coin coin;
+		bool want_split = false;
+		const char *why;
+
+		if (!choose_fee_coin(tmpctx, channel_asset33, est_weight, st,
+				     false, 0, &coin, &want_split, &why)) {
+			if (!st->no_fee_coin || !streq(st->no_fee_coin, why)) {
+				fprintf(stderr, "speculad: %s: cannot fund %s: "
+					"%s; trying again every round\n",
+					st->key, what_desc, why);
+				tal_free(st->no_fee_coin);
+				st->no_fee_coin = tal_strdup(g_state_ctx, why);
+			}
+			return false;
+		}
+		st->no_fee_coin = tal_free(st->no_fee_coin);
+		spd_stage_coin(st, &coin, want_split);
+		return true;
+	}
+
+	spd_stage_existing_coin(st);
+	return true;
+}
+
 /* ---- Fee attach + sign (the SINGLE|ACP append; box fee wallet) ------------ *
  * A CLASS-A justice blob is SIGHASH_SINGLE|ANYONECANPAY: input 0 (the revoked
  * outpoint, DEVICE-signed) + output 0 (full swept value to the user, no fee).
@@ -1069,6 +3259,55 @@ static u64 asset_rate(const char *asset_hex)
  * under one nVersion and nLocktime (all justice blobs do).  Returns the
  * fully-signed hex (child of ctx) or NULL (no fee wallet / no suitable UTXO /
  * RPC failure / blobs that cannot share a transaction). */
+static struct bitcoin_tx *
+build_justice_tx_base(const tal_t *ctx, struct spd_blob *const *blobs,
+		      const u8 asset33[33])
+{
+	size_t n = tal_count(blobs);
+	struct spd_blob *b = blobs[0];
+	struct bitcoin_tx *tx;
+
+	tx = bitcoin_tx(ctx, chainparams, n + 1,
+			n + SPD_CHANGE_SPLIT_MAX + 1, b->tx->wtx->locktime);
+	tx->wtx->version = b->tx->wtx->version;
+	bitcoin_tx_set_output_asset(tx, asset33);
+	for (size_t k = 0; k < n; k++) {
+		struct bitcoin_outpoint op;
+		const struct wally_tx_output *o = &blobs[k]->tx->wtx->outputs[0];
+
+		bitcoin_tx_input_get_outpoint(blobs[k]->tx, 0, &op);
+		if (blobs[k]->kind == WT_TMPL_TCOV_REVOKE)
+			/* Its wscript is the spent output's scriptPubKey. */
+			bitcoin_tx_add_input(tx, &op,
+					     blobs[k]->tx->wtx->inputs[0].sequence,
+					     NULL, blobs[k]->amount,
+					     blobs[k]->wscript, NULL);
+		else
+			bitcoin_tx_add_input(tx, &op,
+					     blobs[k]->tx->wtx->inputs[0].sequence,
+					     NULL, blobs[k]->amount, NULL,
+					     blobs[k]->wscript);
+		bitcoin_tx_input_copy_witness(tx, k, blobs[k]->tx, 0);
+		bitcoin_tx_add_output(tx, tal_dup_arr(tmpctx, u8, o->script,
+						      o->script_len, 0),
+				      NULL, blobs[k]->amount);
+	}
+	return tx;
+}
+
+static size_t spd_estimate_blobs_weight(struct spd_blob *const *blobs,
+					const u8 asset33[33])
+{
+	struct bitcoin_tx *base = build_justice_tx_base(tmpctx, blobs, asset33);
+	/* Base blobs + P2WPKH fee input (164 wu) + witness (108 wu) + 1 P2WPKH
+	 * change output (264 wu Elements / 124 wu Bitcoin) + optional Elements
+	 * explicit fee output (176 wu). */
+	size_t extra = chainparams->is_elements ? (164 + 108 + 264 + 176)
+		: (164 + 108 + 124);
+
+	return bitcoin_tx_weight(base) + extra;
+}
+
 static char *attach_fee_and_sign(const tal_t *ctx,
 				 struct spd_blob *const *blobs,
 				 struct justice_state *st, long breach_confs,
@@ -1077,17 +3316,15 @@ static char *attach_fee_and_sign(const tal_t *ctx,
 	size_t n = tal_count(blobs);
 	struct amount_asset oa;
 	u8 asset33[33];
-	char *asset_hex, *hex, *signed_hex, *res;
+	char *asset_hex, *hex, *signed_hex, *res, *what_desc;
 	struct bitcoin_tx *tx;
-	struct amount_sat feeamt, minfee, maxfee, changeamt;
 	u32 feerate;
 	u64 rate;
-	size_t weight;
 	const char **extra;
-	u64 uval;
 	u8 *raw;
-	int change_idx, fee_idx;
 	struct spd_blob *b;
+	size_t est_weight;
+	bool upgraded = false, coin_too_small = false;
 
 	if (!g_fee_wallet || n == 0)
 		return NULL;			/* no fee wallet on this box (SEAM) */
@@ -1112,107 +3349,84 @@ static char *attach_fee_and_sign(const tal_t *ctx,
 		}
 	}
 
-	/* A chosen fee coin whose asset the node no longer accepts is given
-	 * up: the next one is chosen afresh. */
-	if (st->have_feeutxo && asset_rate(st->fee_asset_hex) == 0) {
-		fprintf(stderr, "speculad: %s: fee asset %s is no longer "
-			"accepted for fees by this node; choosing again\n",
-			st->key, st->fee_asset_hex);
-		st->have_feeutxo = false;
-	}
+	est_weight = spd_estimate_blobs_weight(blobs, asset33);
+	what_desc = tal_fmt(tmpctx, "the justice for %zu output(s) in asset %s",
+			    n, asset_hex);
+	if (!spd_prepare_coin(st, asset33, est_weight, what_desc, &upgraded))
+		return NULL;
 
-	/* Choose the fee coin once, then REUSE it for every RBF rung so each
-	 * replacement keeps the same fee input (only fee/change move).  The
-	 * fee is paid in the coin's asset, which is the channel asset only
-	 * when the node accepts that for fees and the wallet holds it. */
-	if (!st->have_feeutxo) {
-		struct fee_coin coin;
-		const char *why;
+	rate = asset_rate(st->staged_fee_asset_hex);
+	feerate = spd_feerate_perkw(b, breach_confs,
+				    st->confirmed ? 0 : st->rung,
+				    remote_to_self_delay);
+	tx = build_justice_tx_base(ctx, blobs, asset33);
+	{
+		bool built_ok = spd_attach_fee_outputs(tx, st, feerate, rate,
+						       &coin_too_small);
 
-		if (!choose_fee_coin(tmpctx, asset33, 500 * (n + 1), &coin,
-				     &why)) {
-			/* Said once until it changes; every round tries again. */
-			if (!st->no_fee_coin || !streq(st->no_fee_coin, why)) {
-				fprintf(stderr, "speculad: %s: cannot fund the "
-					"justice for %zu output(s) in asset %s: "
-					"%s; trying again every round\n",
-					st->key, n, asset_hex, why);
-				tal_free(st->no_fee_coin);
-				st->no_fee_coin = tal_strdup(g_state_ctx, why);
+		/* Whenever the current fee coin limits the requested fee (even
+		 * if a capped replacement was built), try upgrading to a larger
+		 * confirmed coin (BIP125 rule 2) with strictly greater usable
+		 * reference-atom capacity, accepting the upgrade only if it
+		 * strictly improves the fee in reference atoms. */
+		if (coin_too_small && st->have_feeutxo && !upgraded) {
+			struct fee_coin bigger;
+			bool want_split = false;
+			const char *why;
+			u64 cur_usable = usable_fee_ref(
+				st->feeutxo_val, asset_rate(st->fee_asset_hex));
+			struct amount_sat orig_fee_ref = built_ok
+				? st->staged_fee_ref : AMOUNT_SAT(0);
+
+			if (choose_fee_coin(tmpctx, asset33, est_weight, st,
+					    true, cur_usable, &bigger,
+					    &want_split, &why)) {
+				struct bitcoin_tx *tx2
+					= build_justice_tx_base(ctx, blobs,
+								asset33);
+
+				spd_stage_coin(st, &bigger, want_split);
+				rate = asset_rate(st->staged_fee_asset_hex);
+				if (spd_attach_fee_outputs(tx2, st, feerate,
+							   rate, NULL)
+				    && (!built_ok
+					|| amount_sat_greater(st->staged_fee_ref,
+							      orig_fee_ref))) {
+					tal_free(tx);
+					tx = tx2;
+					goto built;
+				}
+				tal_free(tx2);
+				if (built_ok) {
+					spd_stage_existing_coin(st);
+					rate = asset_rate(st->staged_fee_asset_hex);
+					tal_free(tx);
+					tx = build_justice_tx_base(ctx, blobs,
+								   asset33);
+					if (spd_attach_fee_outputs(tx, st,
+								   feerate,
+								   rate, NULL))
+						goto built;
+					built_ok = false;
+				}
 			}
-			return NULL;
 		}
-		st->no_fee_coin = tal_free(st->no_fee_coin);
-		st->feeutxo = coin.op;
-		st->feeutxo_val = coin.value;
-		tal_free(st->feeutxo_spk);
-		st->feeutxo_spk = tal_steal(g_state_ctx, coin.spk);
-		memcpy(st->fee_asset33, coin.asset33, 33);
-		tal_free(st->fee_asset_hex);
-		st->fee_asset_hex = tal_strdup(g_state_ctx, coin.asset_hex);
-		st->have_feeutxo = true;
+		if (built_ok)
+			goto built;
+		if (spd_is_replacing(st))
+			fprintf(stderr, "speculad: %s: cannot escalate fee "
+				"with current coin (%"PRIu64" atoms); keeping "
+				"live tx %s\n", st->key, st->feeutxo_val,
+				st->broadcast_txid);
+		goto fail;
 	}
-	uval = st->feeutxo_val;
-	rate = asset_rate(st->fee_asset_hex);
 
-	tx = bitcoin_tx(ctx, chainparams, n + 1, n + 2, b->tx->wtx->locktime);
-	tx->wtx->version = b->tx->wtx->version;
-	/* Blob k's input and output, in the channel asset. */
-	bitcoin_tx_set_output_asset(tx, asset33);
-	for (size_t k = 0; k < n; k++) {
-		struct bitcoin_outpoint op;
-		const struct wally_tx_output *o = &blobs[k]->tx->wtx->outputs[0];
-
-		bitcoin_tx_input_get_outpoint(blobs[k]->tx, 0, &op);
-		if (blobs[k]->kind == WT_TMPL_TCOV_REVOKE)
-			/* Its wscript is the spent output's scriptPubKey. */
-			bitcoin_tx_add_input(tx, &op,
-					     blobs[k]->tx->wtx->inputs[0].sequence,
-					     NULL, blobs[k]->amount,
-					     blobs[k]->wscript, NULL);
-		else
-			bitcoin_tx_add_input(tx, &op,
-					     blobs[k]->tx->wtx->inputs[0].sequence,
-					     NULL, blobs[k]->amount, NULL,
-					     blobs[k]->wscript);
-		bitcoin_tx_input_copy_witness(tx, k, blobs[k]->tx, 0);
-		bitcoin_tx_add_output(tx, tal_dup_arr(tmpctx, u8, o->script,
-						      o->script_len, 0),
-				      NULL, blobs[k]->amount);
-	}
-	/* The fee input, its change and the explicit fee output, all in the
-	 * fee coin's asset: the blobs balance among themselves, so the fee
-	 * is the fee input less its change. */
-	bitcoin_tx_set_output_asset(tx, st->fee_asset33);
-	bitcoin_tx_add_input(tx, &st->feeutxo, SPD_RBF_SEQUENCE, NULL,
-			     amount_sat(uval), st->feeutxo_spk, NULL);
-	change_idx = bitcoin_tx_add_output(tx, st->feeutxo_spk, NULL,
-					   amount_sat(uval));
-	fee_idx = -1;
-	if (chainparams->is_elements)
-		fee_idx = bitcoin_tx_add_output(tx, NULL, NULL, AMOUNT_SAT(0));
-
-	/* Weight incl. the p2wpkh fee-input witness (~108wu). */
-	weight = bitcoin_tx_weight(tx) + 108;
-	feerate = feerate_in_asset(spd_feerate_perkw(b, breach_confs, st->rung,
-						     remote_to_self_delay),
-				   rate);
-	feeamt = amount_tx_fee(feerate, weight);
-	minfee = amount_tx_fee(feerate_in_asset(FEERATE_FLOOR, rate), weight);
-	if (amount_sat_less(feeamt, minfee))
-		feeamt = minfee;
-	/* Cap the fee so change stays >= dust (a too-small UTXO caps the max
-	 * feerate: the fee wallet must hold adequately-sized UTXOs). */
-	if (!amount_sat_sub(&maxfee, amount_sat(uval), SPD_DUST_SAT))
-		return NULL;
-	if (amount_sat_greater(feeamt, maxfee))
-		feeamt = maxfee;
-	if (!amount_sat_sub(&changeamt, amount_sat(uval), feeamt))
-		return NULL;
-	bitcoin_tx_output_set_amount(tx, change_idx, changeamt);
-	if (fee_idx >= 0)
-		bitcoin_tx_output_set_amount(tx, fee_idx, feeamt);
-	st->fee_paid = feeamt;
+built:
+	st->staged_est_weight = est_weight;
+	st->staged_feerate_perkw = feerate;
+	st->staged_deadline_window = b->deadline_delta
+		? b->deadline_delta
+		: (remote_to_self_delay ? remote_to_self_delay : g_assumed_csv);
 	assert(bitcoin_tx_check(tx));
 
 	/* NON-CUSTODY GUARD: output k is byte-for-byte blob k's output 0. */
@@ -1228,7 +3442,7 @@ static char *attach_fee_and_sign(const tal_t *ctx,
 		    || memcmp(got->value, want->value, want->value_len) != 0) {
 			fprintf(stderr, "speculad: REFUSING -- output %zu is not "
 				"the pre-signed recovery output\n", k);
-			return NULL;
+			goto fail;
 		}
 	}
 
@@ -1238,12 +3452,12 @@ static char *attach_fee_and_sign(const tal_t *ctx,
 	extra[0] = hex;
 	res = run_cli_wallet(ctx, "signrawtransactionwithwallet", extra);
 	if (!res)
-		return NULL;
+		goto fail;
 	/* "complete":false is EXPECTED (the wallet can't verify the blob
 	 * inputs, whose key is on the device). */
 	signed_hex = json_find_string(ctx, res, "hex");
 	if (!signed_hex)
-		return NULL;
+		goto fail;
 
 	/* Elements' signrawtransactionwithwallet re-serializes the tx and STRIPS
 	 * the witnesses of the inputs it doesn't own down to a single element.
@@ -1254,13 +3468,22 @@ static char *attach_fee_and_sign(const tal_t *ctx,
 
 		stx = bitcoin_tx_from_hex(ctx, signed_hex, strlen(signed_hex));
 		if (!stx)
-			return NULL;
+			goto fail;
 		for (size_t k = 0; k < n; k++)
 			bitcoin_tx_input_copy_witness(stx, k, blobs[k]->tx, 0);
+		if (stx->wtx->inputs[n].witness
+		    && stx->wtx->inputs[n].witness->num_items > 0)
+			st->staged_tx_weight = bitcoin_tx_weight(stx);
+		bitcoin_txid(stx, &st->staged_txid);
+		st->have_staged_txid = true;
 		raw = linearize_tx(ctx, stx);
 		signed_hex = tal_hexstr(ctx, raw, tal_bytelen(raw));
 	}
 	return signed_hex;
+
+fail:
+	spd_clear_staged(st);
+	return NULL;
 }
 
 /* Strip trailing whitespace from a CLI answer. */
@@ -1280,14 +3503,17 @@ static char *trim(char *res)
  * so the blobs to broadcast are one per unspent output paying it, found in
  * the UTXO set, each a copy of the template spending that output. */
 static struct spd_blob **tcov_revoke_blobs(const tal_t *ctx,
-					   const struct spd_blob *tmpl)
+					   const struct spd_blob *tmpl,
+					   bool *scan_ok)
 {
 	struct spd_blob **out = tal_arr(ctx, struct spd_blob *, 0);
 	const char **extra = tal_arr(tmpctx, const char *, 2);
-	const jsmntok_t *toks, *unspents, *t;
+	const jsmntok_t *toks, *unspents, *success_tok, *t;
 	char *res;
 	size_t i;
+	bool ok = false;
 
+	*scan_ok = false;
 	extra[0] = "start";
 	extra[1] = tal_fmt(extra, "[\"raw(%s)\"]",
 			   tal_hex(tmpctx, tmpl->wscript));
@@ -1297,9 +3523,13 @@ static struct spd_blob **tcov_revoke_blobs(const tal_t *ctx,
 	toks = json_parse_simple(tmpctx, res, strlen(res));
 	if (!toks)
 		return out;
+	success_tok = json_get_member(res, toks, "success");
+	if (!success_tok || !json_to_bool(res, success_tok, &ok) || !ok)
+		return out;
 	unspents = json_get_member(res, toks, "unspents");
 	if (!unspents || unspents->type != JSMN_ARRAY)
 		return out;
+	*scan_ok = true;
 	json_for_each_arr(i, t, unspents) {
 		const jsmntok_t *txid = json_get_member(res, t, "txid");
 		const jsmntok_t *vout = json_get_member(res, t, "vout");
@@ -1340,15 +3570,65 @@ static struct spd_blob **tcov_revoke_blobs(const tal_t *ctx,
 	return out;
 }
 
+static struct sha256 hash_live_blobs(struct spd_blob *const *live)
+{
+	struct sha256_ctx ctx;
+	struct sha256 out;
+
+	sha256_init(&ctx);
+	for (size_t k = 0; k < tal_count(live); k++) {
+		struct bitcoin_outpoint op;
+
+		bitcoin_tx_input_get_outpoint(live[k]->tx, 0, &op);
+		sha256_update(&ctx, &op.txid, sizeof(op.txid));
+		sha256_update(&ctx, &op.n, sizeof(op.n));
+	}
+	sha256_done(&ctx, &out);
+	return out;
+}
+
+static void spd_stage_live_ops(struct justice_state *st,
+			       struct spd_blob *const *blobs)
+{
+	tal_free(st->staged_live_ops);
+	st->staged_live_ops = tal_arr(g_state_ctx, struct bitcoin_outpoint,
+				      tal_count(blobs));
+	for (size_t k = 0; k < tal_count(blobs); k++)
+		bitcoin_tx_input_get_outpoint(blobs[k]->tx, 0,
+					      &st->staged_live_ops[k]);
+}
+
+static struct spd_blob **
+spd_filter_prev_protected(const tal_t *ctx, struct spd_blob *const *live,
+			  const struct bitcoin_outpoint *prev_ops)
+{
+	struct spd_blob **sub = tal_arr(ctx, struct spd_blob *, 0);
+
+	for (size_t k = 0; k < tal_count(live); k++) {
+		struct bitcoin_outpoint op;
+
+		bitcoin_tx_input_get_outpoint(live[k]->tx, 0, &op);
+		for (size_t j = 0; j < tal_count(prev_ops); j++) {
+			if (bitcoin_outpoint_eq(&op, &prev_ops[j])) {
+				tal_arr_expand(&sub, live[k]);
+				break;
+			}
+		}
+	}
+	return sub;
+}
+
 /* Defend a confirmed breach: one justice transaction for every output of the
  * revoked commitment that is still unspent in the confirmed UTXO set,
- * re-broadcast each round with a higher fee (RBF) until it confirms. */
+ * re-broadcast each new block with a higher fee (RBF) until it confirms. */
 static void defend_breach(struct revoked_commit *rc, long breach_confs,
-			  bool may_broadcast, u32 remote_to_self_delay)
+			  const char *tip_hash, bool may_broadcast,
+			  u32 remote_to_self_delay)
 {
 	char *key = tal_fmt(tmpctx, "%s:justice", rc->locator);
 	struct justice_state *st = spd_get_state(key);
 	struct spd_blob **live = tal_arr(tmpctx, struct spd_blob *, 0);
+	struct sha256 live_hash;
 	char *signed_hex, *res;
 	const char **extra;
 
@@ -1365,11 +3645,21 @@ static void defend_breach(struct revoked_commit *rc, long breach_confs,
 	 * and it rejoins the set (principle #1, no finality).  UNKNOWN (RPC
 	 * error) conservatively keeps defending. */
 	struct spd_blob **blobs = tal_arr(tmpctx, struct spd_blob *, 0);
+	bool all_scans_ok = true;
 
 	for (size_t k = 0; k < tal_count(rc->blobs); k++) {
 		if (rc->blobs[k]->kind == WT_TMPL_TCOV_REVOKE) {
+			bool scan_ok = false;
 			struct spd_blob **found
-				= tcov_revoke_blobs(tmpctx, rc->blobs[k]);
+				= tcov_revoke_blobs(tmpctx, rc->blobs[k],
+						    &scan_ok);
+			if (!scan_ok) {
+				all_scans_ok = false;
+				fprintf(stderr, "speculad: %s: scantxoutset "
+					"failed; keeping state intact\n",
+					rc->locator);
+				continue;
+			}
 			fprintf(stderr, "speculad: %s: %zu unspent output(s)"
 				" pay the revoked to_local's script\n",
 				rc->locator, tal_count(found));
@@ -1402,56 +3692,161 @@ static void defend_breach(struct revoked_commit *rc, long breach_confs,
 				b->output_index, rc->locator);
 		tal_arr_expand(&live, b);
 	}
-	if (tal_count(live) == 0 || !may_broadcast)
-		return;
-
-	signed_hex = attach_fee_and_sign(tmpctx, live, st, breach_confs,
-					 remote_to_self_delay);
-	extra = tal_arr(tmpctx, const char *, 1);
-	if (!signed_hex) {
-		/* Fee wallet absent or no suitable UTXO: broadcast the raw
-		 * zero-fee blobs so the breach is still surfaced/logged.  They
-		 * are typically rejected below-min-relay. */
-		for (size_t k = 0; k < tal_count(live); k++) {
-			u8 *raw = linearize_tx(tmpctx, live[k]->tx);
-			extra[0] = tal_hexstr(tmpctx, raw, tal_bytelen(raw));
-			if (!run_cli(tmpctx, "sendrawtransaction", extra))
-				fprintf(stderr, "speculad: unfunded justice for "
-					"%s:%u rejected\n", rc->locator,
-					live[k]->output_index);
-		}
+	if (tal_count(live) == 0) {
+		if (all_scans_ok)
+			spd_release_resolved_state(st);
 		return;
 	}
+	if (!may_broadcast)
+		return;
+	st->seen_in_pass = true;
+	/* Never replace a live justice transaction using an incomplete scan. */
+	if (!all_scans_ok && spd_is_replacing(st))
+		return;
 
-	extra[0] = signed_hex;
-	res = run_cli(tmpctx, "sendrawtransaction", extra);
-	if (res) {
-		tal_free(st->broadcast_txid);
-		st->broadcast_txid = tal_strdup(g_state_ctx, trim(res));
-		st->rung++;		/* next poll escalates the feerate (RBF) */
-		fprintf(stderr, "speculad: broadcast justice %s for %zu "
-			"output(s) -> txid %s (rung %u, feerate ~%u reference "
-			"atoms/kw, fee %"PRIu64" atoms of asset %s, %s)\n",
-			key, tal_count(live), st->broadcast_txid,
-			st->rung, spd_feerate_perkw(live[0], breach_confs,
-						    st->rung - 1,
-						    remote_to_self_delay),
-			st->fee_paid.satoshis, /* Raw: an atom count */
-			st->fee_asset_hex,
-			memcmp(st->fee_asset33,
-			       bitcoin_tx_output_get_amount(live[0]->tx, 0).asset,
-			       33) == 0
-			? "the channel asset"
-			: asset_rate(asset33_to_rpchex(tmpctx,
-				bitcoin_tx_output_get_amount(live[0]->tx, 0).asset)) == 0
-			? "the channel asset is not accepted for fees by this node"
-			: "the fee wallet holds no coin of the channel asset");
-	} else {
-		fprintf(stderr, "speculad: sendrawtransaction rejected for "
-			"%s (%zu output(s))\n", key, tal_count(live));
-		/* Re-select the fee UTXO next round: the cached one may have been
-		 * spent / reorged away, or the RBF bump was rejected as too small. */
-		st->have_feeutxo = false;
+	/* Restore archived state if a reorg returned our justice tx to mempool. */
+	if (st->confirmed) {
+		spd_reconcile_one(st, true);
+		spd_rebuild_active_depths();
+	}
+
+	live_hash = hash_live_blobs(live);
+	/* Already live in mempool at this chain tip for the exact same live
+	 * outpoint set and an accepted fee asset: wait for the next block (or
+	 * mempool eviction / asset delist) before RBF-bumping. */
+	if (tip_hash && spd_is_replacing(st)
+	    && asset_rate(st->fee_asset_hex) > 0
+	    && st->last_bcast_tip && streq(st->last_bcast_tip, tip_hash)
+	    && st->have_live_hash && sha256_eq(&st->last_live_hash, &live_hash))
+		return;
+
+	{
+		struct spd_blob **bcast_blobs = live;
+
+		signed_hex = attach_fee_and_sign(tmpctx, live, st, breach_confs,
+						 remote_to_self_delay);
+		/* If an expanded parent-evicted breach succeeded on unconfirmed
+		 * parent change but left too little change for other evicted
+		 * siblings sharing the same parent, fall back to its previously
+		 * protected subset so no sibling loses protection. */
+		if (signed_hex && st->parent_evicted && st->evicted_by
+		    && st->staged_feeutxo_unconfirmed && st->prev_protected_ops) {
+			struct amount_sat sib_need;
+			u64 rate = asset_rate(st->staged_fee_asset_hex);
+			u64 rem = st->staged_feeutxo_val
+				> st->staged_fee.satoshis /* Raw: budget */
+				? st->staged_feeutxo_val
+				  - st->staged_fee.satoshis /* Raw: budget */
+				: 0;
+
+			if (!spd_evicted_siblings_need(st, rate, &sib_need)
+			    || rem < sib_need.satoshis) { /* Raw: budget */
+				struct spd_blob **sub
+					= spd_filter_prev_protected(
+						tmpctx, live,
+						st->prev_protected_ops);
+
+				if (tal_count(sub) > 0
+				    && tal_count(sub) < tal_count(live)) {
+					char *sub_hex;
+
+					spd_clear_staged(st);
+					sub_hex = attach_fee_and_sign(
+						tmpctx, sub, st, breach_confs,
+						remote_to_self_delay);
+					if (sub_hex) {
+						signed_hex = sub_hex;
+						bcast_blobs = sub;
+						live_hash = hash_live_blobs(sub);
+					} else {
+						signed_hex = attach_fee_and_sign(
+							tmpctx, live, st,
+							breach_confs,
+							remote_to_self_delay);
+					}
+				}
+			}
+		}
+		/* If a parent-evicted breach expanded with additional outputs
+		 * that exceed the parent's remaining change, fall back to the
+		 * previously protected subset so existing protection is never
+		 * lost. */
+		if (!signed_hex && !spd_is_replacing(st)
+		    && st->prev_protected_ops) {
+			struct spd_blob **sub
+				= spd_filter_prev_protected(tmpctx, live,
+							    st->prev_protected_ops);
+
+			if (tal_count(sub) > 0
+			    && tal_count(sub) < tal_count(live)) {
+				signed_hex = attach_fee_and_sign(
+					tmpctx, sub, st, breach_confs,
+					remote_to_self_delay);
+				if (signed_hex) {
+					bcast_blobs = sub;
+					live_hash = hash_live_blobs(sub);
+				}
+			}
+		}
+		extra = tal_arr(tmpctx, const char *, 1);
+		if (!signed_hex) {
+			if (spd_is_replacing(st))
+				return;
+			/* Fee wallet absent or no suitable UTXO: broadcast the
+			 * raw zero-fee blobs so the breach is still
+			 * surfaced/logged.  They are typically rejected
+			 * below-min-relay. */
+			for (size_t k = 0; k < tal_count(live); k++) {
+				u8 *raw = linearize_tx(tmpctx, live[k]->tx);
+				extra[0] = tal_hexstr(tmpctx, raw,
+						      tal_bytelen(raw));
+				if (!run_cli(tmpctx, "sendrawtransaction", extra))
+					fprintf(stderr, "speculad: unfunded "
+						"justice for %s:%u rejected\n",
+						rc->locator,
+						live[k]->output_index);
+			}
+			return;
+		}
+
+		spd_stage_live_ops(st, bcast_blobs);
+		extra[0] = signed_hex;
+		res = run_cli(tmpctx, "sendrawtransaction", extra);
+		if (res) {
+			u32 eff_fr = st->staged_tx_weight
+				? (u32)u64_mul_add_div(st->staged_fee_ref.satoshis, /* Raw: log */
+						       1000, 0,
+						       st->staged_tx_weight)
+				: spd_feerate_perkw(bcast_blobs[0], breach_confs,
+						    st->confirmed ? 0 : st->rung,
+						    remote_to_self_delay);
+			spd_on_broadcast_success(st, trim(res), tip_hash,
+						 &live_hash);
+			fprintf(stderr, "speculad: broadcast justice %s for %zu "
+				"output(s) -> txid %s (rung %u, feerate ~%u "
+				"reference atoms/kw, fee %"PRIu64" atoms of "
+				"asset %s, %s)\n",
+				key, tal_count(bcast_blobs), st->broadcast_txid,
+				st->rung, eff_fr,
+				st->fee_paid.satoshis, /* Raw: an atom count */
+				st->fee_asset_hex,
+				memcmp(st->fee_asset33,
+				       bitcoin_tx_output_get_amount(
+					       bcast_blobs[0]->tx, 0).asset,
+				       33) == 0
+				? "the channel asset"
+				: asset_rate(asset33_to_rpchex(tmpctx,
+					bitcoin_tx_output_get_amount(
+						bcast_blobs[0]->tx, 0).asset)) == 0
+				? "the channel asset is not accepted for fees by this node"
+				: "the fee wallet holds no coin of the channel asset");
+		} else {
+			fprintf(stderr, "speculad: sendrawtransaction rejected "
+				"for %s (%zu output(s))\n", key,
+				tal_count(bcast_blobs));
+			/* Reconcile candidate and prior txids before releasing state. */
+			spd_on_broadcast_failure(st, tip_hash, &live_hash);
+		}
 	}
 }
 
@@ -1494,7 +3889,8 @@ static bool outpoint_is_zero(const struct bitcoin_outpoint *o)
  * SIGHASH_ALL with a frozen self-deducting fee already baked in -> broadcast the
  * device-signed tx byte-for-byte AS-IS (no tower mutation, no RBF). */
 static void defend_sweep(struct watched_channel *c, const struct spd_blob *b,
-			 long tip_height, bool may_broadcast)
+			 const char *tip_hash, long tip_height,
+			 bool may_broadcast)
 {
 	struct bitcoin_outpoint commit_op;
 	char *commit_txid_hex, *key, *signed_hex, *res;
@@ -1502,6 +3898,7 @@ static void defend_sweep(struct watched_channel *c, const struct spd_blob *b,
 	enum spd_txout_state ts;
 	long confs;
 	const char **extra;
+	bool funded = false;
 
 	/* (1) The commitment this blob spends == its input-0 prevout. */
 	bitcoin_tx_input_get_outpoint(b->tx, 0, &commit_op);
@@ -1536,9 +3933,13 @@ static void defend_sweep(struct watched_channel *c, const struct spd_blob *b,
 	/* (4) REORG-SAFE de-dup: if the swept commitment output is no longer in
 	 * the confirmed UTXO set, our sweep (or the peer) already claimed it --
 	 * skip this round only, no latch. */
+	key = tal_fmt(tmpctx, "sweep:%s:%u:%u", commit_txid_hex, b->output_index,
+		      b->kind);
 	ts = rpc_txout_state(tmpctx, commit_txid_hex, b->output_index);
-	if (ts == SPD_TXOUT_SPENT)
+	if (ts == SPD_TXOUT_SPENT) {
+		spd_release_resolved_state(spd_find_state(key));
 		return;
+	}
 	if (!may_broadcast)
 		return;
 
@@ -1565,17 +3966,28 @@ static void defend_sweep(struct watched_channel *c, const struct spd_blob *b,
 	}
 
 	/* (6) Build the broadcastable hex per fee policy. */
-	key = tal_fmt(tmpctx, "sweep:%s:%u:%u", commit_txid_hex, b->output_index,
-		      b->kind);
 	st = spd_get_state(key);
+	st->seen_in_pass = true;
 	if (b->kind == WT_TMPL_TO_LOCAL_DELAYED_SWEEP) {
+		if (st->confirmed) {
+			spd_reconcile_one(st, true);
+			spd_rebuild_active_depths();
+		}
+		if (tip_hash && spd_is_replacing(st)
+		    && asset_rate(st->fee_asset_hex) > 0
+		    && st->last_bcast_tip && streq(st->last_bcast_tip, tip_hash))
+			return;
 		/* SINGLE|ACP: append our own fee input (+ change + fee output),
 		 * RBF, non-custody output-0 guard -- reused verbatim from justice. */
 		struct spd_blob **one = tal_arr(tmpctx, struct spd_blob *, 1);
 		one[0] = (struct spd_blob *)b;
 		signed_hex = attach_fee_and_sign(tmpctx, one, st, confs,
 						 c->remote_to_self_delay);
-		if (!signed_hex) {
+		if (signed_hex) {
+			funded = true;
+		} else {
+			if (spd_is_replacing(st))
+				return;
 			/* No fee wallet (testnet) / no suitable UTXO: surface the
 			 * raw zero-fee blob (below-min-relay), same seam as justice. */
 			u8 *raw = linearize_tx(tmpctx, b->tx);
@@ -1592,22 +4004,21 @@ static void defend_sweep(struct watched_channel *c, const struct spd_blob *b,
 	extra[0] = signed_hex;
 	res = run_cli(tmpctx, "sendrawtransaction", extra);
 	if (res) {
-		size_t n = strlen(res);
-		while (n && (res[n - 1] == '\n' || res[n - 1] == '\r'
-			     || res[n - 1] == ' '))
-			res[--n] = '\0';
-		tal_free(st->broadcast_txid);
-		st->broadcast_txid = tal_strdup(g_state_ctx, res);
-		if (b->kind == WT_TMPL_TO_LOCAL_DELAYED_SWEEP)
-			st->rung++;	/* next round escalates the feerate (RBF) */
+		trim(res);
+		if (funded) {
+			spd_on_broadcast_success(st, res, tip_hash, NULL);
+		} else {
+			tal_free(st->broadcast_txid);
+			st->broadcast_txid = tal_strdup(g_state_ctx, res);
+		}
 		fprintf(stderr, "speculad: HONEST-CLOSE SWEEP kind %u %s -> txid "
 			"%s\n", b->kind, key, res);
 	} else {
 		fprintf(stderr, "speculad: sweep sendrawtransaction rejected for "
 			"%s (kind %u; not yet mature / below-min-relay?)\n",
 			key, b->kind);
-		if (b->kind == WT_TMPL_TO_LOCAL_DELAYED_SWEEP)
-			st->have_feeutxo = false;   /* re-pick the fee UTXO next round */
+		if (funded)
+			spd_on_broadcast_failure(st, tip_hash, NULL);
 	}
 }
 
@@ -1617,8 +4028,8 @@ static void defend_sweep(struct watched_channel *c, const struct spd_blob *b,
  * self-selects its own confirmed commitment + honest-vs-breach inside
  * defend_sweep).  Non-latched and reorg-safe: it looks at the funding
  * outpoint afresh every round. */
-static void defend_honest_close(struct watched_channel *c, long tip_height,
-				bool may_broadcast)
+static void defend_honest_close(struct watched_channel *c, const char *tip_hash,
+				long tip_height, bool may_broadcast)
 {
 	char *txid_hex;
 	enum spd_txout_state ts;
@@ -1637,7 +4048,8 @@ static void defend_honest_close(struct watched_channel *c, long tip_height,
 	 * run each sweep; defend_sweep's own commitment-confirmed + de-dup gates
 	 * make a stale/wrong-commitment sweep a no-op. */
 	for (size_t k = 0; k < tal_count(c->sweeps); k++)
-		defend_sweep(c, c->sweeps[k], tip_height, may_broadcast);
+		defend_sweep(c, c->sweeps[k], tip_hash, tip_height,
+			     may_broadcast);
 }
 
 /* ---- Symmetric channels (common/sym_scripts.h) ----------------------------- *
@@ -2078,47 +4490,17 @@ static const struct sym_state *sym_stored(const struct spd_sym *s, s64 num)
 /* Input 0 spends k->cur with @witness and @sequence into @outs; the fee
  * input, its change and the fee follow, in the fee coin's asset.  Signed by
  * the fee wallet, input 0's witness restored after. */
-static char *sym_fund(const tal_t *ctx, const struct spd_sym *s,
-		      const struct sym_cursor *k, struct justice_state *st,
-		      u8 **witness, u32 sequence, u32 locktime, bool with_clock,
-		      const struct sym_state_out *outs, u32 feerate_perkw)
+static struct bitcoin_tx *
+build_sym_tx_base(const tal_t *ctx, const struct spd_sym *s,
+		  const struct sym_cursor *k, u8 **witness, u32 sequence,
+		  u32 locktime, bool with_clock,
+		  const struct sym_state_out *outs)
 {
 	size_t nin = with_clock ? 2 : 1;
-	struct bitcoin_tx *tx, *stx;
-	struct amount_sat feeamt, minfee, maxfee, changeamt;
-	int change_idx, fee_idx = -1;
-	char *hex, *signed_hex, *res;
-	const char **extra;
-	size_t weight;
-	u64 rate;
-	u8 *raw;
+	struct bitcoin_tx *tx;
 
-	if (!g_fee_wallet)
-		return NULL;
-	if (st->have_feeutxo && asset_rate(st->fee_asset_hex) == 0)
-		st->have_feeutxo = false;
-	if (!st->have_feeutxo) {
-		struct fee_coin coin;
-		const char *why;
-
-		if (!choose_fee_coin(tmpctx, s->asset, 2000, &coin, &why)) {
-			fprintf(stderr, "speculad: %s: cannot fund it: %s\n",
-				st->key, why);
-			return NULL;
-		}
-		st->feeutxo = coin.op;
-		st->feeutxo_val = coin.value;
-		tal_free(st->feeutxo_spk);
-		st->feeutxo_spk = tal_steal(g_state_ctx, coin.spk);
-		memcpy(st->fee_asset33, coin.asset33, 33);
-		tal_free(st->fee_asset_hex);
-		st->fee_asset_hex = tal_strdup(g_state_ctx, coin.asset_hex);
-		st->have_feeutxo = true;
-	}
-	rate = asset_rate(st->fee_asset_hex);
-
-	tx = bitcoin_tx(ctx, chainparams, nin + 1, tal_count(outs) + 2,
-			locktime);
+	tx = bitcoin_tx(ctx, chainparams, nin + 1,
+			tal_count(outs) + SPD_CHANGE_SPLIT_MAX + 1, locktime);
 	bitcoin_tx_add_input(tx, &k->cur, sequence, NULL, k->cur_sats,
 			     k->cur_spk, NULL);
 	bitcoin_tx_input_set_witness(tx, 0, witness);
@@ -2135,44 +4517,111 @@ static char *sym_fund(const tal_t *ctx, const struct spd_sym *s,
 					    : k->asset);
 		bitcoin_tx_add_output(tx, outs[i].spk, NULL, outs[i].amount);
 	}
-	bitcoin_tx_set_output_asset(tx, st->fee_asset33);
-	bitcoin_tx_add_input(tx, &st->feeutxo, SPD_RBF_SEQUENCE, NULL,
-			     amount_sat(st->feeutxo_val), st->feeutxo_spk, NULL);
-	change_idx = bitcoin_tx_add_output(tx, st->feeutxo_spk, NULL,
-					   amount_sat(st->feeutxo_val));
-	if (chainparams->is_elements)
-		fee_idx = bitcoin_tx_add_output(tx, NULL, NULL, AMOUNT_SAT(0));
+	return tx;
+}
 
-	weight = bitcoin_tx_weight(tx) + 108;
-	feeamt = amount_tx_fee(feerate_in_asset(feerate_perkw, rate), weight);
-	minfee = amount_tx_fee(feerate_in_asset(FEERATE_FLOOR, rate), weight);
-	if (amount_sat_less(feeamt, minfee))
-		feeamt = minfee;
-	if (!amount_sat_sub(&maxfee, amount_sat(st->feeutxo_val), SPD_DUST_SAT))
-		return NULL;
-	if (amount_sat_greater(feeamt, maxfee))
-		feeamt = maxfee;
-	if (!amount_sat_sub(&changeamt, amount_sat(st->feeutxo_val), feeamt))
-		return NULL;
-	bitcoin_tx_output_set_amount(tx, change_idx, changeamt);
-	if (fee_idx >= 0)
-		bitcoin_tx_output_set_amount(tx, fee_idx, feeamt);
-	st->fee_paid = feeamt;
+static char *sym_fund(const tal_t *ctx, const struct spd_sym *s,
+		      const struct sym_cursor *k, struct justice_state *st,
+		      u8 **witness, u32 sequence, u32 locktime, bool with_clock,
+		      const struct sym_state_out *outs, u32 feerate_perkw)
+{
+	size_t nin = with_clock ? 2 : 1;
+	struct bitcoin_tx *tx, *stx;
+	char *hex, *signed_hex, *res;
+	const char **extra;
+	u64 rate;
+	u8 *raw;
+	size_t est_weight;
+	bool upgraded = false, coin_too_small = false;
 
+	if (!g_fee_wallet)
+		return NULL;
+	tx = build_sym_tx_base(ctx, s, k, witness, sequence, locktime,
+			       with_clock, outs);
+	est_weight = bitcoin_tx_weight(tx)
+		+ (chainparams->is_elements ? (164 + 108 + 264 + 176)
+		   : (164 + 108 + 124));
+	if (!spd_prepare_coin(st, s->asset, est_weight,
+			      "the symmetric transaction", &upgraded)) {
+		tal_free(tx);
+		return NULL;
+	}
+	rate = asset_rate(st->staged_fee_asset_hex);
+
+	{
+		bool built_ok = spd_attach_fee_outputs(tx, st, feerate_perkw,
+						       rate, &coin_too_small);
+
+		if (coin_too_small && st->have_feeutxo && !upgraded) {
+			struct fee_coin bigger;
+			bool want_split = false;
+			const char *why;
+			u64 cur_usable = usable_fee_ref(
+				st->feeutxo_val, asset_rate(st->fee_asset_hex));
+			struct amount_sat orig_fee_ref = built_ok
+				? st->staged_fee_ref : AMOUNT_SAT(0);
+
+			if (choose_fee_coin(tmpctx, s->asset, est_weight, st,
+					    true, cur_usable, &bigger,
+					    &want_split, &why)) {
+				struct bitcoin_tx *tx2
+					= build_sym_tx_base(ctx, s, k, witness,
+							    sequence, locktime,
+							    with_clock, outs);
+
+				spd_stage_coin(st, &bigger, want_split);
+				rate = asset_rate(st->staged_fee_asset_hex);
+				if (spd_attach_fee_outputs(tx2, st,
+							   feerate_perkw, rate,
+							   NULL)
+				    && (!built_ok
+					|| amount_sat_greater(st->staged_fee_ref,
+							      orig_fee_ref))) {
+					tal_free(tx);
+					tx = tx2;
+					goto built;
+				}
+				tal_free(tx2);
+				if (built_ok) {
+					spd_stage_existing_coin(st);
+					rate = asset_rate(st->staged_fee_asset_hex);
+					tal_free(tx);
+					tx = build_sym_tx_base(ctx, s, k,
+							       witness,
+							       sequence,
+							       locktime,
+							       with_clock,
+							       outs);
+					if (spd_attach_fee_outputs(tx, st,
+								   feerate_perkw,
+								   rate, NULL))
+						goto built;
+					built_ok = false;
+				}
+			}
+		}
+		if (!built_ok)
+			goto fail;
+	}
+
+built:
+	st->staged_est_weight = est_weight;
+	st->staged_feerate_perkw = feerate_perkw;
+	st->staged_deadline_window = s->delay;
 	raw = linearize_tx(tmpctx, tx);
 	hex = tal_hexstr(tmpctx, raw, tal_bytelen(raw));
 	extra = tal_arr(tmpctx, const char *, 1);
 	extra[0] = hex;
 	res = run_cli_wallet(tmpctx, "signrawtransactionwithwallet", extra);
 	if (!res)
-		return NULL;
+		goto fail;
 	signed_hex = json_find_string(tmpctx, res, "hex");
 	if (!signed_hex)
-		return NULL;
+		goto fail;
 	/* The wallet strips the witness of the inputs it does not own. */
 	stx = bitcoin_tx_from_hex(tmpctx, signed_hex, strlen(signed_hex));
 	if (!stx)
-		return NULL;
+		goto fail;
 	for (size_t i = 0; i < nin; i++)
 		bitcoin_tx_input_copy_witness(stx, i, tx, i);
 	/* NON-CUSTODY GUARD: what the state pays, and nothing else, in
@@ -2188,11 +4637,20 @@ static char *sym_fund(const tal_t *ctx, const struct spd_sym *s,
 		    || a.value != outs[i].amount.satoshis) { /* Raw: compare */
 			fprintf(stderr, "speculad: REFUSING -- output %zu is not"
 				" the state's\n", i);
-			return NULL;
+			goto fail;
 		}
 	}
+	if (stx->wtx->inputs[nin].witness
+	    && stx->wtx->inputs[nin].witness->num_items > 0)
+		st->staged_tx_weight = bitcoin_tx_weight(stx);
+	bitcoin_txid(stx, &st->staged_txid);
+	st->have_staged_txid = true;
 	raw = linearize_tx(tmpctx, stx);
 	return tal_hexstr(ctx, raw, tal_bytelen(raw));
+
+fail:
+	spd_clear_staged(st);
+	return NULL;
 }
 
 /* Feerate: from the base toward the ceiling as the deadline (the delay
@@ -2287,8 +4745,8 @@ static const struct sym_state *sym_best_whole(const struct spd_sym *s)
 }
 
 static void defend_sym_lane(const struct spd_sym *s, struct sym_cursor *k,
-			    const struct sym_state *best, long tip,
-			    bool may_broadcast)
+			    const struct sym_state *best, const char *tip_hash,
+			    long tip, bool may_broadcast)
 {
 	const struct sym_state *st;
 	const struct bip340sig *sig_op, *sig_acc;
@@ -2394,18 +4852,27 @@ static void defend_sym_lane(const struct spd_sym *s, struct sym_cursor *k,
 			sequence = s->delay;
 		}
 	}
-	if (!may_broadcast || k->bcast_tip == tip)
+	if (!may_broadcast)
 		return;
 
 	js = spd_get_state(tal_fmt(tmpctx, "sym:%"PRIu64":%s:%u:%s", s->dbid,
 				   fmt_bitcoin_txid(tmpctx, &k->cur.txid),
 				   k->cur.n, update ? "update" : "settle"));
+	js->seen_in_pass = true;
+	if (js->confirmed) {
+		spd_reconcile_one(js, true);
+		spd_rebuild_active_depths();
+	}
+	if (k->bcast_tip == tip && spd_is_replacing(js)
+	    && asset_rate(js->fee_asset_hex) > 0)
+		return;
 	/* The deadline: the delay after the state stood, or with the settle
 	 * clock after the kickoff. */
 	feerate = update
 		? sym_feerate(tip - (s->sc.has_clock ? k->clock_height
-				     : k->cur_height) + 1, s->delay, js->rung)
-		: sym_feerate(0, 0, js->rung);
+				     : k->cur_height) + 1, s->delay,
+			      js->confirmed ? 0 : js->rung)
+		: sym_feerate(0, 0, js->confirmed ? 0 : js->rung);
 	hex = sym_fund(tmpctx, s, k, js, witness, sequence, locktime,
 		       with_clock, outs, feerate);
 	if (!hex)
@@ -2416,13 +4883,11 @@ static void defend_sym_lane(const struct spd_sym *s, struct sym_cursor *k,
 	if (!res) {
 		fprintf(stderr, "speculad: %s: sendrawtransaction rejected\n",
 			js->key);
-		js->have_feeutxo = false;
+		spd_on_broadcast_failure(js, tip_hash, NULL);
 		return;
 	}
 	k->bcast_tip = tip;
-	js->rung++;
-	tal_free(js->broadcast_txid);
-	js->broadcast_txid = tal_strdup(g_state_ctx, trim(res));
+	spd_on_broadcast_success(js, trim(res), tip_hash, NULL);
 	fprintf(stderr, "speculad: sym dbid=%"PRIu64": broadcast %s over %s"
 		" %"PRId64" -> txid %s (rung %u, ~%u reference atoms/kw, fee %"
 		PRIu64" atoms of asset %s)\n", s->dbid,
@@ -2437,7 +4902,8 @@ static void defend_sym_lane(const struct spd_sym *s, struct sym_cursor *k,
 /* Every lane of the channel: a channel of one asset has lane 0 alone.  All
  * are followed before any is defended: an update over one may make whole
  * the state every lane moves to. */
-static void defend_sym(const struct spd_sym *s, long tip, bool may_broadcast)
+static void defend_sym(const struct spd_sym *s, const char *tip_hash,
+		       long tip, bool may_broadcast)
 {
 	struct sym_cursor **ks = tal_arr(tmpctx, struct sym_cursor *,
 					 tal_count(s->lanes) + 1);
@@ -2448,7 +4914,84 @@ static void defend_sym(const struct spd_sym *s, long tip, bool may_broadcast)
 	best = sym_best_whole(s);
 	for (u16 l = 0; l <= tal_count(s->lanes); l++)
 		if (ks[l])
-			defend_sym_lane(s, ks[l], best, tip, may_broadcast);
+			defend_sym_lane(s, ks[l], best, tip_hash, tip,
+					may_broadcast);
+}
+
+static void spd_defend_channels(struct watched_channel **chans,
+				const char *tip_hash, long tip_height,
+				bool may_broadcast)
+{
+	for (size_t i = 0; i < tal_count(g_states); i++)
+		g_states[i]->seen_in_pass = false;
+
+	for (size_t i = 0; i < tal_count(chans); i++) {
+		struct watched_channel *c = chans[i];
+
+		/* A symmetric channel: nothing to punish, an old state
+		 * to replace and the latest to settle. */
+		if (c->sym) {
+			defend_sym(c->sym, tip_hash, tip_height, may_broadcast);
+			continue;
+		}
+
+		/* Phase G (Task 1): honest-close sweeps.  A confirmed
+		 * commitment is exactly one of honest-or-revoked, so this
+		 * and the justice loop below never collide (defend_sweep
+		 * skips a commitment that is a revoked locator). */
+		defend_honest_close(c, tip_hash, tip_height, may_broadcast);
+
+		/* A revoked commitment can only be on chain once the
+		 * funding output is spent: while it is unspent there
+		 * is no breach to look for, and the round costs one
+		 * call per channel, not one per revoked state. */
+		if (!outpoint_is_zero(&c->funding)
+		    && rpc_txout_state(tmpctx,
+				       fmt_bitcoin_txid(tmpctx,
+							&c->funding.txid),
+				       c->funding.n) == SPD_TXOUT_UNSPENT)
+			continue;
+
+		for (size_t j = 0; j < tal_count(c->revoked); j++) {
+			struct revoked_commit *rc = c->revoked[j];
+			long confs = rpc_tx_confirmations(tmpctx,
+							  rc->locator);
+
+			if (confs < 1)
+				continue;	/* not (yet) on-chain */
+			load_justice(rc);
+
+			/* BREACH: a revoked commitment is confirmed.
+			 * justice/ never holds the CURRENT state, so any
+			 * confirmed locator here is provably a cheat. */
+			rc->confirmations = confs;
+			fprintf(stderr, "speculad: BREACH dbid=%"PRIu64
+				" commit=%s confs=%ld -> defending "
+				"%zu justice blob(s)%s\n",
+				c->dbid, rc->locator, confs,
+				tal_count(rc->blobs),
+				may_broadcast ? "" : " (no lease: de-dup only)");
+			/* One funded justice tx for every output still
+			 * unspent, (re-)broadcast with RBF escalation;
+			 * outputs already spent drop out (de-dup).
+			 * defend_breach is safe without the lease (it
+			 * only reads the UTXO set then). */
+			defend_breach(rc, confs, tip_hash, may_broadcast,
+				      c->remote_to_self_delay);
+		}
+	}
+
+	/* Clear parent_evicted on any state no longer active on disk/chain so
+	 * a resolved or removed channel can never starve new breaches. */
+	if (may_broadcast) {
+		for (size_t i = 0; i < tal_count(g_states); i++)
+			if (g_states[i]->parent_evicted
+			    && !g_states[i]->seen_in_pass) {
+				g_states[i]->parent_evicted = false;
+				g_states[i]->evicted_by = NULL;
+				g_states[i]->evicted_defer_rounds = 0;
+			}
+	}
 }
 
 /* ---- Sole-broadcaster lease (heartbeat, not a static lockfile) ------------ *
@@ -2538,6 +5081,7 @@ int main(int argc, char *argv[])
 	g_cli_base = tal_arr(top, const char *, 0);
 	g_state_ctx = top;
 	g_states = tal_arr(top, struct justice_state *, 0);
+	g_confirmed_archive = tal_arr(top, struct justice_state *, 0);
 	g_sym_cursors = tal_arr(top, struct sym_cursor *, 0);
 
 	for (int i = 1; i < argc; i++) {
@@ -2571,6 +5115,12 @@ int main(int argc, char *argv[])
 
 	if (!netdir)
 		usage_and_exit(argv[0]);
+	if (g_fee_max_perkw < FEERATE_FLOOR)
+		errx(2, "speculad: --fee-max-perkw (%u) must be >= relay floor (%u)",
+		     g_fee_max_perkw, FEERATE_FLOOR);
+	if (g_fee_base_perkw > g_fee_max_perkw)
+		errx(2, "speculad: --fee-base-perkw (%u) must be <= --fee-max-perkw (%u)",
+		     g_fee_base_perkw, g_fee_max_perkw);
 	if (tal_count(g_cli_base) == 0)
 		tal_arr_expand(&g_cli_base, "elements-cli");
 	if (!leasefile)
@@ -2623,6 +5173,7 @@ int main(int argc, char *argv[])
 		 * defend_sweep skips the pre-check and lets the mempool enforce
 		 * nLocktime. */
 		tip_height = rpc_getblockcount(tmpctx);
+		g_current_tip_height = tip_height;
 
 		/* Sole-broadcaster gate (failover via heartbeat staleness). */
 		may_broadcast = acquire_or_refresh_lease(leasefile, lease_stale);
@@ -2630,62 +5181,25 @@ int main(int argc, char *argv[])
 		/* The fee whitelist, for fees paid in a channel asset. */
 		refresh_rates();
 
+		/* Reconcile tracked reservations against mempool/chain state
+		 * (only when the node answered getbestblockhash). */
+		if (tip)
+			spd_reconcile_states(reorg_or_new);
+
 		chans = load_channels(tmpctx, netdir);
-		for (size_t i = 0; i < tal_count(chans); i++) {
-			struct watched_channel *c = chans[i];
-
-			/* A symmetric channel: nothing to punish, an old state
-			 * to replace and the latest to settle. */
-			if (c->sym) {
-				defend_sym(c->sym, tip_height, may_broadcast);
-				continue;
-			}
-
-			/* Phase G (Task 1): honest-close sweeps.  A confirmed
-			 * commitment is exactly one of honest-or-revoked, so this
-			 * and the justice loop below never collide (defend_sweep
-			 * skips a commitment that is a revoked locator). */
-			defend_honest_close(c, tip_height, may_broadcast);
-
-			/* A revoked commitment can only be on chain once the
-			 * funding output is spent: while it is unspent there
-			 * is no breach to look for, and the round costs one
-			 * call per channel, not one per revoked state. */
-			if (!outpoint_is_zero(&c->funding)
-			    && rpc_txout_state(tmpctx,
-					       fmt_bitcoin_txid(tmpctx,
-								&c->funding.txid),
-					       c->funding.n) == SPD_TXOUT_UNSPENT)
-				continue;
-
-			for (size_t j = 0; j < tal_count(c->revoked); j++) {
-				struct revoked_commit *rc = c->revoked[j];
-				long confs = rpc_tx_confirmations(tmpctx,
-								  rc->locator);
-
-				if (confs < 1)
-					continue;	/* not (yet) on-chain */
-				load_justice(rc);
-
-				/* BREACH: a revoked commitment is confirmed.
-				 * justice/ never holds the CURRENT state, so any
-				 * confirmed locator here is provably a cheat. */
-				rc->confirmations = confs;
-				fprintf(stderr, "speculad: BREACH dbid=%"PRIu64
-					" commit=%s confs=%ld -> defending "
-					"%zu justice blob(s)%s\n",
-					c->dbid, rc->locator, confs,
-					tal_count(rc->blobs),
-					may_broadcast ? "" : " (no lease: de-dup only)");
-				/* One funded justice tx for every output still
-				 * unspent, (re-)broadcast with RBF escalation;
-				 * outputs already spent drop out (de-dup).
-				 * defend_breach is safe without the lease (it
-				 * only reads the UTXO set then). */
-				defend_breach(rc, confs, may_broadcast,
-					      c->remote_to_self_delay);
-			}
+		for (int pass = 0;
+		     pass < (tip ? SPD_MAX_UNCONF_DESCENDANTS + 2 : 1);
+		     pass++) {
+			g_deferred_unfunded = false;
+			g_pass_progress = false;
+			spd_defend_channels(chans, tip, tip_height,
+					    may_broadcast);
+			if (!g_pass_progress
+			    || (!spd_any_parent_evicted() && !g_deferred_unfunded))
+				break;
 		}
+		if (may_broadcast)
+			spd_end_round_eviction_budget();
 
 		if (g_stop)
 			break;
