@@ -3892,6 +3892,14 @@ void wallet_sym_lanes_load(struct wallet *w, struct channel *channel)
 	}
 	info->onchaind_txid = NULL;
 	info->kicked = false;
+	info->funding_check_seq = 0;
+	info->funding_check_inflight = false;
+	info->funding_check_retry = false;
+	info->funding_check_have_blkid = false;
+	info->funding_check_cb = NULL;
+	info->close_check_inflight = false;
+	info->close_check_retry = false;
+	info->close_check_cb = NULL;
 	if (!b)
 		fatal("Corrupt lanes of channel %"PRIu64, channel->dbid);
 	channel->sym_lanes = info;
@@ -5898,6 +5906,29 @@ struct bitcoin_tx *wallet_transaction_get(const tal_t *ctx, struct wallet *w,
 
 	tal_free(stmt);
 	return tx;
+}
+
+u8 *wallet_transaction_get_raw(const tal_t *ctx, struct wallet *w,
+			       const struct bitcoin_txid *txid)
+{
+	u8 *rawtx;
+	struct db_stmt *stmt = db_prepare_v2(
+	    w->db, SQL("SELECT rawtx FROM transactions WHERE id=?"));
+	db_bind_txid(stmt, txid);
+	db_query_prepared(stmt);
+
+	if (!db_step(stmt)) {
+		tal_free(stmt);
+		return NULL;
+	}
+
+	if (!db_col_is_null(stmt, "rawtx"))
+		rawtx = db_col_arr(ctx, stmt, "rawtx", u8);
+	else
+		rawtx = NULL;
+
+	tal_free(stmt);
+	return rawtx;
 }
 
 bool wallet_psbt_add_prevtxs(struct wallet *w, struct wally_psbt *psbt,

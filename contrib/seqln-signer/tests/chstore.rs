@@ -81,7 +81,19 @@ fn chan(seed: u8) -> ChannelState {
         // A symmetric channel's flag rides the round trip too, and the settle
         // clock's issuer and seed.
         option_sym: seed == 11,
-        lanes: Vec::new(),
+        lanes: if seed == 20 {
+            let mut a = [0x55u8; 33];
+            a[0] = 0x01;
+            vec![seqln_signer::policy::Lane {
+                asset: a,
+                sats: 250_000,
+                outnum: Some(1),
+                pay: Default::default(),
+            }]
+        } else {
+            Vec::new()
+        },
+        lanes_funding_checked: seed == 20,
         // Whether the channel type names several assets: not recorded, no,
         // or yes.
         option_sym_lanes: match seed {

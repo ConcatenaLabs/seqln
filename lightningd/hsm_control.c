@@ -424,13 +424,16 @@ struct ext_key *hsm_init(struct lightningd *ld)
 	}
 	/* SEQUENTIA: a lanes channel's states name their assets
 	 * (common/sym_lanes.h), which only hsmd_sign_sym_lanes_state signs; its
-	 * close spends every lane (hsmd_sign_mutual_close_lanes_tx); and a swap
-	 * goes to the signer first (hsmd_approve_sym_swap). */
+	 * close spends every lane (hsmd_sign_mutual_close_lanes_tx); a swap
+	 * goes to the signer first (hsmd_approve_sym_swap); and the signer
+	 * checks every lane against the funding transaction
+	 * (hsmd_check_sym_lanes_funding). */
 	if (feature_offered(ld->our_features->bits[INIT_FEATURE],
 			    OPT_SEQ_SYMMETRIC_LANES)
 	    && !(hsm_capable(ld, WIRE_HSMD_SIGN_SYM_LANES_STATE)
 		 && hsm_capable(ld, WIRE_HSMD_SIGN_MUTUAL_CLOSE_LANES_TX)
-		 && hsm_capable(ld, WIRE_HSMD_APPROVE_SYM_SWAP))) {
+		 && hsm_capable(ld, WIRE_HSMD_APPROVE_SYM_SWAP)
+		 && hsm_capable(ld, WIRE_HSMD_CHECK_SYM_LANES_FUNDING))) {
 		log_unusual(ld->log, "The signer cannot sign the states of a"
 			    " channel of several assets: not offering that"
 			    " channel type");

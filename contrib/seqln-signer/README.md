@@ -280,10 +280,19 @@ What enforce mode checks:
   channel. Its signature hash covers an input's issuance, Sequentia's denomination byte included,
   so it signs a wallet input that issues the marker.
 - **Channels of several assets** (`option_seq_symmetric_lanes`): a further lane is another output
-  of the funding transaction in its own asset. The device learns each lane once, from the first
-  request that names it (a lane's kickoff, which also gives its output, or a state), and refuses
-  any later request that names other lanes. A lane's kickoff (69) is signed as lane 0's, in the
-  lane's asset for its whole value. Each state (`SIGN_SYM_LANES_STATE`, 75) is held lane by lane
+  of the funding transaction in its own asset. The device verifies lane 0 and every further lane
+  directly against the funding transaction (`CHECK_SYM_LANES_FUNDING`, 74), checking that the
+  transaction hashes to `funding_txid` and that each lane's output pays the channel's 2-of-2
+  explicitly and unblinded in its distinct asset and value. The opener's device requires that check
+  before signing any kickoff, state, swap, close or funding spend; the accepter's device allows
+  only the opening kickoffs and state 0 (paying this side nothing in any further lane) before the
+  funding transaction is shown, and refuses every state past state 0, any further-lane balance for
+  this side, any swap and any close until `CHECK_SYM_LANES_FUNDING` confirms the lanes against the
+  funding transaction (the host must support message 74 before an enforcing device is used on
+  existing multi-asset channels). Once checked, the lanes are fixed and any later request naming
+  other lanes is refused. A lane's kickoff (69) is signed as lane 0's, in the lane's asset for its
+  whole value.
+  Each state (`SIGN_SYM_LANES_STATE`, 75) is held lane by lane
   as a one-asset state is: every lane's outputs are this side's balance, the peer's or one HTLC of
   that lane, adding up to the lane's value, and what the state leaves this side in each lane is
   held to the payments it approved in that lane's asset. A lane that falls with no payment of ours

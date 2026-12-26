@@ -16,9 +16,11 @@
  * expires: after its block, and a few blocks' grace, a swap for it is
  * refused. */
 #include "config.h"
+#include <bitcoin/block.h>
 #include <bitcoin/signature.h>
 #include <common/amount.h>
 #include <common/sym_lanes.h>
+#include <lightningd/chaintopology.h>
 
 struct channel;
 struct command;
@@ -55,6 +57,19 @@ struct sym_lanes_info {
 	 * saved. */
 	struct bitcoin_txid *onchaind_txid;
 	bool kicked;
+	/* Async funding check (hsmd_check_sym_lanes_funding) state; never
+	 * saved. */
+	u64 funding_check_seq;
+	bool funding_check_inflight;
+	bool funding_check_retry;
+	struct txlocator funding_check_loc;
+	struct bitcoin_blkid funding_check_blkid;
+	bool funding_check_have_blkid;
+	void (*funding_check_cb)(struct lightningd *, struct channel *,
+				 const struct txlocator *);
+	bool close_check_inflight;
+	bool close_check_retry;
+	void (*close_check_cb)(struct lightningd *, struct channel *);
 };
 
 bool channel_is_sym_lanes(const struct channel *channel);
@@ -65,11 +80,39 @@ void sym_lanes_attach(struct channel *channel, const struct sym_lane *lanes,
 		      const struct bitcoin_signature *sigs,
 		      const struct bitcoin_signature *local_sigs);
 
-/* Is every other lane's output in the funding transaction, to the funding
- * script, in its asset, for its amount, all explicit?  NULL if so. */
+/* Is every lane's output in the funding transaction, to the funding script,
+ * in its asset, for its amount, all explicit with a null nonce?  NULL if so. */
 const char *sym_lanes_check_funding(const tal_t *ctx,
 				    const struct channel *channel,
 				    const struct bitcoin_tx *tx);
+
+/* Show the funding transaction to the signer asynchronously
+ * (hsmd_check_sym_lanes_funding) so it verifies every lane's script, asset
+ * and value directly against it without stalling block processing.  Returns
+ * true if an async check was queued (calling @cb once the signer accepts and
+ * the confirmation is still valid), or false if the signer does not support
+ * the check so the caller should proceed synchronously. */
+bool sym_lanes_check_funding_async(struct lightningd *ld,
+				   struct channel *channel,
+				   const struct bitcoin_tx *tx,
+				   const struct txlocator *loc,
+				   void (*cb)(struct lightningd *,
+					      struct channel *,
+					      const struct txlocator *));
+
+/* Retry a previously refused async funding check if the funding transaction
+ * is still confirmed at its saved location. */
+void sym_lanes_retry_funding_check(struct lightningd *ld,
+				   struct channel *channel);
+
+/* Show a lanes channel's funding transaction to the signer asynchronously
+ * before rebroadcasting a mutual close (e.g. after upgrading from an older
+ * signer store).  Calls @cb once the signer accepts (or synchronously if the
+ * signer does not support the check or the funding tx is unavailable). */
+void sym_lanes_check_funding_for_close_async(struct lightningd *ld,
+					     struct channel *channel,
+					     void (*cb)(struct lightningd *,
+							struct channel *));
 
 /* Watch every other lane's funding output: a spend of one, whoever made it,
  * takes the channel to chain. */

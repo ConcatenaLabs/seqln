@@ -790,8 +790,13 @@ static u8 *funder_channel_start(struct state *state, u8 channel_flags,
 	 * `minimum_depth` and use ours instead. Otherwise we use the
 	 * old behavior of using their value and both side will wait
 	 * for that number of confirmations. */
-	if (feature_negotiated(state->our_features, state->their_features,
-			       OPT_ZEROCONF)) {
+	/* SEQUENTIA: a settle-clock or multi-asset channel's funding is mined
+	 * before it locks in, on either side. */
+	if (channel_type_has(state->channel_type, OPT_SEQ_SYMMETRIC_CLOCK)
+	    || channel_type_has(state->channel_type, OPT_SEQ_SYMMETRIC_LANES)) {
+		state->minimum_depth = their_mindepth ? their_mindepth : 1;
+	} else if (feature_negotiated(state->our_features, state->their_features,
+				      OPT_ZEROCONF)) {
 		status_debug(
 		    "We negotiated option_zeroconf, using our minimum_depth=%d",
 		    state->minimum_depth);
@@ -801,11 +806,6 @@ static u8 *funder_channel_start(struct state *state, u8 channel_flags,
 	} else {
 		state->minimum_depth = their_mindepth;
 	}
-	/* SEQUENTIA: a settle-clock channel's funding is mined before it
-	 * locks in, on either side (their_mindepth is not zero, above). */
-	if (channel_type_has(state->channel_type, OPT_SEQ_SYMMETRIC_CLOCK)
-	    && state->minimum_depth == 0)
-		state->minimum_depth = their_mindepth;
 
 	/* Update the billboard with our infos */
 	peer_billboard(false,
@@ -1066,6 +1066,31 @@ static bool funder_finalize_channel_setup(struct state *state,
 		if (!fromwire_hsmd_check_sym_clock_funding_reply(msg)) {
 			negotiation_failed(state, "The signer refused the"
 					   " settle clock's funding");
+			return false;
+		}
+	}
+
+	/* SEQUENTIA: a multi-asset channel's funding goes to the signer before
+	 * it signs any kickoff or state, so it learns each lane's asset and
+	 * value from the funding transaction itself (common/sym_lanes.h). */
+	if (tal_count(state->sym_lanes) && state->sym_funding_tx) {
+		size_t n = tal_count(state->sym_lanes);
+		u32 *outnums = tal_arr(tmpctx, u32, n);
+		bool ok;
+
+		for (size_t l = 0; l < n; l++)
+			outnums[l] = state->sym_lanes[l].outnum;
+		msg = towire_hsmd_check_sym_lanes_funding(NULL, NULL, 0,
+							  linearize_tx(tmpctx,
+								       state->sym_funding_tx),
+							  &state->funding,
+							  outnums);
+		wire_sync_write(HSM_FD, take(msg));
+		msg = wire_sync_read(tmpctx, HSM_FD);
+		if (!fromwire_hsmd_check_sym_lanes_funding_reply(msg, &ok)
+		    || !ok) {
+			negotiation_failed(state, "The signer refused the"
+					   " lanes' funding");
 			return false;
 		}
 	}
@@ -1615,6 +1640,12 @@ static u8 *fundee_channel(struct state *state, const u8 *open_channel_msg)
 		state->sym_issuer->txid = open_tlvs->sym_issuer->txid;
 		state->sym_issuer->n = open_tlvs->sym_issuer->outnum;
 	}
+	if (channel_type_has(state->channel_type, OPT_SEQ_SYMMETRIC_LANES)
+	    && channel_type_has(state->channel_type, OPT_ZEROCONF)) {
+		negotiation_failed(state, "A multi-asset channel's funding"
+				   " must be mined before it locks in");
+		return NULL;
+	}
 
 	/* BOLT #2:
 	 *
@@ -1770,9 +1801,10 @@ static u8 *fundee_channel(struct state *state, const u8 *open_channel_msg)
 		return NULL;
 	}
 
-	/* SEQUENTIA: we check a settle-clock channel's funding once mined,
-	 * before it locks in. */
-	if (state->sym_issuer && state->minimum_depth == 0)
+	/* SEQUENTIA: we check a settle-clock or multi-asset channel's funding
+	 * once mined, before it locks in. */
+	if ((state->sym_issuer || tal_count(state->sym_lanes))
+	    && state->minimum_depth == 0)
 		state->minimum_depth = 1;
 
 	if (!state->upfront_shutdown_script[LOCAL])

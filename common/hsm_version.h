@@ -45,6 +45,7 @@
  * v6 with approve_sym_swap and the lanes of a state's HTLCs (Sequentia several assets per channel): 3c9d619aef1da10a4642a263875dd77f55eb375c35ddf8afa578c414fa0dc87f
  * v6 with the settle-clock kickoff and states (Sequentia symmetric channels): d3215dfd7c25d306217e1b7eb73d79d1b3693163a876c3365ac3b82ae4edb6a6
  * v6 with the settle clock's funding check (Sequentia symmetric channels): 92653459a94fce1671f85b6e0118a2e8e32be0ba10de5aa887075a07d8a1ac50
+ * v6 with the lanes funding check (Sequentia several assets per channel): 0b2edc893bacd4da16bc0571cf4be901a3517bfc0ffc4c680e57266f055e4652
  */
 #define HSM_MIN_VERSION 5
 #define HSM_MAX_VERSION 6

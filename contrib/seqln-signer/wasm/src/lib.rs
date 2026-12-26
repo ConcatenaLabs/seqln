@@ -476,6 +476,7 @@ impl Signer {
             // type (a symmetric channel's states are refused until then).
             option_sym: false,
             lanes: Vec::new(),
+            lanes_funding_checked: false,
             option_sym_lanes: None,
             // So is the settle clock; its issuer and seed with the clock's
             // first state.

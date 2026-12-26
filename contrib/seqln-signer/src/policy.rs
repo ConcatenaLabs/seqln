@@ -275,11 +275,17 @@ pub struct ChannelState {
     /// first one, unless it already holds lanes ([`Self::is_lanes`]).
     pub option_sym_lanes: Option<bool>,
     /// The channel's further lanes, one per asset beside its own, each its
-    /// own output of the funding transaction to the same 2-of-2. Learnt from
-    /// the first request that names them (a lane's kickoff, which also gives
-    /// its output, or a state) and never replaced: a later request naming
-    /// other lanes is refused.
+    /// own output of the funding transaction to the same 2-of-2. Verified
+    /// directly against the funding transaction (`CHECK_SYM_LANES_FUNDING`)
+    /// before any state past state 0, any non-zero further-lane balance,
+    /// any swap, any mutual close, or (for the opener) any kickoff, state,
+    /// or funding spend is signed.
     pub lanes: Vec<Lane>,
+    /// Whether this device has verified the channel's funding transaction
+    /// (`CHECK_SYM_LANES_FUNDING`): lane 0's output and every further lane's
+    /// output in that transaction, each paying this channel's 2-of-2
+    /// explicitly and unblinded in its asset and value. Never cleared.
+    pub lanes_funding_checked: bool,
     /// `option_seq_symmetric_clock`: the symmetric type with its settle
     /// clock (`crate::sym::Clock`): KO and every state output hold one atom
     /// of a marker the funding issued, and a clock holds the capacity.
@@ -489,6 +495,7 @@ impl ChannelState {
         if self.lanes.is_empty() {
             self.lanes = old.lanes.clone();
         }
+        self.lanes_funding_checked |= old.lanes_funding_checked;
         if self.option_sym_lanes.is_none() {
             self.option_sym_lanes = old.option_sym_lanes;
         }
@@ -546,6 +553,7 @@ impl ChannelState {
             && self.credit.is_none()
             && self.credit_enforceable.is_none()
             && self.lanes.is_empty()
+            && !self.lanes_funding_checked
             && self.clock_issuer.is_none()
             && self.clock_seed.is_none()
             && self.broadcast_from.is_none()
@@ -901,11 +909,13 @@ pub const CHSTORE_MAGIC: [u8; 4] = *b"SQCH";
 /// version 11 encodes one). Version 19 adds, after that, each channel's
 /// pending swap approvals (count(1), then per swap: give_asset(33),
 /// give_msat(8), take_asset(33), take_msat(8), at(8), and used bitmask(1):
-/// bit 0 = local applied, bit 1 = remote applied).
-/// Versions 1 to 18 still import (the fields they lack unknown); each channel of a store older
+/// bit 0 = local applied, bit 1 = remote applied). Version 20 adds, after
+/// that, whether this device verified the channel's multi-asset funding
+/// transaction (`lanes_funding_checked`, 1 byte).
+/// Versions 1 to 19 still import (the fields they lack unknown); each channel of a store older
 /// than version 6, written by a device that validated nothing, predates
 /// validation.
-pub const CHSTORE_VERSION: u8 = 19;
+pub const CHSTORE_VERSION: u8 = 20;
 
 /// The first store version a validating device wrote.
 pub const CHSTORE_FIRST_VALIDATING: u8 = 6;
@@ -1148,6 +1158,10 @@ pub fn encode_channel_store(store: &ChannelStore) -> Vec<u8> {
             out.extend_from_slice(&sw.at.to_le_bytes());
             out.push((sw.used[0] as u8) | ((sw.used[1] as u8) << 1));
         }
+        let checked = st.lanes_funding_checked
+            && !st.lanes.is_empty()
+            && st.lanes.iter().all(|l| l.outnum.is_some());
+        out.push(checked as u8);
     }
     push_ledger(&mut out, &store.ledger);
     out.extend_from_slice(&(store.close_txids.len() as u16).to_le_bytes());
@@ -1356,6 +1370,7 @@ pub fn decode_channel_store(bytes: &[u8]) -> Result<DecodedStore, String> {
             credit_enforceable: None,
             option_sym_lanes: None,
             lanes: Vec::new(),
+            lanes_funding_checked: false,
             option_sym_clock: false,
             clock_issuer: None,
             clock_seed: None,
@@ -1535,6 +1550,21 @@ pub fn decode_channel_store(bytes: &[u8]) -> Result<DecodedStore, String> {
                     at,
                     used: [(used_bits & 1) != 0, (used_bits & 2) != 0],
                 });
+            }
+        }
+        if version >= 20 {
+            st.lanes_funding_checked = match r.u8()? {
+                0 => false,
+                1 => true,
+                v => return Err(format!("bad lanes-funding-checked flag {v} in channel-store blob")),
+            };
+            if st.lanes_funding_checked
+                && (st.lanes.is_empty() || st.lanes.iter().any(|l| l.outnum.is_none()))
+            {
+                return Err(
+                    "lanes_funding_checked requires known lanes with output indices in a channel-store blob"
+                        .to_string(),
+                );
             }
         }
         out.push(((node_id, dbid), st));
@@ -2570,6 +2600,9 @@ pub fn validate_lanes_close(
 ) -> Result<(), String> {
     if st.lanes.is_empty() {
         return Err("the channel holds one asset, the close spends several outputs".to_string());
+    }
+    if !st.lanes_funding_checked {
+        return Err("the channel's funding transaction is not checked yet".to_string());
     }
     if tx.network != Network::Elements || tx.inputs.len() != 1 + st.lanes.len() {
         return Err(format!(

@@ -12,8 +12,9 @@
 #include <common/pseudorand.h>
 #include <common/sym_scripts.h>
 #include <connectd/connectd_wiregen.h>
-#include <lightningd/chaintopology.h>
+#include <hsmd/hsmd_wiregen.h>
 #include <lightningd/channel.h>
+#include <lightningd/hsm_control.h>
 #include <lightningd/jsonrpc.h>
 #include <lightningd/lightningd.h>
 #include <lightningd/onchain_control.h>
@@ -63,6 +64,14 @@ void sym_lanes_attach(struct channel *channel, const struct sym_lane *lanes,
 	info->spends = NULL;
 	info->onchaind_txid = NULL;
 	info->kicked = false;
+	info->funding_check_seq = 0;
+	info->funding_check_inflight = false;
+	info->funding_check_retry = false;
+	info->funding_check_have_blkid = false;
+	info->funding_check_cb = NULL;
+	info->close_check_inflight = false;
+	info->close_check_retry = false;
+	info->close_check_cb = NULL;
 	tal_free(channel->sym_lanes);
 	channel->sym_lanes = info;
 	sym_lanes_save(channel);
@@ -154,6 +163,13 @@ const char *sym_lanes_check_funding(const tal_t *ctx,
 {
 	const u8 *spk = lane_funding_spk(tmpctx, channel);
 
+	if (channel->funding.n >= tx->wtx->num_outputs)
+		return tal_fmt(ctx, "no output %u for lane 0",
+			       channel->funding.n);
+	if (tx->wtx->outputs[channel->funding.n].nonce_len != 0)
+		return tal_fmt(ctx, "output %u, lane 0's, has a non-null nonce",
+			       channel->funding.n);
+
 	for (size_t l = 1; l < channel_num_lanes(channel); l++) {
 		const struct sym_lane *lane = &channel->sym_lanes->lanes[l - 1];
 		const struct wally_tx_output *o;
@@ -166,6 +182,9 @@ const char *sym_lanes_check_funding(const tal_t *ctx,
 		if (!memeq(o->script, o->script_len, spk, tal_bytelen(spk)))
 			return tal_fmt(ctx, "output %u, lane %zu's, does not"
 				       " pay the channel", lane->outnum, l);
+		if (o->nonce_len != 0)
+			return tal_fmt(ctx, "output %u, lane %zu's, has a"
+				       " non-null nonce", lane->outnum, l);
 		a = wally_tx_output_get_amount(o);
 		if (!amount_asset_is(&a, lane->asset)
 		    || !amount_asset_extract_value(tmpctx, &a)
@@ -177,6 +196,256 @@ const char *sym_lanes_check_funding(const tal_t *ctx,
 				       fmt_asset_id(tmpctx, lane->asset));
 	}
 	return NULL;
+}
+
+struct lanes_funding_check {
+	struct lightningd *ld;
+	struct channel *channel;
+	u64 seq;
+	struct txlocator loc;
+	struct bitcoin_blkid blkid;
+	bool have_blkid;
+	void (*cb)(struct lightningd *, struct channel *,
+		   const struct txlocator *);
+};
+
+static bool funding_still_confirmed_at(struct lightningd *ld,
+				       const struct channel *channel,
+				       const struct txlocator *loc,
+				       const struct bitcoin_blkid *blkid,
+				       bool have_blkid)
+{
+	u32 cur_height = wallet_transaction_height(ld->wallet,
+						   &channel->funding.txid);
+	u32 tip_height = get_block_height(ld->topology);
+
+	if (cur_height == 0 || cur_height != loc->blkheight
+	    || tip_height < loc->blkheight)
+		return false;
+	if (have_blkid && !block_map_get(ld->topology->block_map, blkid))
+		return false;
+	return true;
+}
+
+static void sym_lanes_funding_checked(const u8 *reply,
+				      struct lanes_funding_check *chk)
+{
+	bool ok;
+	struct lightningd *ld = chk->ld;
+	struct channel *channel = chk->channel;
+	struct sym_lanes_info *info = channel->sym_lanes;
+	u64 seq = chk->seq;
+	struct txlocator loc = chk->loc;
+	struct bitcoin_blkid blkid = chk->blkid;
+	bool have_blkid = chk->have_blkid;
+	void (*cb)(struct lightningd *, struct channel *,
+		   const struct txlocator *) = chk->cb;
+
+	tal_free(chk);
+	if (!info || seq != info->funding_check_seq)
+		return;
+	info->funding_check_inflight = false;
+
+	if (!fromwire_hsmd_check_sym_lanes_funding_reply(reply, &ok) || !ok) {
+		log_broken(channel->log,
+			   "The signer refused the lanes' funding %s:"
+			   " holding channel lock-in",
+			   fmt_bitcoin_txid(tmpctx, &channel->funding.txid));
+		if (channel->state == CHANNELD_AWAITING_LOCKIN
+		    || channel->state == CHANNELD_NORMAL)
+			info->funding_check_retry = true;
+		return;
+	}
+
+	if (!funding_still_confirmed_at(ld, channel, &loc, &blkid, have_blkid)) {
+		log_debug(channel->log,
+			  "Lanes funding %s changed while signer checked it"
+			  " (was height %u): ignoring stale lock-in",
+			  fmt_bitcoin_txid(tmpctx, &channel->funding.txid),
+			  loc.blkheight);
+		return;
+	}
+	cb(ld, channel, &loc);
+}
+
+static void sym_lanes_send_funding_check(struct lightningd *ld,
+					 struct channel *channel,
+					 const u8 *raw_tx,
+					 const struct txlocator *loc,
+					 const struct bitcoin_blkid *blkid,
+					 bool have_blkid,
+					 void (*cb)(struct lightningd *,
+						    struct channel *,
+						    const struct txlocator *))
+{
+	struct sym_lanes_info *info = channel->sym_lanes;
+	size_t n = tal_count(info->lanes);
+	u32 *outnums = tal_arr(tmpctx, u32, n);
+	const u8 *msg;
+	struct lanes_funding_check *chk;
+
+	for (size_t l = 0; l < n; l++)
+		outnums[l] = info->lanes[l].outnum;
+	msg = towire_hsmd_check_sym_lanes_funding(NULL, &channel->peer->id,
+						  channel->dbid, raw_tx,
+						  &channel->funding, outnums);
+
+	info->funding_check_seq++;
+	info->funding_check_inflight = true;
+	info->funding_check_retry = false;
+	info->funding_check_loc = *loc;
+	info->funding_check_have_blkid = have_blkid;
+	if (have_blkid)
+		info->funding_check_blkid = *blkid;
+	info->funding_check_cb = cb;
+
+	chk = tal(channel, struct lanes_funding_check);
+	chk->ld = ld;
+	chk->channel = channel;
+	chk->seq = info->funding_check_seq;
+	chk->loc = *loc;
+	chk->have_blkid = have_blkid;
+	if (have_blkid)
+		chk->blkid = *blkid;
+	chk->cb = cb;
+	hsm_req(channel, ld, take(msg), sym_lanes_funding_checked, chk);
+}
+
+bool sym_lanes_check_funding_async(struct lightningd *ld,
+				   struct channel *channel,
+				   const struct bitcoin_tx *tx,
+				   const struct txlocator *loc,
+				   void (*cb)(struct lightningd *,
+					      struct channel *,
+					      const struct txlocator *))
+{
+	struct bitcoin_blkid blkid;
+	bool have_blkid = false;
+
+	if (!channel_is_sym_lanes(channel)
+	    || !hsm_capable(ld, WIRE_HSMD_CHECK_SYM_LANES_FUNDING))
+		return false;
+
+	if (ld->topology && ld->topology->tip
+	    && ld->topology->tip->height == loc->blkheight) {
+		blkid = ld->topology->tip->blkid;
+		have_blkid = true;
+	}
+	sym_lanes_send_funding_check(ld, channel, linearize_tx(tmpctx, tx),
+				     loc, &blkid, have_blkid, cb);
+	return true;
+}
+
+void sym_lanes_retry_funding_check(struct lightningd *ld,
+				   struct channel *channel)
+{
+	struct sym_lanes_info *info;
+	u8 *raw_tx;
+
+	if (!channel_is_sym_lanes(channel)
+	    || !hsm_capable(ld, WIRE_HSMD_CHECK_SYM_LANES_FUNDING))
+		return;
+	info = channel->sym_lanes;
+	if (!info->funding_check_retry || info->funding_check_inflight
+	    || !info->funding_check_cb)
+		return;
+	if (channel->state != CHANNELD_AWAITING_LOCKIN
+	    && channel->state != CHANNELD_NORMAL) {
+		info->funding_check_retry = false;
+		return;
+	}
+	if (!funding_still_confirmed_at(ld, channel, &info->funding_check_loc,
+					&info->funding_check_blkid,
+					info->funding_check_have_blkid)) {
+		info->funding_check_retry = false;
+		return;
+	}
+	raw_tx = wallet_transaction_get_raw(tmpctx, ld->wallet,
+					    &channel->funding.txid);
+	if (!raw_tx)
+		return;
+	sym_lanes_send_funding_check(ld, channel, raw_tx,
+				     &info->funding_check_loc,
+				     &info->funding_check_blkid,
+				     info->funding_check_have_blkid,
+				     info->funding_check_cb);
+}
+
+struct lanes_close_funding_check {
+	struct lightningd *ld;
+	struct channel *channel;
+	void (*cb)(struct lightningd *, struct channel *);
+};
+
+static void sym_lanes_close_funding_checked(const u8 *reply,
+					    struct lanes_close_funding_check *chk)
+{
+	bool ok;
+	struct lightningd *ld = chk->ld;
+	struct channel *channel = chk->channel;
+	struct sym_lanes_info *info = channel->sym_lanes;
+	void (*cb)(struct lightningd *, struct channel *) = chk->cb;
+
+	tal_free(chk);
+	if (info)
+		info->close_check_inflight = false;
+	if (!fromwire_hsmd_check_sym_lanes_funding_reply(reply, &ok) || !ok) {
+		log_broken(channel->log,
+			   "The signer refused the lanes' funding %s:"
+			   " holding mutual close rebroadcast",
+			   fmt_bitcoin_txid(tmpctx, &channel->funding.txid));
+		if (info && channel->state == CLOSINGD_COMPLETE)
+			info->close_check_retry = true;
+		return;
+	}
+	if (info) {
+		info->close_check_retry = false;
+		info->close_check_cb = NULL;
+	}
+	cb(ld, channel);
+}
+
+void sym_lanes_check_funding_for_close_async(struct lightningd *ld,
+					     struct channel *channel,
+					     void (*cb)(struct lightningd *,
+							struct channel *))
+{
+	struct sym_lanes_info *info;
+	u8 *raw_tx;
+	size_t n;
+	u32 *outnums;
+	const u8 *msg;
+	struct lanes_close_funding_check *chk;
+
+	if (!channel_is_sym_lanes(channel)
+	    || !hsm_capable(ld, WIRE_HSMD_CHECK_SYM_LANES_FUNDING)) {
+		cb(ld, channel);
+		return;
+	}
+	info = channel->sym_lanes;
+	if (info->close_check_inflight)
+		return;
+	raw_tx = wallet_transaction_get_raw(tmpctx, ld->wallet,
+					    &channel->funding.txid);
+	if (!raw_tx) {
+		cb(ld, channel);
+		return;
+	}
+	n = tal_count(info->lanes);
+	outnums = tal_arr(tmpctx, u32, n);
+	for (size_t l = 0; l < n; l++)
+		outnums[l] = info->lanes[l].outnum;
+	msg = towire_hsmd_check_sym_lanes_funding(NULL, &channel->peer->id,
+						  channel->dbid, raw_tx,
+						  &channel->funding, outnums);
+	info->close_check_inflight = true;
+	info->close_check_retry = false;
+	info->close_check_cb = cb;
+	chk = tal(channel, struct lanes_close_funding_check);
+	chk->ld = ld;
+	chk->channel = channel;
+	chk->cb = cb;
+	hsm_req(channel, ld, take(msg), sym_lanes_close_funding_checked, chk);
 }
 
 /* A lane's funding output is spent: if the channel is not on chain yet,
@@ -844,9 +1113,25 @@ void sym_lanes_notify_new_block(struct lightningd *ld)
 		list_for_each(&peer->channels, channel, list) {
 			struct sym_lanes_info *info = channel->sym_lanes;
 
-			if (info && info->req
+			if (!info)
+				continue;
+			if (info->req
 			    && height > info->req_expiry + SYM_SWAP_GRACE)
 				req_done(channel, "The swap expired");
+			if (info->funding_check_retry)
+				sym_lanes_retry_funding_check(ld, channel);
+			if (info->close_check_retry
+			    && !info->close_check_inflight
+			    && info->close_check_cb) {
+				if (channel->state == CLOSINGD_COMPLETE)
+					sym_lanes_check_funding_for_close_async(
+						ld, channel,
+						info->close_check_cb);
+				else {
+					info->close_check_retry = false;
+					info->close_check_cb = NULL;
+				}
+			}
 		}
 	}
 }

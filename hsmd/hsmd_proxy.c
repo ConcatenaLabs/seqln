@@ -110,6 +110,7 @@ static const tal_t *prime_ctx;
 static struct primed_req *primed_init;
 static u8 *primed_init_reply;
 static UINTMAP(struct primed_req *) primed_setup; /* dbid -> setup_channel */
+static UINTMAP(struct primed_req *) primed_lanes_funding; /* dbid -> check_sym_lanes_funding */
 
 /* Public base keys cached from the signer's authenticated WIRE_HSMD_INIT_REPLY_V4.
  * Answering pubkey derivation checks from these verifies process-independent
@@ -661,6 +662,9 @@ static void save_priming(void)
 	for (r = uintmap_first(&primed_setup, &dbid); r;
 	     r = uintmap_after(&primed_setup, &dbid))
 		append_record(&buf, r);
+	for (r = uintmap_first(&primed_lanes_funding, &dbid); r;
+	     r = uintmap_after(&primed_lanes_funding, &dbid))
+		append_record(&buf, r);
 
 	path = priming_path(tmpctx);
 	tmp = tal_fmt(tmpctx, "%s.tmp", path);
@@ -704,6 +708,64 @@ static bool take_u64be(const u8 **p, size_t *left, u64 *v)
 	for (size_t i = 0; i < 8; i++)
 		*v = (*v << 8) | b[i];
 	return true;
+}
+
+/*~ Extract the funding outpoint from a cached SETUP_CHANNEL message. */
+static bool setup_msg_funding(const u8 *msg, struct bitcoin_outpoint *out)
+{
+	bool is_outbound;
+	struct amount_sat channel_value;
+	struct amount_msat push_value;
+	u16 funding_txout, local_delay, remote_delay;
+	u8 *local_shutdown, *remote_shutdown;
+	u32 *local_shutdown_idx;
+	struct basepoints remote_basepoints;
+	struct pubkey remote_funding_pubkey;
+	struct channel_type *channel_type;
+	struct tlv_hsmd_setup_channel_tlvs *tlvs;
+
+	if (!fromwire_hsmd_setup_channel(tmpctx, msg, &is_outbound,
+					 &channel_value, &push_value,
+					 &out->txid, &funding_txout,
+					 &local_delay, &local_shutdown,
+					 &local_shutdown_idx,
+					 &remote_basepoints,
+					 &remote_funding_pubkey,
+					 &remote_delay, &remote_shutdown,
+					 &channel_type, &tlvs))
+		return false;
+	out->n = funding_txout;
+	return true;
+}
+
+/*~ Extract the funding outpoint from a cached CHECK_SYM_LANES_FUNDING message. */
+static bool lanes_msg_funding(const u8 *msg, struct bitcoin_outpoint *out)
+{
+	struct node_id *peer_id;
+	u64 msg_dbid;
+	u8 *tx;
+	u32 *lane_outnums;
+
+	return fromwire_hsmd_check_sym_lanes_funding(tmpctx, msg, &peer_id,
+						     &msg_dbid, &tx, out,
+						     &lane_outnums);
+}
+
+/*~ Drop any cached lanes funding check for @dbid whose funding outpoint does
+ * not match @setup_msg (e.g., when a dbid is reused after a failed open). */
+static void prune_mismatched_lanes_priming(u64 dbid, const u8 *setup_msg)
+{
+	struct primed_req *lanes_req = uintmap_get(&primed_lanes_funding, dbid);
+	struct bitcoin_outpoint setup_out, lanes_out;
+
+	if (!lanes_req)
+		return;
+	if (!setup_msg_funding(setup_msg, &setup_out)
+	    || !lanes_msg_funding(lanes_req->msg, &lanes_out)
+	    || !bitcoin_outpoint_eq(&setup_out, &lanes_out)) {
+		uintmap_del(&primed_lanes_funding, dbid);
+		tal_free(lanes_req);
+	}
 }
 
 /*~ Restore the priming cache written by save_priming.  Called once at startup,
@@ -775,8 +837,58 @@ static void load_priming(void)
 						   dbid, caps, msg));
 			n++;
 			break;
+		case WIRE_HSMD_CHECK_SYM_LANES_FUNDING: {
+			struct node_id *peer_id;
+			u64 msg_dbid, key_dbid;
+			u8 *tx;
+			struct bitcoin_outpoint funding;
+			u32 *lane_outnums;
+
+			if (!fromwire_hsmd_check_sym_lanes_funding(tmpctx, msg,
+								   &peer_id,
+								   &msg_dbid,
+								   &tx,
+								   &funding,
+								   &lane_outnums))
+				break;
+			key_dbid = peer_id ? msg_dbid : dbid;
+			old = uintmap_get(&primed_lanes_funding, key_dbid);
+			if (old) {
+				uintmap_del(&primed_lanes_funding, key_dbid);
+				tal_free(old);
+			}
+			uintmap_add(&primed_lanes_funding, key_dbid,
+				    new_primed_req(prime_ctx, is_main, &id,
+						   dbid, caps, msg));
+			n++;
+			break;
+		}
 		default:
 			break;
+		}
+	}
+	{
+		struct primed_req *pr;
+		u64 dbid;
+		u64 *stale = tal_arr(tmpctx, u64, 0);
+
+		for (pr = uintmap_first(&primed_lanes_funding, &dbid); pr;
+		     pr = uintmap_after(&primed_lanes_funding, &dbid)) {
+			struct primed_req *setup = uintmap_get(&primed_setup, dbid);
+			struct bitcoin_outpoint setup_out, lanes_out;
+
+			if (setup
+			    && (!setup_msg_funding(setup->msg, &setup_out)
+				|| !lanes_msg_funding(pr->msg, &lanes_out)
+				|| !bitcoin_outpoint_eq(&setup_out, &lanes_out)))
+				tal_arr_expand(&stale, dbid);
+		}
+		for (size_t i = 0; i < tal_count(stale); i++) {
+			pr = uintmap_get(&primed_lanes_funding, stale[i]);
+			if (pr) {
+				uintmap_del(&primed_lanes_funding, stale[i]);
+				tal_free(pr);
+			}
 		}
 	}
 	if (n)
@@ -812,14 +924,53 @@ static void remember_priming(bool is_main, const struct node_id *id, u64 dbid,
 		uintmap_add(&primed_setup, dbid,
 			    new_primed_req(prime_ctx, is_main, id, dbid,
 					   capabilities, msg_in));
+		prune_mismatched_lanes_priming(dbid, msg_in);
 		break;
-	case WIRE_HSMD_FORGET_CHANNEL:
+	case WIRE_HSMD_CHECK_SYM_LANES_FUNDING: {
+		struct node_id *peer_id;
+		u64 msg_dbid, key_dbid;
+		u8 *tx;
+		struct bitcoin_outpoint funding;
+		u32 *lane_outnums;
+		bool ok;
+
+		if (!fromwire_hsmd_check_sym_lanes_funding_reply(reply, &ok)
+		    || !ok)
+			return;
+		if (!fromwire_hsmd_check_sym_lanes_funding(tmpctx, msg_in,
+							   &peer_id, &msg_dbid,
+							   &tx, &funding,
+							   &lane_outnums))
+			return;
+		key_dbid = peer_id ? msg_dbid : dbid;
+		old = uintmap_get(&primed_lanes_funding, key_dbid);
+		if (old) {
+			uintmap_del(&primed_lanes_funding, key_dbid);
+			tal_free(old);
+		}
+		uintmap_add(&primed_lanes_funding, key_dbid,
+			    new_primed_req(prime_ctx, is_main, id, dbid,
+					   capabilities, msg_in));
+		break;
+	}
+	case WIRE_HSMD_FORGET_CHANNEL: {
+		struct node_id fid;
+		u64 fdbid = dbid;
+
+		if (fromwire_hsmd_forget_channel(msg_in, &fid, &fdbid))
+			dbid = fdbid;
 		old = uintmap_get(&primed_setup, dbid);
 		if (old) {
 			uintmap_del(&primed_setup, dbid);
 			tal_free(old);
 		}
+		old = uintmap_get(&primed_lanes_funding, dbid);
+		if (old) {
+			uintmap_del(&primed_lanes_funding, dbid);
+			tal_free(old);
+		}
 		break;
+	}
 	default:
 		return;
 	}
@@ -941,11 +1092,16 @@ static bool have_prime_time = false;
  * a deadline so priming a silent/half-dead reconnect can never wedge either; we
  * pass watch_fd=-1 (a newcomer racing the ~ms priming window is handled by the
  * next evict tick). */
-static bool replay_priming(const struct primed_req *p, const u8 *expect_reply)
+static bool replay_priming(const struct primed_req *p, const u8 *expect_reply,
+			   bool *refused)
 {
 	struct timemono deadline
 		= timemono_add(time_mono(), time_from_msec(op_timeout_ms()));
+	enum hsmd_wire reqt = fromwire_peektype(p->msg);
 	u8 *reply;
+
+	if (refused)
+		*refused = false;
 
 	if (signer_noise_write_request_poll(signer_noise, p->is_main, &p->id,
 					    p->dbid, p->capabilities, p->msg,
@@ -956,6 +1112,47 @@ static bool replay_priming(const struct primed_req *p, const u8 *expect_reply)
 		return false;
 	if (!reply)
 		return false;
+
+	if (tal_bytelen(reply) == 0) {
+		if (reqt == WIRE_HSMD_SETUP_CHANNEL)
+			status_unusual("hsmd-proxy: reconnected device refused"
+				       " replayed %s (dbid=%"PRIu64")",
+				       hsmd_wire_name(reqt), p->dbid);
+		else
+			status_broken("hsmd-proxy: reconnected device REFUSED"
+				      " replayed %s (dbid=%"PRIu64")",
+				      hsmd_wire_name(reqt), p->dbid);
+		if (expect_reply)
+			return false;
+		if (refused)
+			*refused = true;
+		return true;
+	}
+
+	if (reqt == WIRE_HSMD_CHECK_SYM_LANES_FUNDING) {
+		bool ok;
+
+		if (!fromwire_hsmd_check_sym_lanes_funding_reply(reply, &ok)
+		    || !ok) {
+			status_broken("hsmd-proxy: reconnected device REFUSED"
+				      " replayed %s (dbid=%"PRIu64")",
+				      hsmd_wire_name(reqt), p->dbid);
+			if (refused)
+				*refused = true;
+		}
+		return true;
+	}
+
+	if (reqt == WIRE_HSMD_SETUP_CHANNEL
+	    && !fromwire_hsmd_setup_channel_reply(reply)) {
+		status_unusual("hsmd-proxy: unexpected reply %s for replayed"
+			       " %s (dbid=%"PRIu64")",
+			       hsmd_wire_name(fromwire_peektype(reply)),
+			       hsmd_wire_name(reqt), p->dbid);
+		if (refused)
+			*refused = true;
+		return true;
+	}
 
 	/*~ A7: guard IDENTITY, not the whole reply.  The original device's INIT
 	 * reply is compared to the reconnecting device's, but only on the
@@ -1005,23 +1202,46 @@ static bool prime_device(void)
 {
 	struct primed_req *p;
 	u64 dbid;
+	unsigned int refused_setup = 0, refused_lanes = 0;
 
 	/* Device dropped before it was ever INIT'd: nothing to replay; the live
 	 * request that follows (the INIT itself) will prime it. */
 	if (!primed_init)
 		return true;
 
-	if (!replay_priming(primed_init, primed_init_reply))
+	if (!replay_priming(primed_init, primed_init_reply, NULL))
 		return false;
 
 	for (p = uintmap_first(&primed_setup, &dbid); p;
 	     p = uintmap_after(&primed_setup, &dbid)) {
-		if (!replay_priming(p, NULL))
+		bool refused = false;
+		if (!replay_priming(p, NULL, &refused))
 			return false;
+		if (refused)
+			refused_setup++;
 	}
 
-	status_unusual("hsmd-proxy: reconnected device re-primed (INIT +"
-		       " tracked channels); resuming service");
+	for (p = uintmap_first(&primed_lanes_funding, &dbid); p;
+	     p = uintmap_after(&primed_lanes_funding, &dbid)) {
+		bool refused = false;
+		if (!replay_priming(p, NULL, &refused))
+			return false;
+		if (refused)
+			refused_lanes++;
+	}
+
+	if (refused_lanes)
+		status_broken("hsmd-proxy: reconnected device re-primed with"
+			      " %u refused lanes funding check(s) and %u"
+			      " refused setup(s); resuming service",
+			      refused_lanes, refused_setup);
+	else if (refused_setup)
+		status_unusual("hsmd-proxy: reconnected device re-primed with"
+			       " %u refused channel setup(s); resuming service",
+			       refused_setup);
+	else
+		status_unusual("hsmd-proxy: reconnected device re-primed (INIT +"
+			       " tracked channels); resuming service");
 	return true;
 }
 
@@ -1553,6 +1773,7 @@ static struct io_plan *handle_memleak(struct io_conn *conn,
 	memleak_ptr(memtable, primed_init_reply);
 	memleak_ptr(memtable, cached_bip86_base);
 	memleak_scan_uintmap(memtable, &primed_setup);
+	memleak_scan_uintmap(memtable, &primed_lanes_funding);
 
 	memleak_ptr(memtable, dev_force_privkey);
 	memleak_ptr(memtable, dev_force_bip32_seed);
@@ -1775,6 +1996,7 @@ static struct io_plan *handle_client(struct io_conn *conn, struct client *c)
 	case WIRE_HSMD_SIGN_SYM_STATE:
 	case WIRE_HSMD_SIGN_SYM_CLOCK_STATE:
 	case WIRE_HSMD_CHECK_SYM_CLOCK_FUNDING:
+	case WIRE_HSMD_CHECK_SYM_LANES_FUNDING:
 	case WIRE_HSMD_SIGN_SYM_HTLC:
 	case WIRE_HSMD_SIGN_SYM_LANES_STATE:
 	case WIRE_HSMD_SIGN_MUTUAL_CLOSE_LANES_TX:
@@ -1830,6 +2052,7 @@ static struct io_plan *handle_client(struct io_conn *conn, struct client *c)
 	case WIRE_HSMD_SIGN_SYM_STATE_REPLY:
 	case WIRE_HSMD_SIGN_SYM_CLOCK_STATE_REPLY:
 	case WIRE_HSMD_CHECK_SYM_CLOCK_FUNDING_REPLY:
+	case WIRE_HSMD_CHECK_SYM_LANES_FUNDING_REPLY:
 	case WIRE_HSMD_SIGN_SYM_LANES_STATE_REPLY:
 	case WIRE_HSMD_SIGN_MUTUAL_CLOSE_LANES_TX_REPLY:
 	case WIRE_HSMD_APPROVE_SYM_SWAP_REPLY:
@@ -1922,6 +2145,7 @@ int main(int argc, char *argv[])
 	status_setup_async(status_conn);
 	uintmap_init(&clients);
 	uintmap_init(&primed_setup);
+	uintmap_init(&primed_lanes_funding);
 	/* Long-lived home for the LISTEN-mode reconnect priming cache. */
 	prime_ctx = tal(NULL, char);
 
