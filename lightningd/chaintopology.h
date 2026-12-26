@@ -42,6 +42,7 @@ struct outgoing_tx {
 	struct bitcoin_txid txid;
 	struct bitcoin_txid *prev_txids;
 	bool in_map;
+	bool sent_once;
 	u32 minblock;
 	bool allowhighfees;
 	const char *cmd_id;

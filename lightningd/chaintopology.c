@@ -212,6 +212,7 @@ static void rebroadcast_txs(struct chain_topology *topo)
 		txrb->num_rebroadcast_remaining = num_rebroadcast_remaining;
 		(*num_rebroadcast_remaining)++;
 		tal_add_destructor2(txrb, destroy_tx_broadcast, topo);
+		otx->sent_once = true;
 		bitcoind_sendrawtx(txrb, topo->bitcoind,
 				   tal_strdup_or_null(tmpctx, otx->cmd_id),
 				   fmt_bitcoin_tx(tmpctx, otx->tx),
@@ -308,6 +309,7 @@ void outgoing_tx_replace(struct outgoing_tx *otx,
 		return;
 
 	wallet_transaction_add(topo->ld->wallet, otx->tx->wtx, 0, 0);
+	otx->sent_once = true;
 	bitcoind_sendrawtx(otx, topo->bitcoind,
 			   tal_strdup_or_null(tmpctx, otx->cmd_id),
 			   fmt_bitcoin_tx(tmpctx, otx->tx),
@@ -336,6 +338,7 @@ void broadcast_tx_(const tal_t *ctx,
 	bitcoin_txid(tx, &otx->txid);
 	otx->prev_txids = NULL;
 	otx->in_map = false;
+	otx->sent_once = false;
 	otx->tx = clone_bitcoin_tx(otx, tx);
 	otx->minblock = minblock;
 	otx->allowhighfees = allowhighfees;
@@ -366,6 +369,7 @@ void broadcast_tx_(const tal_t *ctx,
 		  cmd_id ? " for " : "", cmd_id ? cmd_id : "");
 
 	wallet_transaction_add(topo->ld->wallet, tx->wtx, 0, 0);
+	otx->sent_once = true;
 	bitcoind_sendrawtx(otx, topo->bitcoind, otx->cmd_id,
 			   fmt_bitcoin_tx(tmpctx, otx->tx),
 			   allowhighfees,
