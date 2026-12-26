@@ -22,3 +22,5 @@ ALL_PROGRAMS += speculad/speculad
 $(SPECULAD_OBJS): speculad/Makefile
 
 speculad/speculad: $(SPECULAD_OBJS) libcommon.a
+
+include speculad/test/Makefile
