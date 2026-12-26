@@ -162,7 +162,7 @@ MAXLAT=0; RESYNC=0; WEDGE=0
 record(){ local ms=$1; [ "$ms" -gt "$MAXLAT" ] && MAXLAT=$ms; }
 check_height(){ local h; h=$(jget blockheight); [ -z "$h" ] && return
   if [ "$h" -lt "$H0" ]; then RESYNC=1; log "  !! blockheight went BACKWARD ($h < $H0) = RESYNC"; fi }
-sign_ok(){ probe_device; }
+sign_ok(){ probe_device "${1:-0}"; }
 
 # ---------------------------------------------------------------------------
 # PHASE 1: N clean disconnect/reconnect cycles (simulate refresh/sleep).
