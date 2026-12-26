@@ -1,21 +1,178 @@
 #include "config.h"
 #include <ccan/err/err.h>
 #include <ccan/fdpass/fdpass.h>
+#include <ccan/list/list.h>
 #include <ccan/tal/str/str.h>
 #include <common/bolt12_id.h>
+#include <common/daemon_conn.h>
 #include <common/errcode.h>
 #include <common/hsm_capable.h>
 #include <common/hsm_secret.h>
 #include <common/hsm_version.h>
 #include <common/json_command.h>
+#include <common/memleak.h>
+#include <common/timeout.h>
+#include <db/exec.h>
 #include <errno.h>
 #include <hsmd/hsmd_wiregen.h>
+#include <hsmd/permissions.h>
 #include <lightningd/hsm_control.h>
 #include <lightningd/jsonrpc.h>
 #include <lightningd/lightningd.h>
 #include <lightningd/subd.h>
 #include <wally_bip32.h>
 #include <wire/wire_sync.h>
+
+struct hsm_req {
+	/* Keep list first so memleak pointer scanning finds the base struct. */
+	struct list_node list;
+	void (*cb)(const u8 *reply, void *cb_arg);
+	void *cb_arg;
+	void *disabler;
+};
+
+struct hsm_async {
+	struct lightningd *ld;
+	struct daemon_conn *dc;
+	struct list_head reqs;
+	bool shutting_down;
+	struct ext_key bip32_base_shadow;
+	struct ext_key *bip86_base_shadow;
+};
+
+static void ignore_hsm_reply(const u8 *msg UNUSED, void *arg UNUSED)
+{
+}
+
+static void disable_hsm_req(void *disabler UNUSED, struct hsm_req *hr)
+{
+	hr->cb = ignore_hsm_reply;
+	hr->cb_arg = NULL;
+	hr->disabler = NULL;
+}
+
+static void destroy_hsm_req(struct hsm_req *hr)
+{
+	list_del(&hr->list);
+	if (hr->disabler) {
+		tal_del_destructor2(hr->disabler, disable_hsm_req, hr);
+		hr->disabler = tal_free(hr->disabler);
+	}
+}
+
+static struct io_plan *hsm_async_recv(struct io_conn *conn,
+				      const u8 *msg,
+				      struct lightningd *ld)
+{
+	struct hsm_async *ha = ld->hsm_async;
+	struct hsm_req *hr;
+	void (*cb)(const u8 *reply, void *cb_arg);
+	void *cb_arg;
+
+	hr = list_top(&ha->reqs, struct hsm_req, list);
+	if (!hr)
+		fatal("Unexpected async HSM reply %s with no request queued",
+		      hsmd_wire_name(fromwire_peektype(msg)));
+
+	cb = hr->cb;
+	cb_arg = hr->cb_arg;
+	tal_free(hr);
+
+	db_begin_transaction(ld->wallet->db);
+	cb(msg, cb_arg);
+	db_commit_transaction(ld->wallet->db);
+
+	if (!ld->hsm_async || !ld->hsm_async->dc)
+		return io_close(conn);
+	return daemon_conn_read_next(conn, ld->hsm_async->dc);
+}
+
+static void hsm_async_died_timeout(struct lightningd *ld UNUSED)
+{
+	fatal("Async HSM connection closed unexpectedly");
+}
+
+static void hsm_async_dc_destroyed(struct daemon_conn *dc UNUSED,
+				   struct hsm_async *ha)
+{
+	struct lightningd *ld = ha->ld;
+
+	ha->dc = NULL;
+	if (ha->shutting_down || ld->state == LD_STATE_SHUTDOWN
+	    || ld->try_reexec)
+		return;
+
+	log_broken(ld->log, "Async HSM connection closed unexpectedly");
+	/* Yield briefly so ld->hsm can read WIRE_STATUS_FAIL and exit with
+	 * hsmd's status if hsmd itself terminated. */
+	if (ld->timers)
+		notleak(new_reltimer(ld->timers, ha, time_from_msec(100),
+				     hsm_async_died_timeout, ld));
+	else
+		fatal("Async HSM connection closed unexpectedly");
+}
+
+static void destroy_hsm_async(struct hsm_async *ha)
+{
+	ha->shutting_down = true;
+}
+
+static void hsm_async_init(struct lightningd *ld,
+			   const struct ext_key *bip32_base)
+{
+	int fd;
+	struct hsm_async *ha = tal(ld, struct hsm_async);
+
+	ha->ld = ld;
+	ha->shutting_down = false;
+	ha->bip32_base_shadow = *bip32_base;
+	ha->bip86_base_shadow = tal_dup_or_null(ha, struct ext_key,
+						ld->bip86_base);
+	list_head_init(&ha->reqs);
+	tal_add_destructor(ha, destroy_hsm_async);
+
+	fd = hsm_get_global_fd(ld,
+			       HSM_PERM_MASTER
+			       | HSM_PERM_SIGN_GOSSIP
+			       | HSM_PERM_ECDH);
+	ha->dc = daemon_conn_new(ha, fd, hsm_async_recv, NULL, ld);
+	tal_add_destructor2(ha->dc, hsm_async_dc_destroyed, ha);
+	ld->hsm_async = ha;
+}
+
+void hsm_async_shutdown(struct lightningd *ld)
+{
+	ld->hsm_async = tal_free(ld->hsm_async);
+}
+
+void hsm_req_(const tal_t *ctx,
+	      struct lightningd *ld,
+	      const u8 *msg TAKES,
+	      void (*cb)(const u8 *reply, void *cb_arg),
+	      void *cb_arg)
+{
+	struct hsm_async *ha = ld->hsm_async;
+	struct hsm_req *hr;
+
+	assert(ha != NULL);
+	hr = tal(ha, struct hsm_req);
+	hr->cb = cb;
+	hr->cb_arg = cb_arg;
+	if (ctx) {
+		hr->disabler = notleak(tal(ctx, char));
+		tal_add_destructor2(hr->disabler, disable_hsm_req, hr);
+	} else {
+		hr->disabler = NULL;
+	}
+
+	list_add_tail(&ha->reqs, &hr->list);
+	tal_add_destructor(hr, destroy_hsm_req);
+
+	if (ha->dc)
+		daemon_conn_send(ha->dc, msg);
+	else
+		tal_free_if_taken(msg);
+}
 
 static int hsm_get_fd(struct lightningd *ld,
 		      const struct node_id *id,
@@ -327,13 +484,25 @@ struct ext_key *hsm_init(struct lightningd *ld)
 	if (!fromwire_hsmd_derive_secret_reply(msg, &ld->nodealias_base))
 		err(EXITCODE_HSM_GENERIC_ERROR, "Bad derive_secret_reply");
 
+	hsm_async_init(ld, bip32_base);
+
 	return bip32_base;
 }
 
-/*~ There was a nasty LND bug report where the user issued an address which it
- * couldn't spend, presumably due to a bitflip.  We check every address using our
- * hsm, to be sure it's valid.  Expensive, but not as expensive as losing BTC! */
-/* Verify a derived public key with the HSM */
+static bool hsm_skip_sync_pubkey_check(const struct lightningd *ld)
+{
+	const char *alt_hsmd;
+
+	if (!ld->hsm_async)
+		return false;
+
+	alt_hsmd = strmap_get(&ld->alt_subdaemons, "hsmd");
+
+	/* hsmd_proxy holds no secret (it derives from the same INIT_REPLY_V4
+	 * public base keys lightningd already holds), and its single-threaded
+	 * loop may be waiting on a slow or offline remote signer. */
+	return alt_hsmd && strends(alt_hsmd, "hsmd_proxy");
+}
 
 /*~ There was a nasty LND bug report where the user issued an address which it
  * couldn't spend, presumably due to a bitflip.  We check every address using our
@@ -352,6 +521,21 @@ void bip32_pubkey(struct lightningd *ld, struct pubkey *pubkey, u32 index)
 	if (!secp256k1_ec_pubkey_parse(secp256k1_ctx, &pubkey->pubkey,
 				       ext.pub_key, sizeof(ext.pub_key)))
 		fatal("Can't parse derived key %u", index);
+
+	if (hsm_skip_sync_pubkey_check(ld)) {
+		struct ext_key verify_ext;
+		struct pubkey verify_pub;
+
+		if (bip32_key_from_parent(&ld->hsm_async->bip32_base_shadow,
+					  index, flags, &verify_ext) != WALLY_OK
+		    || !secp256k1_ec_pubkey_parse(secp256k1_ctx,
+						  &verify_pub.pubkey,
+						  verify_ext.pub_key,
+						  sizeof(verify_ext.pub_key))
+		    || !pubkey_eq(pubkey, &verify_pub))
+			fatal("Key derivation verification failed for %u", index);
+		return;
+	}
 
 	/* Don't assume hsmd supports it! */
 	if (hsm_capable(ld, WIRE_HSMD_CHECK_PUBKEY)) {
@@ -390,6 +574,24 @@ void bip86_pubkey(struct lightningd *ld, struct pubkey *pubkey, u32 index)
 				       ext.pub_key, sizeof(ext.pub_key)))
 		fatal("Can't parse derived key %u", index);
 
+	if (hsm_skip_sync_pubkey_check(ld)
+	    && ld->hsm_async->bip86_base_shadow != NULL) {
+		struct ext_key verify_ext;
+		struct pubkey verify_pub;
+
+		if (bip32_key_from_parent_path(ld->hsm_async->bip86_base_shadow,
+					       path, 2, flags,
+					       &verify_ext) != WALLY_OK
+		    || !secp256k1_ec_pubkey_parse(secp256k1_ctx,
+						  &verify_pub.pubkey,
+						  verify_ext.pub_key,
+						  sizeof(verify_ext.pub_key))
+		    || !pubkey_eq(pubkey, &verify_pub))
+			fatal("BIP86 key derivation verification failed for %u",
+			      index);
+		return;
+	}
+
 	/* Don't assume hsmd supports it! */
 	if (hsm_capable(ld, WIRE_HSMD_CHECK_BIP86_PUBKEY)) {
 		bool ok;
@@ -416,6 +618,23 @@ const u8 *hsm_sync_req(const tal_t *ctx, struct lightningd *ld, const u8 *msg)
 	return msg;
 }
 
+static void makesecret_done(const u8 *msg, struct command *cmd)
+{
+	struct json_stream *response;
+	struct secret secret;
+
+	if (!fromwire_hsmd_derive_secret_reply(msg, &secret)) {
+		was_pending(command_fail(cmd, LIGHTNINGD,
+					 "Bad reply from HSM: %s",
+					 tal_hex(tmpctx, msg)));
+		return;
+	}
+
+	response = json_stream_success(cmd);
+	json_add_secret(response, "secret", &secret);
+	was_pending(command_success(cmd, response));
+}
+
 static struct command_result *json_makesecret(struct command *cmd,
 					   const char *buffer,
 					   const jsmntok_t *obj UNNEEDED,
@@ -423,8 +642,6 @@ static struct command_result *json_makesecret(struct command *cmd,
 {
 	u8 *data;
 	const char *strdata;
-	struct json_stream *response;
-	struct secret secret;
 
 	if (!param_check(cmd, buffer, params,
 			 p_opt("hex", param_bin_from_hex, &data),
@@ -446,21 +663,9 @@ static struct command_result *json_makesecret(struct command *cmd,
 	if (command_check_only(cmd))
 		return command_check_done(cmd);
 
-	u8 *msg = towire_hsmd_derive_secret(cmd, data);
-	if (!wire_sync_write(cmd->ld->hsm_fd, take(msg)))
-		return command_fail(cmd, LIGHTNINGD,
-                     "Could not write to HSM: %s", strerror(errno));
-
-
-	msg = wire_sync_read(tmpctx, cmd->ld->hsm_fd);
-	if (!fromwire_hsmd_derive_secret_reply(msg, &secret))
-		return command_fail(cmd, LIGHTNINGD,
-                     "Bad reply from HSM: %s", strerror(errno));
-
-
-	response = json_stream_success(cmd);
-	json_add_secret(response, "secret", &secret);
-	return command_success(cmd, response);
+	hsm_req(cmd, cmd->ld, take(towire_hsmd_derive_secret(NULL, data)),
+		makesecret_done, cmd);
+	return command_still_pending(cmd);
 }
 
 static const struct json_command makesecret_command = {

@@ -101,6 +101,68 @@ HTABLE_DEFINE_NODUPS_TYPE(struct wallet_address,
 			  wallet_address_eq_scriptpubkey,
 			  wallet_address_htable);
 
+struct utxo_reserve_gen {
+	struct bitcoin_outpoint outpoint;
+	u64 gen;
+};
+
+static const struct bitcoin_outpoint *
+utxo_reserve_gen_keyof(const struct utxo_reserve_gen *rg)
+{
+	return &rg->outpoint;
+}
+
+static size_t utxo_reserve_gen_hash(const struct bitcoin_outpoint *out)
+{
+	struct siphash24_ctx ctx;
+	siphash24_init(&ctx, siphash_seed());
+	siphash24_update(&ctx, &out->txid, sizeof(out->txid));
+	siphash24_u32(&ctx, out->n);
+	return siphash24_done(&ctx);
+}
+
+static bool utxo_reserve_gen_eq(const struct utxo_reserve_gen *rg,
+				const struct bitcoin_outpoint *out)
+{
+	return bitcoin_outpoint_eq(&rg->outpoint, out);
+}
+
+HTABLE_DEFINE_NODUPS_TYPE(struct utxo_reserve_gen,
+			  utxo_reserve_gen_keyof,
+			  utxo_reserve_gen_hash,
+			  utxo_reserve_gen_eq,
+			  utxo_reserve_gen_htable);
+
+static void wallet_bump_utxo_reserve_gen(struct wallet *w,
+					 const struct bitcoin_outpoint *outpoint)
+{
+	struct utxo_reserve_gen *rg;
+
+	if (!w->utxo_reserve_gens)
+		w->utxo_reserve_gens = new_htable(w, utxo_reserve_gen_htable);
+
+	rg = utxo_reserve_gen_htable_get(w->utxo_reserve_gens, outpoint);
+	if (rg) {
+		rg->gen++;
+		return;
+	}
+	rg = tal(w->utxo_reserve_gens, struct utxo_reserve_gen);
+	rg->outpoint = *outpoint;
+	rg->gen = 1;
+	utxo_reserve_gen_htable_add(w->utxo_reserve_gens, rg);
+}
+
+u64 wallet_utxo_reserve_gen(struct wallet *w,
+			    const struct bitcoin_outpoint *outpoint)
+{
+	const struct utxo_reserve_gen *rg;
+
+	if (!w->utxo_reserve_gens)
+		return 0;
+	rg = utxo_reserve_gen_htable_get(w->utxo_reserve_gens, outpoint);
+	return rg ? rg->gen : 0;
+}
+
 static void our_addresses_add(struct wallet_address_htable *our_addresses,
 			      u32 index,
 			      const u8 *scriptpubkey TAKES,
@@ -213,10 +275,11 @@ static void outpointfilters_init(struct wallet *w)
 
 struct wallet *wallet_new(struct lightningd *ld, struct timers *timers)
 {
-	struct wallet *wallet = tal(ld, struct wallet);
+	struct wallet *wallet = talz(ld, struct wallet);
 	wallet->ld = ld;
 	wallet->log = new_logger(wallet, ld->log_book, NULL, "wallet");
 	wallet->keyscan_gap = 50;
+	wallet->utxo_reserve_gens = new_htable(wallet, utxo_reserve_gen_htable);
 	trace_span_start("db_setup", wallet);
 	wallet->db = db_setup(wallet, ld, ld->bip32_base);
 	trace_span_end(wallet);
@@ -782,6 +845,8 @@ bool wallet_reserve_utxo(struct wallet *w, struct utxo *utxo,
 			 u32 current_height,
 			 u32 reserve)
 {
+	bool was_active;
+
 	switch (utxo->status) {
 	case OUTPUT_STATE_SPENT:
 		return false;
@@ -792,6 +857,8 @@ bool wallet_reserve_utxo(struct wallet *w, struct utxo *utxo,
 		abort();
 	}
 
+	was_active = utxo_is_reserved(utxo, current_height);
+
 	/* We simple increase existing reservations, which DTRT if we unreserve */
 	if (utxo->reserved_til >= current_height)
 		utxo->reserved_til += reserve;
@@ -799,6 +866,9 @@ bool wallet_reserve_utxo(struct wallet *w, struct utxo *utxo,
 		utxo->reserved_til = current_height + reserve;
 
 	utxo->status = OUTPUT_STATE_RESERVED;
+
+	if (!was_active && utxo_is_reserved(utxo, current_height))
+		wallet_bump_utxo_reserve_gen(w, &utxo->outpoint);
 
 	db_set_utxo(w->db, utxo);
 
@@ -819,6 +889,9 @@ void wallet_unreserve_utxo(struct wallet *w, struct utxo *utxo,
 		utxo->reserved_til = 0;
 	} else
 		utxo->reserved_til -= unreserve;
+
+	if (utxo->status == OUTPUT_STATE_AVAILABLE)
+		wallet_bump_utxo_reserve_gen(w, &utxo->outpoint);
 
 	db_set_utxo(w->db, utxo);
 }

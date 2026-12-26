@@ -15,7 +15,6 @@
 #include <lightningd/notification.h>
 #include <wallet/txfilter.h>
 #include <wallet/walletrpc.h>
-#include <wire/wire_sync.h>
 
 /* May return NULL if encoding error occurs. */
 static char *
@@ -847,16 +846,82 @@ static struct command_result *param_input_numbers(struct command *cmd,
 	return NULL;
 }
 
+struct signpsbt_state {
+	struct command *cmd;
+	struct wally_psbt *psbt;
+	u32 psbt_version;
+	struct bitcoin_outpoint *outpoints;
+	u32 *reserved_til;
+	u64 *reserve_gens;
+};
+
+static void signpsbt_done(const u8 *msg, struct signpsbt_state *st)
+{
+	struct command *cmd = st->cmd;
+	struct wally_psbt *signed_psbt, *combined_psbt;
+	struct json_stream *response;
+	u32 height;
+
+	if (!fromwire_hsmd_sign_withdrawal_reply(cmd, msg, &signed_psbt)) {
+		was_pending(command_fail(cmd, JSONRPC2_INVALID_PARAMS,
+					 "HSM gave bad sign_withdrawal_reply %s",
+					 tal_hex(tmpctx, msg)));
+		return;
+	}
+
+	height = get_block_height(cmd->ld->topology);
+	for (size_t i = 0; i < tal_count(st->outpoints); i++) {
+		struct utxo *utxo = wallet_utxo_get(tmpctx, cmd->ld->wallet,
+						    &st->outpoints[i]);
+		if (!utxo || utxo->spendheight
+		    || utxo->status == OUTPUT_STATE_SPENT
+		    || !utxo_is_reserved(utxo, height)
+		    || utxo->reserved_til < st->reserved_til[i]
+		    || wallet_utxo_reserve_gen(cmd->ld->wallet,
+					       &st->outpoints[i])
+		       != st->reserve_gens[i]) {
+			was_pending(command_fail(
+			    cmd, LIGHTNINGD,
+			    "Aborting PSBT signing. UTXO %s is no longer reserved",
+			    fmt_bitcoin_outpoint(tmpctx, &st->outpoints[i])));
+			return;
+		}
+	}
+
+	/* Some signers (VLS) prune the input.utxo data as it's used
+	 * because it is too large to store in the signer. We can
+	 * restore this metadata by combining the signed psbt back
+	 * into a clone of the original psbt. */
+	combined_psbt = combine_psbt(cmd, st->psbt, signed_psbt);
+	if (!combined_psbt) {
+		was_pending(command_fail(cmd, LIGHTNINGD,
+					 "Unable to combine signed psbt: %s",
+					 fmt_wally_psbt(tmpctx, signed_psbt)));
+		return;
+	}
+
+	if (!psbt_set_version(combined_psbt, st->psbt_version)) {
+		was_pending(command_fail(cmd, LIGHTNINGD,
+					 "Signed PSBT unable to have version set: %s",
+					 fmt_wally_psbt(tmpctx, combined_psbt)));
+		return;
+	}
+
+	response = json_stream_success(cmd);
+	json_add_psbt(response, "signed_psbt", combined_psbt);
+	was_pending(command_success(cmd, response));
+}
+
 static struct command_result *json_signpsbt(struct command *cmd,
 					    const char *buffer,
 					    const jsmntok_t *obj UNNEEDED,
 					    const jsmntok_t *params)
 {
 	struct command_result *res;
-	struct json_stream *response;
-	struct wally_psbt *psbt, *signed_psbt;
+	struct wally_psbt *psbt;
 	struct utxo **utxos;
 	const struct hsm_utxo **hsm_utxos;
+	struct signpsbt_state *st;
 	u32 *input_nums;
 	u32 psbt_version;
 
@@ -906,41 +971,26 @@ static struct command_result *json_signpsbt(struct command *cmd,
 
 	/* FIXME: hsm will sign almost anything, but it should really
 	 * fail cleanly (not abort!) and let us report the error here. */
+	st = tal(cmd, struct signpsbt_state);
+	st->cmd = cmd;
+	st->psbt = psbt;
+	st->psbt_version = psbt_version;
+	st->outpoints = tal_arr(st, struct bitcoin_outpoint, tal_count(utxos));
+	st->reserved_til = tal_arr(st, u32, tal_count(utxos));
+	st->reserve_gens = tal_arr(st, u64, tal_count(utxos));
+	for (size_t i = 0; i < tal_count(utxos); i++) {
+		st->outpoints[i] = utxos[i]->outpoint;
+		st->reserved_til[i] = utxos[i]->reserved_til;
+		st->reserve_gens[i] =
+			wallet_utxo_reserve_gen(cmd->ld->wallet,
+						&utxos[i]->outpoint);
+	}
+
 	hsm_utxos = utxos_to_hsm_utxos(tmpctx, utxos);
-	u8 *msg = towire_hsmd_sign_withdrawal(cmd, hsm_utxos, psbt);
-
-	if (!wire_sync_write(cmd->ld->hsm_fd, take(msg)))
-		fatal("Could not write sign_withdrawal to HSM: %s",
-		      strerror(errno));
-
-	msg = wire_sync_read(cmd, cmd->ld->hsm_fd);
-
-	if (!fromwire_hsmd_sign_withdrawal_reply(cmd, msg, &signed_psbt))
-		return command_fail(cmd, JSONRPC2_INVALID_PARAMS,
-				    "HSM gave bad sign_withdrawal_reply %s",
-				    tal_hex(tmpctx, msg));
-
-	/* Some signers (VLS) prune the input.utxo data as it's used
-	 * because it is too large to store in the signer. We can
-	 * restore this metadata by combining the signed psbt back
-	 * into a clone of the original psbt. */
-	struct wally_psbt *combined_psbt;
-	combined_psbt = combine_psbt(cmd, psbt, signed_psbt);
-	if (!combined_psbt) {
-		return command_fail(cmd, LIGHTNINGD,
-				    "Unable to combine signed psbt: %s",
-				    fmt_wally_psbt(tmpctx, signed_psbt));
-	}
-
-	if (!psbt_set_version(combined_psbt, psbt_version)) {
-		return command_fail(cmd, LIGHTNINGD,
-				    "Signed PSBT unable to have version set: %s",
-					 fmt_wally_psbt(tmpctx, combined_psbt));
-	}
-
-	response = json_stream_success(cmd);
-	json_add_psbt(response, "signed_psbt", combined_psbt);
-	return command_success(cmd, response);
+	hsm_req(cmd, cmd->ld,
+		take(towire_hsmd_sign_withdrawal(NULL, hsm_utxos, psbt)),
+		signpsbt_done, st);
+	return command_still_pending(cmd);
 }
 
 static const struct json_command signpsbt_command = {
@@ -1295,6 +1345,44 @@ static const struct json_command sendpsbt_command = {
 
 AUTODATA(json_command, &sendpsbt_command);
 
+struct signmessagewithkey_state {
+	struct command *cmd;
+	char *addr;
+	struct pubkey pubkey;
+};
+
+static void signmessagewithkey_done(const u8 *msg,
+				    struct signmessagewithkey_state *st)
+{
+	struct command *cmd = st->cmd;
+	struct json_stream *response;
+	int recid;
+	u8 sig[65];
+	secp256k1_ecdsa_recoverable_signature rsig;
+
+	if (!fromwire_hsmd_bip137_sign_message_reply(msg, &rsig)) {
+		was_pending(command_fail(cmd, JSONRPC2_INVALID_PARAMS,
+					 "HSM gave bad sign_with_key_reply %s",
+					 tal_hex(tmpctx, msg)));
+		return;
+	}
+
+	secp256k1_ecdsa_recoverable_signature_serialize_compact(
+	    secp256k1_ctx, sig + 1, &recid, &rsig);
+	/* this is the header value for P2WPKH specified in BIP137 */
+	sig[0] = recid + 39;
+
+	/* FIXME: Given the fact that we plan to extend support for BIP322
+	 * signature in the future making a pubkey output here makes less sense. */
+	response = json_stream_success(cmd);
+	json_add_string(response, "address", st->addr);
+	json_add_pubkey(response, "pubkey", &st->pubkey);
+	json_add_hex(response, "signature", sig, sizeof(sig));
+	json_add_string(response, "base64",
+			b64_encode(tmpctx, sig, sizeof(sig)));
+	was_pending(command_success(cmd, response));
+}
+
 static struct command_result *
 json_signmessagewithkey(struct command *cmd, const char *buffer,
 			const jsmntok_t *obj UNNEEDED, const jsmntok_t *params)
@@ -1302,9 +1390,7 @@ json_signmessagewithkey(struct command *cmd, const char *buffer,
 	/* decoding the address */
 	const u8 *scriptpubkey;
 	const char *message;
-
-	/* from wallet BIP32 */
-	struct pubkey pubkey;
+	struct signmessagewithkey_state *st;
 
 	if (!param(
 		cmd, buffer, params,
@@ -1314,11 +1400,6 @@ json_signmessagewithkey(struct command *cmd, const char *buffer,
 		return command_param_failed();
 
 	const size_t script_len = tal_bytelen(scriptpubkey);
-
-	/* FIXME: we already had the address from the input */
-	char *addr;
-	addr = encode_scriptpubkey_to_addr(tmpctx, chainparams, scriptpubkey,
-					   script_len);
 
 	if (!is_p2wpkh(scriptpubkey, script_len, NULL)) {
 		/* FIXME add support for BIP 322 */
@@ -1344,50 +1425,27 @@ json_signmessagewithkey(struct command *cmd, const char *buffer,
 		    "Address is not found in the wallet's database");
 	}
 
+	st = tal(cmd, struct signmessagewithkey_state);
+	st->cmd = cmd;
+	/* FIXME: we already had the address from the input */
+	st->addr = encode_scriptpubkey_to_addr(st, chainparams, scriptpubkey,
+					       script_len);
+
 	/* Derive the pubkey for the found key index */
 	if (cmd->ld->bip86_base) {
-		bip86_pubkey(cmd->ld, &pubkey, keyidx);
+		bip86_pubkey(cmd->ld, &st->pubkey, keyidx);
 	} else {
-		bip32_pubkey(cmd->ld, &pubkey, keyidx);
+		bip32_pubkey(cmd->ld, &st->pubkey, keyidx);
 	}
 
-	/* wire to hsmd a sign request */
-	u8 *msg = towire_hsmd_bip137_sign_message(
-	    cmd, tal_dup_arr(tmpctx, u8, (u8 *)message, strlen(message), 0),
-	    keyidx);
-	if (!wire_sync_write(cmd->ld->hsm_fd, take(msg))) {
-		fatal("Could not write sign_with_key to HSM: %s",
-		      strerror(errno));
-	}
-
-	/* read form hsmd a sign reply */
-	msg = wire_sync_read(cmd, cmd->ld->hsm_fd);
-
-	int recid;
-	u8 sig[65];
-	secp256k1_ecdsa_recoverable_signature rsig;
-
-	if (!fromwire_hsmd_bip137_sign_message_reply(msg, &rsig)) {
-		return command_fail(cmd, JSONRPC2_INVALID_PARAMS,
-				    "HSM gave bad sign_with_key_reply %s",
-				    tal_hex(tmpctx, msg));
-	}
-
-	secp256k1_ecdsa_recoverable_signature_serialize_compact(
-	    secp256k1_ctx, sig + 1, &recid, &rsig);
-        /* this is the header value for P2WPKH specified in BIP137 */
-	sig[0] = recid + 39;
-
-	/* FIXME: Given the fact that we plan to extend support for BIP322
-         * signature in the future making a pubkey output here makes less sense. */
-	struct json_stream *response;
-	response = json_stream_success(cmd);
-	json_add_string(response, "address", addr);
-	json_add_pubkey(response, "pubkey", &pubkey);
-	json_add_hex(response, "signature", sig, sizeof(sig));
-	json_add_string(response, "base64",
-			b64_encode(tmpctx, sig, sizeof(sig)));
-	return command_success(cmd, response);
+	hsm_req(cmd, cmd->ld,
+		take(towire_hsmd_bip137_sign_message(
+		    NULL,
+		    tal_dup_arr(tmpctx, u8, (const u8 *)message,
+				strlen(message), 0),
+		    keyidx)),
+		signmessagewithkey_done, st);
+	return command_still_pending(cmd);
 }
 
 static const struct json_command signmessagewithkey_command = {

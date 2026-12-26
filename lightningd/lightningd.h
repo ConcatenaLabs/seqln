@@ -231,6 +231,7 @@ struct lightningd {
 	/* Bearer of all my secrets. */
 	int hsm_fd;
 	struct subd *hsm;
+	struct hsm_async *hsm_async;
 
 	/* Daemon for routing */
  	struct subd *gossip;

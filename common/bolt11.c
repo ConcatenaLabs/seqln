@@ -1363,23 +1363,14 @@ static bool encode_extra(u5 **data, const struct bolt11_field *extra)
 	return true;
 }
 
-/* Encodes, even if it's nonsense. */
-char *bolt11_encode_(const tal_t *ctx,
-		     const struct bolt11 *b11, bool n_field,
-		     bool (*sign)(const u5 *u5bytes,
-				  const u8 *hrpu8,
-				  secp256k1_ecdsa_recoverable_signature *rsig,
-				  void *arg),
-		     void *arg)
+bool bolt11_encode_unsigned(const tal_t *ctx,
+			    const struct bolt11 *b11, bool n_field,
+			    char **hrp_out, u5 **u5_out)
 {
-	u5 *data = tal_arr(tmpctx, u5, 0);
-	char *hrp, *output;
+	u5 *data = tal_arr(ctx, u5, 0);
+	char *hrp;
 	u64 amount;
 	struct bolt11_field *extra;
-	secp256k1_ecdsa_recoverable_signature rsig;
-	u8 sig_and_recid[65];
-	u8 *hrpu8;
-	int recid;
 
 	/* BOLT #11:
 	 *
@@ -1406,10 +1397,10 @@ char *bolt11_encode_(const tal_t *ctx,
 			postfix = multipliers[i].letter;
 			amount = msat * 10 / multipliers[i].m10;
 		}
-		hrp = tal_fmt(tmpctx, "ln%s%"PRIu64"%c",
+		hrp = tal_fmt(ctx, "ln%s%"PRIu64"%c",
 			      b11->chain->lightning_hrp, amount, postfix);
 	} else
-		hrp = tal_fmt(tmpctx, "ln%s", b11->chain->lightning_hrp);
+		hrp = tal_fmt(ctx, "ln%s", b11->chain->lightning_hrp);
 
 	/* BOLT #11:
 	 *
@@ -1488,24 +1479,41 @@ char *bolt11_encode_(const tal_t *ctx,
 
 	maybe_encode_9(&data, b11->features, b11->metadata != NULL);
 
-	list_for_each(&b11->extra_fields, extra, list)
-		if (!encode_extra(&data, extra))
-			return NULL;
+	list_for_each(&b11->extra_fields, extra, list) {
+		if (!encode_extra(&data, extra)) {
+			tal_free(hrp);
+			tal_free(data);
+			return false;
+		}
+	}
 
 	/* FIXME: towire_ should check this? */
-	if (tal_count(data) > 65535)
-		return NULL;
+	if (tal_count(data) > 65535) {
+		tal_free(hrp);
+		tal_free(data);
+		return false;
+	}
 
-	/* Need exact length here */
-	hrpu8 = tal_dup_arr(tmpctx, u8, (const u8 *)hrp, strlen(hrp), 0);
-	if (!sign(data, hrpu8, &rsig, arg))
-		return NULL;
+	*hrp_out = hrp;
+	*u5_out = data;
+	return true;
+}
+
+char *bolt11_encode_finish(const tal_t *ctx,
+			   const char *hrp,
+			   const u5 *u5bytes,
+			   const secp256k1_ecdsa_recoverable_signature *rsig)
+{
+	u5 *data = tal_dup_talarr(tmpctx, u5, u5bytes);
+	u8 sig_and_recid[65];
+	char *output;
+	int recid;
 
 	secp256k1_ecdsa_recoverable_signature_serialize_compact(
 		secp256k1_ctx,
 		sig_and_recid,
 		&recid,
-		&rsig);
+		rsig);
 	sig_and_recid[64] = recid;
 
 	bech32_push_bits(&data, sig_and_recid, sizeof(sig_and_recid) * CHAR_BIT);
@@ -1523,4 +1531,29 @@ char *bolt11_encode_(const tal_t *ctx,
 		output = tal_free(output);
 
 	return output;
+}
+
+/* Encodes, even if it's nonsense. */
+char *bolt11_encode_(const tal_t *ctx,
+		     const struct bolt11 *b11, bool n_field,
+		     bool (*sign)(const u5 *u5bytes,
+				  const u8 *hrpu8,
+				  secp256k1_ecdsa_recoverable_signature *rsig,
+				  void *arg),
+		     void *arg)
+{
+	char *hrp;
+	u5 *data;
+	u8 *hrpu8;
+	secp256k1_ecdsa_recoverable_signature rsig;
+
+	if (!bolt11_encode_unsigned(tmpctx, b11, n_field, &hrp, &data))
+		return NULL;
+
+	/* Need exact length here */
+	hrpu8 = tal_dup_arr(tmpctx, u8, (const u8 *)hrp, strlen(hrp), 0);
+	if (!sign(data, hrpu8, &rsig, arg))
+		return NULL;
+
+	return bolt11_encode_finish(ctx, hrp, data, &rsig);
 }

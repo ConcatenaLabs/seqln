@@ -51,6 +51,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <wally_bip32.h>
 #include <wire/wire_io.h>
 #include <wire/wire_sync.h>
 
@@ -110,6 +111,13 @@ static struct primed_req *primed_init;
 static u8 *primed_init_reply;
 static UINTMAP(struct primed_req *) primed_setup; /* dbid -> setup_channel */
 
+/* Public base keys cached from the signer's authenticated WIRE_HSMD_INIT_REPLY_V4.
+ * Answering pubkey derivation checks from these verifies process-independent
+ * public derivation without traversing the remote device link on every address. */
+static bool have_cached_bip32_base;
+static struct ext_key cached_bip32_base;
+static struct ext_key *cached_bip86_base;
+
 /*~ We keep track of clients, but there's not much to keep. */
 struct client {
 	/* The ccan/io async io connection for this client: it closes, we die. */
@@ -148,8 +156,8 @@ struct client {
  * the map is typesafe: the compiler won't let you put anything in but a
  * struct client pointer. */
 static UINTMAP(struct client *) clients;
-/*~ Plus the three zero-dbid clients: master, gossipd and connnectd. */
-static struct client *dbid_zero_clients[3];
+/*~ Plus the four zero-dbid clients: master, master-async, gossipd and connectd. */
+static struct client *dbid_zero_clients[4];
 static size_t num_dbid_zero_clients;
 
 /* Are we in developer mode */
@@ -163,6 +171,14 @@ static struct daemon_conn *status_conn;
 static bool is_lightningd(const struct client *client)
 {
 	return client == dbid_zero_clients[0];
+}
+
+/* True for lightningd's own master connections (sync and async). */
+static bool is_master_client(const struct client *client)
+{
+	return is_lightningd(client)
+		|| (client->dbid == 0
+		    && (client->capabilities & HSM_PERM_MASTER));
 }
 
 /* Pre-declare this, due to mutual recursion */
@@ -195,7 +211,7 @@ static struct io_plan *bad_req_fmt(struct io_conn *conn,
 
 	/*~ If the client was actually lightningd, it's Game Over; we actually
 	 * fail in this case, and it will too. */
-	if (is_lightningd(c)) {
+	if (is_master_client(c)) {
 		status_broken("%s", str);
 		master_badmsg(fromwire_peektype(msg_in), msg_in);
 	}
@@ -943,12 +959,14 @@ static bool replay_priming(const struct primed_req *p, const u8 *expect_reply)
 
 	/*~ A7: guard IDENTITY, not the whole reply.  The original device's INIT
 	 * reply is compared to the reconnecting device's, but only on the
-	 * identity-bearing fields (node_id + bolt12 pubkey — both seed-derived, so
-	 * equality proves the SAME node secret behind the pinned transport key).
-	 * hsm_version, the capabilities array and the TLVs are NOT compared: a
-	 * benign wallet-build drift there must not permanently lock out the legit
-	 * device (which, mid a master-fd op, would hang that op forever).  A genuine
-	 * identity mismatch still fails closed. */
+	 * identity- and wallet-key-bearing fields (`node_id`, `bolt12` pubkey,
+	 * `bip32` base key, and `bip86_base` TLV — all seed-derived, so equality
+	 * proves the SAME node secret and cached wallet public keys behind the
+	 * pinned transport key).  `hsm_version`, the `capabilities` array, and
+	 * any other future TLVs are NOT compared: a benign wallet-build drift
+	 * there must not permanently lock out the legit device (which, mid a
+	 * master-fd op, would hang that op forever).  A genuine identity or
+	 * wallet-key mismatch still fails closed. */
 	if (expect_reply) {
 		u32 va, vb, *capa, *capb;
 		struct node_id ida, idb;
@@ -960,11 +978,19 @@ static bool replay_priming(const struct primed_req *p, const u8 *expect_reply)
 		bool okb = fromwire_hsmd_init_reply_v4(tmpctx, expect_reply, &vb,
 						       &capb, &idb, &bipb, &b12b,
 						       &tlvb);
+		bool same_bip86 = oka && okb
+			&& ((!tlva->bip86_base && !tlvb->bip86_base)
+			    || (tlva->bip86_base && tlvb->bip86_base
+				&& memcmp(tlva->bip86_base, tlvb->bip86_base,
+					  sizeof(*tlva->bip86_base)) == 0));
 		if (!oka || !okb || !node_id_eq(&ida, &idb)
-		    || !pubkey_eq(&b12a, &b12b)) {
+		    || !pubkey_eq(&b12a, &b12b)
+		    || memcmp(&bipa, &bipb, sizeof(bipa)) != 0
+		    || !same_bip86) {
 			status_broken("hsmd-proxy: reconnected device INIT identity"
-				      " MISMATCH (node_id/bolt12): a different node"
-				      " behind the pinned transport key; refusing");
+				      " MISMATCH (node_id/bolt12/wallet keys): a"
+				      " different node behind the pinned transport"
+				      " key; refusing");
 			return false;
 		}
 	}
@@ -1316,6 +1342,27 @@ static u8 *listen_roundtrip(const tal_t *ctx, bool is_main,
 	}
 }
 
+static void cache_init_pubkeys(const u8 *reply)
+{
+	u32 version, *caps;
+	struct node_id node_id;
+	struct ext_key bip32;
+	struct pubkey bolt12;
+	struct tlv_hsmd_init_reply_v4_tlvs *tlvs;
+
+	have_cached_bip32_base = false;
+	cached_bip86_base = tal_free(cached_bip86_base);
+
+	if (!fromwire_hsmd_init_reply_v4(tmpctx, reply, &version, &caps,
+					 &node_id, &bip32, &bolt12, &tlvs))
+		return;
+
+	cached_bip32_base = bip32;
+	have_cached_bip32_base = true;
+	if (tlvs && tlvs->bip86_base)
+		cached_bip86_base = tal_steal(prime_ctx, tlvs->bip86_base);
+}
+
 static struct io_plan *forward_to_signer(struct io_conn *conn,
 					 struct client *c,
 					 const u8 *msg_in)
@@ -1363,7 +1410,7 @@ static struct io_plan *forward_to_signer(struct io_conn *conn,
 		 * chain or spend what it pays), so lightningd is told, and
 		 * sends nothing.  Every other refusal of lightningd's own
 		 * requests still ends the node below. */
-		if (is_lightningd(c) && reqt == WIRE_HSMD_SIGN_COMMITMENT_TX) {
+		if (is_master_client(c) && reqt == WIRE_HSMD_SIGN_COMMITMENT_TX) {
 			status_broken("hsmd-proxy: device REFUSED %s: telling"
 				      " lightningd, which sends nothing for that"
 				      " transaction",
@@ -1375,6 +1422,9 @@ static struct io_plan *forward_to_signer(struct io_conn *conn,
 				   "signerd rejected request %s",
 				   hsmd_wire_name(reqt));
 	}
+
+	if (reqt == WIRE_HSMD_INIT)
+		cache_init_pubkeys(reply);
 
 	/* LISTEN mode: cache the state-establishing requests so a reconnecting
 	 * device can be re-primed to serve this client again. */
@@ -1492,10 +1542,16 @@ static struct io_plan *handle_memleak(struct io_conn *conn,
 	memleak_scan_region(memtable, dbid_zero_clients, sizeof(dbid_zero_clients));
 	memleak_scan_uintmap(memtable, &clients);
 	memleak_scan_obj(memtable, status_conn);
+	if (signer_noise)
+		memleak_scan_obj(memtable, signer_noise);
 
-	/* The LISTEN-mode reconnect priming cache is intentionally retained. */
-	if (prime_ctx)
-		memleak_scan_obj(memtable, prime_ctx);
+	/* The LISTEN-mode reconnect priming cache and cached public base keys
+	 * are intentionally retained for the lifetime of the proxy. */
+	memleak_ptr(memtable, prime_ctx);
+	if (primed_init)
+		memleak_scan_obj(memtable, primed_init);
+	memleak_ptr(memtable, primed_init_reply);
+	memleak_ptr(memtable, cached_bip86_base);
 	memleak_scan_uintmap(memtable, &primed_setup);
 
 	memleak_ptr(memtable, dev_force_privkey);
@@ -1544,12 +1600,91 @@ void hsmd_status_failed(enum status_failreason reason, const char *fmt, ...)
 	status_send_fatal(take(towire_status_fail(NULL, reason, str)));
 }
 
+static struct io_plan *handle_local_check_pubkey(struct io_conn *conn,
+						 struct client *c,
+						 const u8 *msg_in)
+{
+	u32 index;
+	struct pubkey their_pubkey, our_pubkey;
+	struct ext_key ext;
+
+	if (!have_cached_bip32_base)
+		return forward_to_signer(conn, c, msg_in);
+
+	if (!fromwire_hsmd_check_pubkey(msg_in, &index, &their_pubkey))
+		return bad_req(conn, c, msg_in);
+
+	if (index >= BIP32_INITIAL_HARDENED_CHILD)
+		hsmd_status_failed(STATUS_FAIL_MASTER_IO, "Index %u too great",
+				   index);
+
+	if (bip32_key_from_parent(&cached_bip32_base, index,
+				  BIP32_FLAG_KEY_PUBLIC | BIP32_FLAG_SKIP_HASH,
+				  &ext) != WALLY_OK
+	    || !secp256k1_ec_pubkey_parse(secp256k1_ctx, &our_pubkey.pubkey,
+					  ext.pub_key, sizeof(ext.pub_key)))
+		hsmd_status_failed(STATUS_FAIL_INTERNAL_ERROR,
+				   "BIP32 pubkey %u derive failed", index);
+
+	if (!pubkey_eq(&our_pubkey, &their_pubkey))
+		hsmd_status_failed(STATUS_FAIL_INTERNAL_ERROR,
+				   "BIP32 derivation index %u differed:"
+				   " they got %s, we got %s",
+				   index,
+				   fmt_pubkey(tmpctx, &their_pubkey),
+				   fmt_pubkey(tmpctx, &our_pubkey));
+
+	return req_reply(conn, c,
+			 take(towire_hsmd_check_pubkey_reply(NULL, true)));
+}
+
+static struct io_plan *handle_local_check_bip86_pubkey(struct io_conn *conn,
+						       struct client *c,
+						       const u8 *msg_in)
+{
+	u32 index;
+	u32 path[2];
+	struct pubkey their_pubkey, our_pubkey;
+	struct ext_key ext;
+
+	if (!have_cached_bip32_base || !cached_bip86_base)
+		return forward_to_signer(conn, c, msg_in);
+
+	if (!fromwire_hsmd_check_bip86_pubkey(msg_in, &index, &their_pubkey))
+		return bad_req(conn, c, msg_in);
+
+	if (index >= BIP32_INITIAL_HARDENED_CHILD)
+		hsmd_status_failed(STATUS_FAIL_MASTER_IO, "Index %u too great",
+				   index);
+
+	path[0] = 0;
+	path[1] = index;
+	if (bip32_key_from_parent_path(cached_bip86_base, path, 2,
+				       BIP32_FLAG_KEY_PUBLIC | BIP32_FLAG_SKIP_HASH,
+				       &ext) != WALLY_OK
+	    || !secp256k1_ec_pubkey_parse(secp256k1_ctx, &our_pubkey.pubkey,
+					  ext.pub_key, sizeof(ext.pub_key)))
+		hsmd_status_failed(STATUS_FAIL_INTERNAL_ERROR,
+				   "BIP86 pubkey %u derive failed", index);
+
+	if (!pubkey_eq(&our_pubkey, &their_pubkey))
+		hsmd_status_failed(STATUS_FAIL_INTERNAL_ERROR,
+				   "BIP86 derivation index %u differed:"
+				   " they got %s, we got %s",
+				   index,
+				   fmt_pubkey(tmpctx, &their_pubkey),
+				   fmt_pubkey(tmpctx, &our_pubkey));
+
+	return req_reply(conn, c,
+			 take(towire_hsmd_check_bip86_pubkey_reply(NULL, true)));
+}
+
 /*~ This is the core of the HSM daemon: handling requests. */
 static struct io_plan *handle_client(struct io_conn *conn, struct client *c)
 {
 	enum hsmd_wire t = fromwire_peektype(c->msg_in);
 
-	if (!is_lightningd(c))
+	if (!is_master_client(c))
 		status_peer_debug(&c->id, "Got %s", hsmd_wire_name(t));
 
 	/* Before we do anything else, is this client allowed to do
@@ -1576,11 +1711,15 @@ static struct io_plan *handle_client(struct io_conn *conn, struct client *c)
 			break;
 		return handle_memleak(conn, c, c->msg_in);
 
-	/* Everything below needs the root secret, so it is forwarded to the
-	 * out-of-process signerd (init + bip86 check included: signerd owns the
-	 * secret and special-cases them, mirroring the monolithic hsmd). */
-	case WIRE_HSMD_INIT:
+	case WIRE_HSMD_CHECK_PUBKEY:
+		return handle_local_check_pubkey(conn, c, c->msg_in);
+
 	case WIRE_HSMD_CHECK_BIP86_PUBKEY:
+		return handle_local_check_bip86_pubkey(conn, c, c->msg_in);
+
+	/* Everything below needs the root secret, so it is forwarded to the
+	 * out-of-process signerd. */
+	case WIRE_HSMD_INIT:
 	case WIRE_HSMD_NEW_CHANNEL:
 	case WIRE_HSMD_SETUP_CHANNEL:
  	case WIRE_HSMD_CHECK_OUTPOINT:
@@ -1618,7 +1757,6 @@ static struct io_plan *handle_client(struct io_conn *conn, struct client *c)
 	case WIRE_HSMD_CUPDATE_SIG_REQ:
 	case WIRE_HSMD_SIGN_REMOTE_HTLC_TO_US:
 	case WIRE_HSMD_SIGN_DELAYED_PAYMENT_TO_US:
-	case WIRE_HSMD_CHECK_PUBKEY:
 	case WIRE_HSMD_SIGN_ANY_PENALTY_TO_US:
 	case WIRE_HSMD_SIGN_ANY_DELAYED_PAYMENT_TO_US:
 	case WIRE_HSMD_SIGN_ANY_REMOTE_HTLC_TO_US:
@@ -1766,8 +1904,8 @@ static void evict_on_connect_tick(struct timers *timers)
 	}
 
 	/* Re-arm. */
-	new_reltimer(timers, NULL, time_from_msec(SEQLN_EVICT_TICK_MS),
-		     evict_on_connect_tick, timers);
+	notleak(new_reltimer(timers, NULL, time_from_msec(SEQLN_EVICT_TICK_MS),
+			     evict_on_connect_tick, timers));
 }
 
 int main(int argc, char *argv[])
@@ -1833,9 +1971,9 @@ int main(int argc, char *argv[])
 	if (signer_listen_mode) {
 		struct timers timers;
 		timers_init(&timers, time_mono());
-		new_reltimer(&timers, NULL,
-			     time_from_msec(SEQLN_EVICT_TICK_MS),
-			     evict_on_connect_tick, &timers);
+		notleak(new_reltimer(&timers, NULL,
+				     time_from_msec(SEQLN_EVICT_TICK_MS),
+				     evict_on_connect_tick, &timers));
 		for (;;) {
 			struct timer *expired;
 			io_loop(&timers, &expired);

@@ -145,11 +145,11 @@ getinfo_ms(){ local t0 t1 out; t0=$(date +%s%N)
   out=$(timeout "${1:-8}" "$LNCLI" --lightning-dir="$LNDIR" --network=regtest getinfo 2>/dev/null)
   [ -z "$out" ] && return 1
   t1=$(date +%s%N); echo $(( (t1 - t0) / 1000000 )); return 0; }
-# DEVICE-EXERCISING liveness probe: `newaddr p2tr` forces a BIP86 taproot pubkey
-# check THROUGH the device signer (WIRE_HSMD_CHECK_BIP86_PUBKEY — a device-supported
-# op, unlike sign_message). Succeeds only if the device round-trip completed, so it
-# proves the signer path is live after a reconnect (not just that getinfo answers).
-probe_device(){ CL newaddr p2tr 2>/dev/null | grep -q 'bcrt1p'; }
+# DEVICE-EXERCISING liveness probe: `makesecret` sends WIRE_HSMD_DERIVE_SECRET
+# (type 27) THROUGH the device signer (unlike CHECK_PUBKEY / CHECK_BIP86_PUBKEY,
+# which hsmd_proxy answers locally from cached public keys). Succeeds only if
+# the device round-trip completed, proving the signer path is live.
+probe_device(){ CL makesecret string="probe-${1:-0}" 2>/dev/null | grep -q '"secret"'; }
 
 log "waiting for the hosted node to init (device serving INIT)…"
 NODEID=""
@@ -162,7 +162,7 @@ MAXLAT=0; RESYNC=0; WEDGE=0
 record(){ local ms=$1; [ "$ms" -gt "$MAXLAT" ] && MAXLAT=$ms; }
 check_height(){ local h; h=$(jget blockheight); [ -z "$h" ] && return
   if [ "$h" -lt "$H0" ]; then RESYNC=1; log "  !! blockheight went BACKWARD ($h < $H0) = RESYNC"; fi }
-sign_ok(){ probe_device; }
+sign_ok(){ probe_device "${1:-0}"; }
 
 # ---------------------------------------------------------------------------
 # PHASE 1: N clean disconnect/reconnect cycles (simulate refresh/sleep).
@@ -217,13 +217,15 @@ sign_ok "phase2-init" || fail "phase2: node not serving before the wedge test"
 log "  freezing device (SIGSTOP) -> half-dead ESTAB link"
 kill -STOP "$DEVPID"
 sleep 0.5
-# Confirm the wedge condition is REAL: a signing op now blocks; getinfo hangs too.
-( CL newaddr p2tr >"$WORK/wedged.out" 2>&1 ) & STUCKPID=$!
+# Confirm the wedge condition is REAL: the signing op blocks on the dead link,
+# while lightningd continues answering getinfo over its event loop.
+( CL makesecret string=phase2-wedge >"$WORK/wedged.out" 2>&1 ) & STUCKPID=$!
 sleep 2
 if getinfo_ms 3 >/dev/null; then
-  log "  (note: getinfo still answered — signing op not yet blocking the loop; continuing)"
+  log "  confirmed: getinfo stays responsive while the async signing op is parked on the dead link"
 else
-  log "  confirmed: getinfo HANGS while the signing op is stuck on the dead link (wedge reproduced)"
+  WEDGE=1; kill -9 "$STUCKPID" 2>/dev/null
+  fail "phase2: getinfo hung while async signing op was parked on the dead link"
 fi
 if ! kill -0 "$STUCKPID" 2>/dev/null; then fail "phase2: probe returned before reconnect — test invalid"; fi
 
@@ -240,7 +242,7 @@ for _ in $(seq 1 40); do
 done
 t1=$(date +%s%N)
 kill -9 "$DEVPID" 2>/dev/null; DEVPID="$DEV2PID"   # RELAYPID now tracks the WSPORT2 relay
-if [ "$recovered" = 1 ] && grep -q "bcrt1p" "$WORK/wedged.out"; then
+if [ "$recovered" = 1 ] && grep -q '"secret"' "$WORK/wedged.out"; then
   log "  RECOVERED: the parked signing op completed $(( (t1-t0)/1000000 ))ms after the fresh device connected (no wedge)"
 else
   WEDGE=1; kill -9 "$STUCKPID" "$DEV2PID" 2>/dev/null
@@ -296,7 +298,7 @@ log "  A6 ok: survived a reconnect storm; getinfo flat (${ms}ms); device serving
 
 # ---------------------------------------------------------------------------
 # PHASE 5 (B6): a device REJECT of a MASTER-fd op must NOT kill the node. The
-# device rejects one CHECK_BIP86_PUBKEY (a master-fd op, hsmd type 56) with the
+# device rejects one DERIVE_SECRET (a master-fd op, hsmd type 27) with the
 # zero-length error sentinel; pre-B6 this routed through master_badmsg -> FATAL
 # node exit (which for a keyless node is unrecoverable without the device). The
 # proxy must instead DROP the rejecting device and PARK the op; a fresh device
@@ -306,9 +308,9 @@ log "PHASE 5 (B6): device rejects a master-fd op — node must survive + recover
 LDPID_BEFORE=$(pgrep -f "lightning-dir=$LNDIR" | head -1)
 kill -TERM "$DEVPID" 2>/dev/null; wait "$DEVPID" 2>/dev/null; DEVPID=""
 sleep 0.5
-SEQLN_DEV_REJECT_ONCE=56 node "$WSDEV" "ws://127.0.0.1:$WSPORT2" "$WORK/mnemonic" "$HOST_PUB" "$DEVICE_PRIV" >"$WORK/device-b6.log" 2>&1 & DEVPID=$!
+SEQLN_DEV_REJECT_ONCE=27 node "$WSDEV" "ws://127.0.0.1:$WSPORT2" "$WORK/mnemonic" "$HOST_PUB" "$DEVICE_PRIV" >"$WORK/device-b6.log" 2>&1 & DEVPID=$!
 sleep 3   # let this device get adopted + re-primed (INIT, type 11 — not rejected)
-( CL newaddr p2tr >"$WORK/b6.out" 2>&1 ) & B6JOB=$!   # master-fd op the device rejects once -> PARKS
+( CL makesecret string=b6-probe >"$WORK/b6.out" 2>&1 ) & B6JOB=$!   # master-fd op the device rejects once -> PARKS
 sleep 3
 LDPID_AFTER=$(pgrep -f "lightning-dir=$LNDIR" | head -1)
 if grep -qiE 'FATAL SIGNAL|master_badmsg|Log dumped' "$WORK/ld.out"; then WEDGE=1; fail "phase5(B6): node FATALED on a master-op reject (B6 regression)"; fi
@@ -317,7 +319,7 @@ log "  reject fired; lightningd still alive (pid $LDPID_AFTER); parked op awaiti
 kill -9 "$DEVPID" 2>/dev/null; DEVPID=""
 start_device "$WSPORT2"   # fresh device (no reject) -> proxy re-primes + re-sends the parked op
 rec=0; for _ in $(seq 1 40); do
-  if ! kill -0 "$B6JOB" 2>/dev/null && grep -q 'bcrt1p' "$WORK/b6.out"; then rec=1; break; fi
+  if ! kill -0 "$B6JOB" 2>/dev/null && grep -q '"secret"' "$WORK/b6.out"; then rec=1; break; fi
   sleep 0.5
 done
 [ "$rec" = 1 ] || { WEDGE=1; kill -9 "$B6JOB" 2>/dev/null; fail "phase5(B6): parked op did not complete after a fresh device reconnected"; }
@@ -332,14 +334,13 @@ log "  B6 ok: master-op reject did NOT kill the node; parked op completed after 
 #       stays alive and FOLLOWS Bitcoin (block-add + reorg) with no device — pure
 #       sync needs no hsmd.  Observed via the node LOG (block-add), because
 #       getinfo may park (see (b)).
-#   (b) PERSISTENCE HAZARD (flagged, NOT shipped): ANY master-fd op with no device
-#       PARKS the whole node.  This harness observes it directly: after following
-#       blocks, the wallet's own key handling issues WIRE_HSMD_CHECK_BIP86_PUBKEY
-#       (a master-fd op) which parks with no device (equally, an onchaind SWEEP
-#       would).  So a device-absent node WATCHES but cannot ACT — persistence as a
-#       fund-safety feature needs a watchtower / pre-signed justice (blockers
-#       B1-B3).  We therefore ASSERT only (a), and REPORT (b) — never claim a
-#       persisted node keeps funds safe.
+#   (b) PERSISTENCE HAZARD (flagged, NOT shipped): synchronous secret-bearing
+#       master-fd ops (such as an onchaind SWEEP or ECDH) with no device still
+#       park on the signer proxy until a device returns.  So a device-absent node
+#       WATCHES (and derives public addresses locally) but cannot sign on chain —
+#       persistence as a fund-safety feature needs a watchtower / pre-signed
+#       justice (blockers B1-B3).  We therefore ASSERT only (a), and REPORT (b) —
+#       never claim a persisted node keeps funds safe.
 # ---------------------------------------------------------------------------
 log "PHASE 6: device gone — assert block/reorg FOLLOW (no hsmd) + demonstrate the master-fd park hazard"
 LDPID=$(pgrep -f "lightning-dir=$LNDIR" | head -1)

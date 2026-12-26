@@ -1058,7 +1058,7 @@ static struct wallet *create_test_wallet(struct lightningd *ld, const tal_t *ctx
 {
 	char *dsn, *filename;
 	int fd = tmpdir_mkstemp(ctx, "ldb-XXXXXX", &filename);
-	struct wallet *w = tal(ctx, struct wallet);
+	struct wallet *w = talz(ctx, struct wallet);
 	static unsigned char badseed[BIP32_ENTROPY_LEN_128];
 	const struct ext_key *bip32_base = NULL;
 	CHECK_MSG(fd != -1, "Unable to generate temp filename");
@@ -2515,6 +2515,58 @@ static bool test_wallet_payment_status_enum(void)
 	return true;
 }
 
+static bool test_utxo_reserve_generations(struct lightningd *ld,
+					  const tal_t *ctx,
+					  bool bip86)
+{
+	struct wallet *w = create_test_wallet(ld, ctx, bip86);
+	struct utxo u;
+
+	CHECK(w);
+	memset(&u, 0, sizeof(u));
+	memset(&u.outpoint.txid, 0x42, sizeof(u.outpoint.txid));
+	u.outpoint.n = 1;
+	u.amount = AMOUNT_SAT(100000);
+	u.utxotype = UTXO_P2WPKH;
+	u.status = OUTPUT_STATE_AVAILABLE;
+
+	db_begin_transaction(w->db);
+	CHECK(wallet_add_utxo(w, &u, WALLET_OUTPUT_P2WPKH));
+
+	/* Unreserved starts at generation 0. */
+	CHECK(wallet_utxo_reserve_gen(w, &u.outpoint) == 0);
+
+	/* First active reservation advances generation to 1. */
+	CHECK(wallet_reserve_utxo(w, &u, 100, 12));
+	CHECK(u.reserved_til == 112);
+	CHECK(wallet_utxo_reserve_gen(w, &u.outpoint) == 1);
+
+	/* Extending or partially shrinking an active reservation keeps gen 1. */
+	CHECK(wallet_reserve_utxo(w, &u, 105, 8));
+	CHECK(u.reserved_til == 120);
+	CHECK(wallet_utxo_reserve_gen(w, &u.outpoint) == 1);
+	wallet_unreserve_utxo(w, &u, 105, 5);
+	CHECK(u.status == OUTPUT_STATE_RESERVED && u.reserved_til == 115);
+	CHECK(wallet_utxo_reserve_gen(w, &u.outpoint) == 1);
+
+	/* Full unreserve + re-reserve advances generation (ABA invalidated). */
+	wallet_unreserve_utxo(w, &u, 105, 20);
+	CHECK(u.status == OUTPUT_STATE_AVAILABLE && u.reserved_til == 0);
+	CHECK(wallet_utxo_reserve_gen(w, &u.outpoint) == 2);
+	CHECK(wallet_reserve_utxo(w, &u, 105, 12));
+	CHECK(u.reserved_til == 117);
+	CHECK(wallet_utxo_reserve_gen(w, &u.outpoint) == 3);
+
+	/* Expiry at current_height == reserved_til + re-reserve advances gen. */
+	CHECK(!utxo_is_reserved(&u, 117));
+	CHECK(wallet_reserve_utxo(w, &u, 117, 12));
+	CHECK(u.reserved_til == 129);
+	CHECK(wallet_utxo_reserve_gen(w, &u.outpoint) == 4);
+
+	db_commit_transaction(w->db);
+	return true;
+}
+
 int main(int argc, const char *argv[])
 {
 	common_setup(argv[0]);
@@ -2526,6 +2578,8 @@ int main(int argc, const char *argv[])
 	ld = tal(tmpctx, struct lightningd);
 	ld->config = test_config;
 	ld->hsm_capabilities = NULL;
+	ld->hsm_async = NULL;
+	strmap_init(&ld->alt_subdaemons);
 	ld->developer = true;
 	memset(&ld->indexes[WAIT_SUBSYSTEM_HTLCS], 0,
 	       sizeof(ld->indexes[WAIT_SUBSYSTEM_HTLCS]));
@@ -2562,6 +2616,7 @@ int main(int argc, const char *argv[])
 			ok &= test_psbt_fee_coin_prevtxs(ld, tmpctx, bip86);
 			ok &= test_wallet_ignores_confidential_output(ld, tmpctx, bip86);
 			ok &= test_wallet_coinbase_maturity(ld, tmpctx, bip86);
+			ok &= test_utxo_reserve_generations(ld, tmpctx, bip86);
 			ok &= test_wallet_payment_status_enum();
 		}
 	}

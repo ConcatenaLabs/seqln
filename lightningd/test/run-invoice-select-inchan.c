@@ -115,7 +115,7 @@ bool channel_is_sym_factory(const struct channel *channel UNNEEDED)
 bool channel_is_sym_lanes(const struct channel *channel UNNEEDED)
 { fprintf(stderr, "channel_is_sym_lanes called!\n"); abort(); }
 /* Generated stub for channel_lane_of_asset */
-int channel_lane_of_asset(const struct channel *channel UNNEEDED, const u8 asset[33] UNNEEDED)
+int channel_lane_of_asset(const struct channel *channel UNNEEDED, const u8 asset[33])
 { fprintf(stderr, "channel_lane_of_asset called!\n"); abort(); }
 /* Generated stub for channel_lane_receivable */
 struct amount_msat channel_lane_receivable(const struct channel *channel UNNEEDED,
@@ -345,6 +345,13 @@ size_t hash_htlc_key(const struct htlc_key *htlc_key UNNEEDED)
 /* Generated stub for hsm_capable */
 bool hsm_capable(struct lightningd *ld UNNEEDED, u32 msgtype UNNEEDED)
 { fprintf(stderr, "hsm_capable called!\n"); abort(); }
+/* Generated stub for hsm_req_ */
+void hsm_req_(const tal_t *ctx UNNEEDED,
+	      struct lightningd *ld UNNEEDED,
+	      const u8 *msg TAKES UNNEEDED,
+	      void (*cb)(const u8 *reply UNNEEDED, void *cb_arg) UNNEEDED,
+	      void *cb_arg UNNEEDED)
+{ fprintf(stderr, "hsm_req_ called!\n"); abort(); }
 /* Generated stub for hsm_sync_req */
 const u8 *hsm_sync_req(const tal_t *ctx UNNEEDED,
 		       struct lightningd *ld UNNEEDED,

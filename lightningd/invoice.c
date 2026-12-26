@@ -602,22 +602,6 @@ void invoice_try_pay(struct lightningd *ld,
 	plugin_hook_call_invoice_payment(ld, NULL, payload);
 }
 
-static bool hsm_sign_b11(const u5 *u5bytes,
-			 const u8 *hrpu8,
-			 secp256k1_ecdsa_recoverable_signature *rsig,
-			 struct lightningd *ld)
-{
-	const u8 *msg;
-
-	msg = hsm_sync_req(tmpctx, ld,
-			   take(towire_hsmd_sign_invoice(NULL, u5bytes, hrpu8)));
-        if (!fromwire_hsmd_sign_invoice_reply(msg, rsig))
-		fatal("HSM gave bad sign_invoice_reply %s",
-		      tal_hex(msg, msg));
-
-	return true;
-}
-
 static void hsm_sign_b12_invoice(struct lightningd *ld,
 				 struct tlv_invoice *invoice)
 {
@@ -834,6 +818,14 @@ struct invoice_info {
 	bool custom_fallbacks;
 	/* The asset to be paid in (33-byte tag), or NULL for any. */
 	const u8 *asset;
+	char *hrp;
+	u5 *u5data;
+	bool warning_no_listincoming;
+	bool warning_mpp;
+	bool warning_capacity;
+	bool warning_deadends;
+	bool warning_offline;
+	bool warning_private_unused;
 };
 
 /* Add routehints based on listincoming results: NULL means success. */
@@ -977,14 +969,7 @@ done:
 	return NULL;
 }
 
-static struct command_result *
-invoice_complete(struct invoice_info *info,
-		 bool warning_no_listincoming,
-		 bool warning_mpp,
-		 bool warning_capacity,
-		 bool warning_deadends,
-		 bool warning_offline,
-		 bool warning_private_unused)
+static void invoice_sign_done(const u8 *msg, struct invoice_info *info)
 {
 	struct json_stream *response;
 	u64 inv_dbid;
@@ -992,16 +977,26 @@ invoice_complete(struct invoice_info *info,
 	const struct invoice_details *details;
 	struct secret payment_secret;
 	struct wallet *wallet = info->cmd->ld->wallet;
+	secp256k1_ecdsa_recoverable_signature rsig;
 
-	b11enc = bolt11_encode(info, info->b11, false,
-			       hsm_sign_b11, info->cmd->ld);
+	if (!fromwire_hsmd_sign_invoice_reply(msg, &rsig))
+		fatal("HSM gave bad sign_invoice_reply %s",
+		      tal_hex(tmpctx, msg));
+
+	b11enc = bolt11_encode_finish(info, info->hrp, info->u5data, &rsig);
+	if (!b11enc) {
+		was_pending(command_fail(info->cmd, JSONRPC2_INVALID_PARAMS,
+					 "Could not encode signed invoice"));
+		return;
+	}
 
 	/* Check duplicate preimage (unlikely unless they specified it!) */
 	if (invoices_find_by_rhash(wallet->invoices,
 				   &inv_dbid, &info->b11->payment_hash)) {
-		return command_fail(info->cmd,
-				    INVOICE_PREIMAGE_ALREADY_EXISTS,
-				    "preimage already used");
+		was_pending(command_fail(info->cmd,
+					 INVOICE_PREIMAGE_ALREADY_EXISTS,
+					 "preimage already used"));
+		return;
 	}
 
 	if (!invoices_create(wallet->invoices,
@@ -1015,9 +1010,10 @@ invoice_complete(struct invoice_info *info,
 			     &info->payment_preimage,
 			     &info->b11->payment_hash,
 			     NULL)) {
-		return command_fail(info->cmd, INVOICE_LABEL_ALREADY_EXISTS,
-				    "Duplicate label '%s'",
-				    info->label->s);
+		was_pending(command_fail(info->cmd, INVOICE_LABEL_ALREADY_EXISTS,
+					 "Duplicate label '%s'",
+					 info->label->s));
+		return;
 	}
 
 	if (info->asset)
@@ -1044,25 +1040,25 @@ invoice_complete(struct invoice_info *info,
 	notify_invoice_creation(info->cmd->ld, info->b11->msat,
 				&info->payment_preimage, info->label, NULL);
 
-	if (warning_no_listincoming)
+	if (info->warning_no_listincoming)
 		json_add_string(response, "warning_listincoming",
 				"No listincoming command available, cannot add routehints to invoice");
-	if (warning_mpp)
+	if (info->warning_mpp)
 		json_add_string(response, "warning_mpp",
 				"The invoice is only payable by MPP-capable payers.");
-	if (warning_capacity)
+	if (info->warning_capacity)
 		json_add_string(response, "warning_capacity",
 				"Insufficient incoming channel capacity to pay invoice");
 
-	if (warning_deadends)
+	if (info->warning_deadends)
 		json_add_string(response, "warning_deadends",
 				"Insufficient incoming capacity, once dead-end peers were excluded");
 
-	if (warning_offline)
+	if (info->warning_offline)
 		json_add_string(response, "warning_offline",
 				"Insufficient incoming capacity, once offline peers were excluded");
 
-	if (warning_private_unused)
+	if (info->warning_private_unused)
 		json_add_string(response, "warning_private_unused",
 				"Insufficient incoming capacity, once private channels were excluded (try exposeprivatechannels=true?)");
 
@@ -1070,7 +1066,38 @@ invoice_complete(struct invoice_info *info,
 		json_add_string(response, "warning_custom_fallbacks",
 				"WARNING: Not tracking on-chain payments for custom fallback addresses");
 
-	return command_success(info->cmd, response);
+	was_pending(command_success(info->cmd, response));
+}
+
+static struct command_result *
+invoice_complete(struct invoice_info *info,
+		 bool warning_no_listincoming,
+		 bool warning_mpp,
+		 bool warning_capacity,
+		 bool warning_deadends,
+		 bool warning_offline,
+		 bool warning_private_unused)
+{
+	u8 *hrpu8;
+
+	info->warning_no_listincoming = warning_no_listincoming;
+	info->warning_mpp = warning_mpp;
+	info->warning_capacity = warning_capacity;
+	info->warning_deadends = warning_deadends;
+	info->warning_offline = warning_offline;
+	info->warning_private_unused = warning_private_unused;
+
+	if (!bolt11_encode_unsigned(info, info->b11, false,
+				    &info->hrp, &info->u5data))
+		return command_fail(info->cmd, JSONRPC2_INVALID_PARAMS,
+				    "Could not encode invoice");
+
+	hrpu8 = tal_dup_arr(tmpctx, u8, (const u8 *)info->hrp,
+			    strlen(info->hrp), 0);
+	hsm_req(info->cmd, info->cmd->ld,
+		take(towire_hsmd_sign_invoice(NULL, info->u5data, hrpu8)),
+		invoice_sign_done, info);
+	return command_still_pending(info->cmd);
 }
 
 /* Return from "listincoming". */
@@ -1866,6 +1893,82 @@ static void add_stub_blindedpath(const tal_t *ctx,
 	tlv_update_fields(inv, tlv_invoice, &inv->fields);
 }
 
+struct createinvoice_b11_state {
+	struct command *cmd;
+	struct bolt11 *b11;
+	struct json_escape *label;
+	struct preimage *preimage;
+	struct sha256 payment_hash;
+	char *hrp;
+	u5 *u5data;
+};
+
+static void createinvoice_b11_sign_done(const u8 *msg,
+					struct createinvoice_b11_state *st)
+{
+	struct command *cmd = st->cmd;
+	secp256k1_ecdsa_recoverable_signature rsig;
+	struct json_stream *response;
+	char *b11enc;
+	u64 inv_dbid;
+
+	if (!fromwire_hsmd_sign_invoice_reply(msg, &rsig))
+		fatal("HSM gave bad sign_invoice_reply %s",
+		      tal_hex(tmpctx, msg));
+
+	b11enc = bolt11_encode_finish(cmd, st->hrp, st->u5data, &rsig);
+	if (!b11enc) {
+		was_pending(command_fail(cmd, JSONRPC2_INVALID_PARAMS,
+					 "Could not encode signed invoice"));
+		return;
+	}
+
+	if (invoices_find_by_label(cmd->ld->wallet->invoices,
+				   &inv_dbid, st->label)) {
+		was_pending(fail_exists(cmd, st->label));
+		return;
+	}
+
+	if (invoices_find_by_rhash(cmd->ld->wallet->invoices,
+				   &inv_dbid, &st->payment_hash)) {
+		was_pending(command_fail(cmd,
+					 INVOICE_PREIMAGE_ALREADY_EXISTS,
+					 "preimage already used"));
+		return;
+	}
+
+	if (!invoices_create(cmd->ld->wallet->invoices,
+			     &inv_dbid,
+			     st->b11->msat,
+			     st->label,
+			     st->b11->expiry,
+			     b11enc,
+			     st->b11->description,
+			     st->b11->features,
+			     st->preimage,
+			     &st->payment_hash,
+			     NULL)) {
+		was_pending(fail_exists(cmd, st->label));
+		return;
+	}
+
+	/* Sequentia: the asset the invoice names (decoding refused
+	 * one that names none). */
+	if (st->b11->asset)
+		invoices_set_asset(cmd->ld->wallet->invoices, inv_dbid,
+				   st->b11->asset);
+
+	notify_invoice_creation(cmd->ld, st->b11->msat, st->preimage,
+				st->label, NULL);
+
+	response = json_stream_success(cmd);
+	json_add_invoice_fields(response,
+				invoices_get_details(cmd,
+						     cmd->ld->wallet->invoices,
+						     inv_dbid));
+	was_pending(command_success(cmd, response));
+}
+
 static struct command_result *json_createinvoice(struct command *cmd,
 						 const char *buffer,
 						 const jsmntok_t *obj UNNEEDED,
@@ -1895,9 +1998,10 @@ static struct command_result *json_createinvoice(struct command *cmd,
 				  NULL, chainparams, &hash, &sig, &have_n,
 				  &fail);
 	if (b11) {
-		/* This adds the signature */
-		char *b11enc = bolt11_encode(cmd, b11, have_n,
-					     hsm_sign_b11, cmd->ld);
+		struct createinvoice_b11_state *st;
+		char *hrp;
+		u5 *u5data;
+		u8 *hrpu8;
 
 		if (!b11->description)
 			return command_fail(cmd, JSONRPC2_INVALID_PARAMS,
@@ -1911,29 +2015,28 @@ static struct command_result *json_createinvoice(struct command *cmd,
 			return command_fail(cmd, JSONRPC2_INVALID_PARAMS,
 					    "Incorrect preimage");
 
+		if (!bolt11_encode_unsigned(cmd, b11, have_n, &hrp, &u5data))
+			return command_fail(cmd, JSONRPC2_INVALID_PARAMS,
+					    "Could not encode invoice");
+
 		if (command_check_only(cmd))
 			return command_check_done(cmd);
 
-		if (!invoices_create(cmd->ld->wallet->invoices,
-				     &inv_dbid,
-				     b11->msat,
-				     label,
-				     b11->expiry,
-				     b11enc,
-				     b11->description,
-				     b11->features,
-				     preimage,
-				     &payment_hash,
-				     NULL))
-			return fail_exists(cmd, label);
+		st = tal(cmd, struct createinvoice_b11_state);
+		st->cmd = cmd;
+		st->b11 = b11;
+		st->label = label;
+		st->preimage = preimage;
+		st->payment_hash = payment_hash;
+		st->hrp = hrp;
+		st->u5data = u5data;
 
-		/* Sequentia: the asset the invoice names (decoding refused
-		 * one that names none). */
-		if (b11->asset)
-			invoices_set_asset(cmd->ld->wallet->invoices, inv_dbid,
-					   b11->asset);
-
-		notify_invoice_creation(cmd->ld, b11->msat, preimage, label, NULL);
+		hrpu8 = tal_dup_arr(tmpctx, u8, (const u8 *)hrp,
+				    strlen(hrp), 0);
+		hsm_req(cmd, cmd->ld,
+			take(towire_hsmd_sign_invoice(NULL, u5data, hrpu8)),
+			createinvoice_b11_sign_done, st);
+		return command_still_pending(cmd);
 	} else {
 		struct tlv_invoice *inv;
 		struct sha256 offer_id, *local_offer_id;
@@ -2030,6 +2133,16 @@ static struct command_result *json_createinvoice(struct command *cmd,
 		else
 			desc = NULL;
 
+		if (invoices_find_by_label(cmd->ld->wallet->invoices,
+					   &inv_dbid, label))
+			return fail_exists(cmd, label);
+
+		if (invoices_find_by_rhash(cmd->ld->wallet->invoices,
+					   &inv_dbid, &payment_hash))
+			return command_fail(cmd,
+					    INVOICE_PREIMAGE_ALREADY_EXISTS,
+					    "preimage already used");
+
 		if (!invoices_create(cmd->ld->wallet->invoices,
 				     &inv_dbid,
 				     &msat,
@@ -2064,16 +2177,42 @@ static const struct json_command createinvoice_command = {
 
 AUTODATA(json_command, &createinvoice_command);
 
+static void preapproveinvoice_done(const u8 *msg, struct command *cmd)
+{
+	struct json_stream *response;
+	bool approved;
+
+	/* These are identical, but use separate numbers for clarity */
+	if (!fromwire_hsmd_preapprove_invoice_reply(msg, &approved)
+	    && !fromwire_hsmd_preapprove_invoice_check_reply(msg, &approved)) {
+		was_pending(command_fail(cmd, JSONRPC2_INVALID_PARAMS,
+					 "HSM gave bad preapprove_invoice_reply %s",
+					 tal_hex(tmpctx, msg)));
+		return;
+	}
+
+	if (!approved) {
+		was_pending(command_fail(cmd, PAY_INVOICE_PREAPPROVAL_DECLINED,
+					 "invoice was declined"));
+		return;
+	}
+
+	if (command_check_only(cmd)) {
+		was_pending(command_check_done(cmd));
+		return;
+	}
+
+	response = json_stream_success(cmd);
+	was_pending(command_success(cmd, response));
+}
+
 static struct command_result *json_preapproveinvoice(struct command *cmd,
 						     const char *buffer,
 						     const jsmntok_t *obj UNNEEDED,
 						     const jsmntok_t *params)
 {
 	const char *invstring;
-	struct json_stream *response;
-	bool approved;
 	u8 *req;
-	const u8 *msg;
 
 	if (!param_check(cmd, buffer, params,
 			 /* FIXME: parameter should be invstring now */
@@ -2095,23 +2234,8 @@ static struct command_result *json_preapproveinvoice(struct command *cmd,
 							   command_check_only(cmd));
 	}
 
-	msg = hsm_sync_req(tmpctx, cmd->ld, take(req));
-
-	/* These are identical, but use separate numbers for clarity */
-        if (!fromwire_hsmd_preapprove_invoice_reply(msg, &approved)
-	    && !fromwire_hsmd_preapprove_invoice_check_reply(msg, &approved)) {
-		return command_fail(cmd, JSONRPC2_INVALID_PARAMS,
-				    "HSM gave bad preapprove_invoice_reply %s", tal_hex(msg, msg));
-	}
-
-	if (!approved)
-		return command_fail(cmd, PAY_INVOICE_PREAPPROVAL_DECLINED, "invoice was declined");
-
-	if (command_check_only(cmd))
-		return command_check_done(cmd);
-
-	response = json_stream_success(cmd);
-	return command_success(cmd, response);
+	hsm_req(cmd, cmd->ld, take(req), preapproveinvoice_done, cmd);
+	return command_still_pending(cmd);
 }
 
 static const struct json_command preapproveinvoice_command = {
@@ -2119,6 +2243,35 @@ static const struct json_command preapproveinvoice_command = {
 	json_preapproveinvoice,
 };
 AUTODATA(json_command, &preapproveinvoice_command);
+
+static void preapprovekeysend_done(const u8 *msg, struct command *cmd)
+{
+	struct json_stream *response;
+	bool approved;
+
+	/* These are identical, but use separate numbers for clarity */
+	if (!fromwire_hsmd_preapprove_keysend_reply(msg, &approved)
+	    && !fromwire_hsmd_preapprove_keysend_check_reply(msg, &approved)) {
+		was_pending(command_fail(cmd, JSONRPC2_INVALID_PARAMS,
+					 "HSM gave bad preapprove_keysend_reply %s",
+					 tal_hex(tmpctx, msg)));
+		return;
+	}
+
+	if (!approved) {
+		was_pending(command_fail(cmd, PAY_KEYSEND_PREAPPROVAL_DECLINED,
+					 "keysend was declined"));
+		return;
+	}
+
+	if (command_check_only(cmd)) {
+		was_pending(command_check_done(cmd));
+		return;
+	}
+
+	response = json_stream_success(cmd);
+	was_pending(command_success(cmd, response));
+}
 
 static struct command_result *json_preapprovekeysend(struct command *cmd,
 						     const char *buffer,
@@ -2128,9 +2281,6 @@ static struct command_result *json_preapprovekeysend(struct command *cmd,
 	struct node_id *destination;
 	struct sha256 *payment_hash;
 	struct amount_msat *amount;
-	struct json_stream *response;
-	bool approved;
-	const u8 *msg;
 	u8 *req;
 
 	if (!param_check(cmd, buffer, params,
@@ -2153,23 +2303,8 @@ static struct command_result *json_preapprovekeysend(struct command *cmd,
 							   *amount, command_check_only(cmd));
 	}
 
-	msg = hsm_sync_req(tmpctx, cmd->ld, take(req));
-
-	/* These are identical, but use separate numbers for clarity */
-        if (!fromwire_hsmd_preapprove_keysend_reply(msg, &approved)
-	    && !fromwire_hsmd_preapprove_keysend_check_reply(msg, &approved)) {
-		return command_fail(cmd, JSONRPC2_INVALID_PARAMS,
-				    "HSM gave bad preapprove_keysend_reply %s", tal_hex(msg, msg));
-	}
-
-	if (!approved)
-		return command_fail(cmd, PAY_KEYSEND_PREAPPROVAL_DECLINED, "keysend was declined");
-
-	if (command_check_only(cmd))
-		return command_check_done(cmd);
-
-	response = json_stream_success(cmd);
-	return command_success(cmd, response);
+	hsm_req(cmd, cmd->ld, take(req), preapprovekeysend_done, cmd);
+	return command_still_pending(cmd);
 }
 
 static const struct json_command preapprovekeysend_command = {
@@ -2178,18 +2313,50 @@ static const struct json_command preapprovekeysend_command = {
 };
 AUTODATA(json_command, &preapprovekeysend_command);
 
+struct signinvoice_state {
+	struct command *cmd;
+	char *hrp;
+	u5 *u5data;
+};
+
+static void signinvoice_done(const u8 *msg, struct signinvoice_state *st)
+{
+	struct command *cmd = st->cmd;
+	secp256k1_ecdsa_recoverable_signature rsig;
+	struct json_stream *response;
+	char *b11enc;
+
+	if (!fromwire_hsmd_sign_invoice_reply(msg, &rsig))
+		fatal("HSM gave bad sign_invoice_reply %s",
+		      tal_hex(tmpctx, msg));
+
+	b11enc = bolt11_encode_finish(cmd, st->hrp, st->u5data, &rsig);
+	if (!b11enc) {
+		was_pending(command_fail(cmd, JSONRPC2_INVALID_PARAMS,
+					 "Could not encode signed invoice"));
+		return;
+	}
+
+	response = json_stream_success(cmd);
+	json_add_invstring(response, b11enc);
+	was_pending(command_success(cmd, response));
+}
+
 static struct command_result *json_signinvoice(struct command *cmd,
 						 const char *buffer,
 						 const jsmntok_t *obj UNNEEDED,
 						 const jsmntok_t *params)
 {
 	const char *invstring;
-	struct json_stream *response;
+	struct signinvoice_state *st;
 	struct bolt11 *b11;
 	struct sha256 hash;
 	const u5 *sig;
 	bool have_n;
 	const char *fail;
+	char *hrp;
+	u5 *u5data;
+	u8 *hrpu8;
 
 	if (!param_check(cmd, buffer, params,
 			 p_req("invstring", param_invstring, &invstring),
@@ -2205,25 +2372,32 @@ static struct command_result *json_signinvoice(struct command *cmd,
 				    "Unparsable invoice '%s': %s",
 				    invstring, fail);
 
-	/* This adds the signature */
-	char *b11enc = bolt11_encode(cmd, b11, have_n,
-				     hsm_sign_b11, cmd->ld);
-
-        /* BOLT #11:
-         * A writer:
-         *...
-         *    - MUST include either exactly one `d` or exactly one `h` field.
-         */
+	/* BOLT #11:
+	 * A writer:
+	 *...
+	 *    - MUST include either exactly one `d` or exactly one `h` field.
+	 */
 	if (!b11->description && !b11->description_hash)
 		return command_fail(cmd, JSONRPC2_INVALID_PARAMS,
 				    "Missing description in invoice");
 
+	if (!bolt11_encode_unsigned(cmd, b11, have_n, &hrp, &u5data))
+		return command_fail(cmd, JSONRPC2_INVALID_PARAMS,
+				    "Could not encode invoice");
+
 	if (command_check_only(cmd))
 		return command_check_done(cmd);
 
-	response = json_stream_success(cmd);
-	json_add_invstring(response, b11enc);
-	return command_success(cmd, response);
+	st = tal(cmd, struct signinvoice_state);
+	st->cmd = cmd;
+	st->hrp = hrp;
+	st->u5data = u5data;
+
+	hrpu8 = tal_dup_arr(tmpctx, u8, (const u8 *)hrp, strlen(hrp), 0);
+	hsm_req(cmd, cmd->ld,
+		take(towire_hsmd_sign_invoice(NULL, u5data, hrpu8)),
+		signinvoice_done, st);
+	return command_still_pending(cmd);
 }
 
 static const struct json_command signinvoice_command = {
