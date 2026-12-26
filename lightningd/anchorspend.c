@@ -860,8 +860,6 @@ static enum refresh_result refresh_anchor_spend(struct channel *channel,
 						struct one_anchor *anch)
 {
 	struct lightningd *ld = channel->peer->ld;
-	u32 height = get_block_height(ld->topology);
-	bool inputs_usable;
 
 	/* Once the commitment tx is confirmed, do not reserve fee coins or
 	 * re-sign an anchor RBF on every rebroadcast tick. */
@@ -869,11 +867,8 @@ static enum refresh_result refresh_anchor_spend(struct channel *channel,
 				      &anch->info.anchor_point.txid) != 0)
 		return REFRESH_SEND;
 
-	inputs_usable = anchor_tx_fee_inputs_usable(ld->wallet, otx->tx,
-						    anch->in_flight_req,
-						    height);
 	spend_anchor_start(otx, channel, anch, otx);
-	if (!inputs_usable && anch->in_flight_req)
+	if (anch->in_flight_req)
 		return REFRESH_DEFER;
 	return REFRESH_SEND;
 }

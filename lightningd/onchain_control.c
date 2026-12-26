@@ -1600,25 +1600,16 @@ consider_onchain_htlc_tx_rebroadcast(struct channel *channel,
 				     struct outgoing_tx *otx,
 				     struct onchain_signing_info *info)
 {
-	struct lightningd *ld = channel->peer->ld;
-	u32 height = get_block_height(ld->topology);
-	bool inputs_usable;
-
 	if (info->spent)
 		return REFRESH_DEFER;
-
-	inputs_usable = !(otx->tx->psbt && otx->tx->psbt->num_inputs > 1)
-		|| htlc_tx_fee_inputs_usable(ld->wallet, otx->tx,
-					     info->rbf_in_flight, height);
 
 	if (!info->rbf_in_flight)
 		htlc_mingle_start(info, channel, otx->tx, info, NULL, otx);
 
-	/* If this tx's wallet fee inputs are no longer usable (spent or
-	 * reserved by another op) and a replacement is signing, defer sending
-	 * so it cannot conflict; if no replacement could be started (e.g. no
-	 * other wallet funds), still send this signed rescue tx. */
-	if (!inputs_usable && info->rbf_in_flight)
+	/* Defer broadcasting the old tx whenever an async replacement is in
+	 * flight; if no replacement started (no bump needed or no other
+	 * funds), broadcast this signed tx as usual. */
+	if (info->rbf_in_flight)
 		return REFRESH_DEFER;
 
 	return REFRESH_SEND;
@@ -3320,19 +3311,13 @@ static enum refresh_result tcov_rebroadcast(struct channel *channel,
 					    struct outgoing_tx *otx,
 					    struct tcov_spend *ts)
 {
-	struct lightningd *ld = channel->peer->ld;
-	u32 height = get_block_height(ld->topology);
-	bool coins_ok;
-
 	if (ts->spent) {
 		log_debug(channel->log, "tcov spend of %s: output spent, done",
 			  fmt_bitcoin_outpoint(tmpctx, &ts->out));
 		return REFRESH_DELETE;
 	}
-	coins_ok = (tal_count(ts->coins) == 0)
-		|| tcov_coins_still_usable(ld->wallet, ts, height);
 	tcov_build_start(ts, otx, tcov_feerate(ts), true);
-	if (!coins_ok && ts->in_flight_req)
+	if (ts->in_flight_req)
 		return REFRESH_DEFER;
 	return REFRESH_SEND;
 }

@@ -938,20 +938,14 @@ static u32 sym_feerate(const struct sym_spend *ss)
 
 /* Each block: rebuild at the deadline's feerate, and replace the one out
  * there if the new one pays more. */
-static enum refresh_result sym_rebroadcast(struct channel *channel,
+static enum refresh_result sym_rebroadcast(struct channel *channel UNUSED,
 					   struct outgoing_tx *otx,
 					   struct sym_spend *ss)
 {
-	struct lightningd *ld = channel->peer->ld;
-	u32 height = get_block_height(ld->topology);
-	bool coins_ok;
-
 	if (ss->spent)
 		return REFRESH_DELETE;
-	coins_ok = (tal_count(ss->coins) == 0)
-		|| sym_coins_still_usable(ld->wallet, ss, height);
 	sym_build_start(ss, otx, sym_feerate(ss), true);
-	if (!coins_ok && ss->in_flight_req)
+	if (ss->in_flight_req)
 		return REFRESH_DEFER;
 	return REFRESH_SEND;
 }
