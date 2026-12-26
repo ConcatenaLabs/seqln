@@ -16,6 +16,8 @@ struct mock_utxo {
 	s64 confirmations;
 	u32 ancestor_count;
 	u32 descendant_count;
+	u64 ancestor_vsize;
+	u64 descendant_vsize;
 	bool spendable;
 	bool safe;
 	bool spent_confirmed;
@@ -118,6 +120,8 @@ static void mock_add_utxo(const tal_t *ctx, u8 txid_byte, u32 vout,
 	u.confirmations = confs;
 	u.ancestor_count = anc;
 	u.descendant_count = confs == 0 ? 1 : 0;
+	u.ancestor_vsize = confs == 0 ? 250 : 0;
+	u.descendant_vsize = confs == 0 ? 250 : 0;
 	u.spendable = true;
 	u.safe = true;
 	u.spent_confirmed = false;
@@ -223,6 +227,18 @@ static void mock_mempool_evict_with_descendants(const struct bitcoin_txid *txid)
 	}
 }
 
+/* Live mempool fee valuation mirroring Sequentia's CTxMemPool::RecomputeFees()
+ * using floor ConvertAmountToValue((atoms * rate) / EXCHANGE_RATE_SCALE),
+ * falling back to cached fee_ref when the asset was delisted (rate == 0). */
+static u64 mock_live_mempool_fee_ref(const struct mock_mempool_tx *m)
+{
+	u64 cur_rate = asset_rate(asset33_to_rpchex(tmpctx, m->fee_asset33));
+	if (cur_rate == 0)
+		return m->fee_ref;
+	return fee_to_ref_floor(amount_sat(m->fee_atoms),
+				cur_rate).satoshis; /* Raw: mock */
+}
+
 static u64 mock_evicted_ref_fee_sum(const struct bitcoin_txid *root_txid)
 {
 	size_t n = tal_count(g_mock_mempool);
@@ -235,7 +251,7 @@ static u64 mock_evicted_ref_fee_sum(const struct bitcoin_txid *root_txid)
 		if (bitcoin_txid_eq(&g_mock_mempool[i].txid, root_txid)) {
 			vis[i] = true;
 			q[qt++] = i;
-			total += g_mock_mempool[i].fee_ref;
+			total += mock_live_mempool_fee_ref(&g_mock_mempool[i]);
 			break;
 		}
 	}
@@ -253,8 +269,71 @@ static u64 mock_evicted_ref_fee_sum(const struct bitcoin_txid *root_txid)
 				if (bitcoin_txid_eq(&in_op.txid, cur)) {
 					vis[i] = true;
 					q[qt++] = i;
-					total += g_mock_mempool[i].fee_ref;
+					total += mock_live_mempool_fee_ref(
+						&g_mock_mempool[i]);
 					break;
+				}
+			}
+		}
+	}
+	return total;
+}
+
+/* Sum ancestor virtual sizes of @tx inside g_mock_mempool (and any external
+ * 0-conf root in g_mock_utxos) to enforce Core/Sequentia's 101-kvB package cap. */
+static u64 mock_tx_ancestors_vsize(const struct bitcoin_tx *tx)
+{
+	size_t n = tal_count(g_mock_mempool);
+	bool *vis = tal_arrz(tmpctx, bool, n);
+	size_t *q = tal_arr(tmpctx, size_t, n);
+	size_t qh = 0, qt = 0;
+	u64 total = (u64)((bitcoin_tx_weight(tx) + 3) / 4);
+
+	for (size_t j = 0; j < tx->wtx->num_inputs; j++) {
+		struct bitcoin_outpoint op;
+		int pi;
+
+		bitcoin_tx_input_get_outpoint(tx, j, &op);
+		pi = mock_mempool_find(&op.txid);
+		if (pi >= 0 && !vis[pi]) {
+			vis[pi] = true;
+			q[qt++] = (size_t)pi;
+			total += (u64)((bitcoin_tx_weight(g_mock_mempool[pi].tx)
+					+ 3) / 4);
+		} else if (pi < 0) {
+			for (size_t u = 0; u < tal_count(g_mock_utxos); u++) {
+				if (g_mock_utxos[u].confirmations == 0
+				    && bitcoin_txid_eq(&g_mock_utxos[u].op.txid,
+						       &op.txid)) {
+					total += g_mock_utxos[u].ancestor_vsize;
+					break;
+				}
+			}
+		}
+	}
+	while (qh < qt) {
+		const struct bitcoin_tx *cur = g_mock_mempool[q[qh++]].tx;
+
+		for (size_t j = 0; j < cur->wtx->num_inputs; j++) {
+			struct bitcoin_outpoint op;
+			int pi;
+
+			bitcoin_tx_input_get_outpoint(cur, j, &op);
+			pi = mock_mempool_find(&op.txid);
+			if (pi >= 0 && !vis[pi]) {
+				vis[pi] = true;
+				q[qt++] = (size_t)pi;
+				total += (u64)((bitcoin_tx_weight(
+							g_mock_mempool[pi].tx)
+						+ 3) / 4);
+			} else if (pi < 0) {
+				for (size_t u = 0; u < tal_count(g_mock_utxos); u++) {
+					if (g_mock_utxos[u].confirmations == 0
+					    && bitcoin_txid_eq(&g_mock_utxos[u].op.txid,
+							       &op.txid)) {
+						total += g_mock_utxos[u].ancestor_vsize;
+						break;
+					}
 				}
 			}
 		}
@@ -351,7 +430,8 @@ static void mock_reorg_confirmed_to_mempool(const struct bitcoin_txid *txid,
 	ent.txid_hex = fmt_bitcoin_txid(g_state_ctx, txid);
 	ent.tx = tx;
 	ent.fee_atoms = fee_atoms;
-	ent.fee_ref = fee_to_ref(amount_sat(fee_atoms), rate).satoshis; /* Raw: mock */
+	ent.fee_ref = fee_to_ref_floor(amount_sat(fee_atoms),
+				       rate).satoshis; /* Raw: mock */
 	memcpy(ent.fee_asset33, fee_asset33, 33);
 	tal_arr_expand(&g_mock_mempool, ent);
 }
@@ -502,17 +582,36 @@ static char *mock_run_cliv_ex(const tal_t *ctx, const char **args,
 
 	if (streq(method, "signrawtransactionwithwallet")) {
 		const char *hex = args[mi + 1];
+		struct bitcoin_tx *tx;
+		u8 **wit;
+		u8 *raw;
+		char *shex;
+
 		if (g_mock_fail_sign) {
 			if (exit_code)
 				*exit_code = 1;
 			return NULL;
 		}
-		return tal_fmt(ctx, "{\"hex\":\"%s\",\"complete\":false}", hex);
+		tx = bitcoin_tx_from_hex(tmpctx, hex, strlen(hex));
+		if (!tx || tx->wtx->num_inputs == 0)
+			return tal_fmt(ctx, "{\"hex\":\"%s\",\"complete\":false}",
+				       hex);
+		/* Attach a realistic P2WPKH witness (72B sig + 33B pubkey =
+		 * 108 wu) to the fee input so bitcoin_tx_weight(stx) matches
+		 * a real wallet-signed transaction. */
+		wit = tal_arr(tmpctx, u8 *, 2);
+		wit[0] = tal_arrz(wit, u8, 72);
+		wit[1] = tal_arrz(wit, u8, 33);
+		bitcoin_tx_input_set_witness(tx, tx->wtx->num_inputs - 1, wit);
+		raw = linearize_tx(tmpctx, tx);
+		shex = tal_hexstr(tmpctx, raw, tal_bytelen(raw));
+		return tal_fmt(ctx, "{\"hex\":\"%s\",\"complete\":false}", shex);
 	}
 
 	if (streq(method, "getmempoolentry")) {
 		struct bitcoin_txid txid;
 		const char *hex = args[mi + 1];
+		int midx;
 
 		if (g_mock_fail_mempool_rpc) {
 			if (exit_code)
@@ -524,17 +623,28 @@ static char *mock_run_cliv_ex(const tal_t *ctx, const char **args,
 				*exit_code = SPD_CLI_EXIT_NOT_FOUND;
 			return NULL;
 		}
-		if (mock_mempool_find(&txid) >= 0)
-			return tal_strdup(ctx, "{\"vsize\":250,\"ancestorcount\":1,"
-					  "\"descendantcount\":1}");
+		midx = mock_mempool_find(&txid);
+		if (midx >= 0) {
+			size_t vs = (bitcoin_tx_weight(g_mock_mempool[midx].tx) + 3) / 4;
+			return tal_fmt(ctx, "{\"vsize\":%zu,\"ancestorcount\":1,"
+				       "\"descendantcount\":1,"
+				       "\"ancestorsize\":%zu,"
+				       "\"descendantsize\":%zu}",
+				       vs, vs, vs);
+		}
 		for (size_t i = 0; i < tal_count(g_mock_utxos); i++) {
 			if (g_mock_utxos[i].confirmations == 0
 			    && bitcoin_txid_eq(&g_mock_utxos[i].op.txid, &txid))
-				return tal_fmt(ctx, "{\"vsize\":250,"
+				return tal_fmt(ctx, "{\"vsize\":%"PRIu64","
 					       "\"ancestorcount\":%u,"
-					       "\"descendantcount\":%u}",
+					       "\"descendantcount\":%u,"
+					       "\"ancestorsize\":%"PRIu64","
+					       "\"descendantsize\":%"PRIu64"}",
+					       g_mock_utxos[i].ancestor_vsize,
 					       g_mock_utxos[i].ancestor_count,
-					       g_mock_utxos[i].descendant_count);
+					       g_mock_utxos[i].descendant_count,
+					       g_mock_utxos[i].ancestor_vsize,
+					       g_mock_utxos[i].descendant_vsize);
 		}
 		if (exit_code)
 			*exit_code = SPD_CLI_EXIT_NOT_FOUND;
@@ -643,11 +753,39 @@ static char *mock_run_cliv_ex(const tal_t *ctx, const char **args,
 				*exit_code = 26;
 			return NULL;	/* fee asset not accepted! */
 		}
-		fee_ref = fee_to_ref(amount_sat(fee_atoms), rate).satoshis; /* Raw: mock */
+		/* Floor ConvertAmountToValue((atoms * rate) / 1e8). */
+		fee_ref = fee_to_ref_floor(amount_sat(fee_atoms),
+					   rate).satoshis; /* Raw: mock */
 
-		/* Independent relay floor check (~250 ref atoms/kw). */
+		/* Real Sequentia GetDustThreshold on fee-change outputs:
+		 * Elements P2WPKH output (~66B) + spend input (67B) = 133B *
+		 * 3000 sat/kvB = 399 ref sats, converted via ceil(399*1e8/rate). */
 		{
-			size_t vsize = (bitcoin_tx_weight(tx) + 108 + 3) / 4;
+			struct amount_sat dust_thresh
+				= amount_sat_in_asset(AMOUNT_SAT(399), rate);
+			size_t first_change = tx->wtx->num_inputs > 0
+				? tx->wtx->num_inputs - 1 : 0;
+
+			for (size_t i = first_change; i < tx->wtx->num_outputs; i++) {
+				const struct wally_tx_output *o
+					= &tx->wtx->outputs[i];
+				struct amount_asset oa;
+
+				if (o->script_len == 0)
+					continue;
+				oa = wally_tx_output_get_amount(o);
+				if (oa.value < dust_thresh.satoshis) { /* Raw: dust */
+					if (exit_code)
+						*exit_code = 26;
+					return NULL;	/* 64: dust */
+				}
+			}
+		}
+
+		/* Independent relay floor check (~250 ref atoms/kw) and
+		 * 101-kvB package ancestor vsize cap. */
+		{
+			size_t vsize = (bitcoin_tx_weight(tx) + 3) / 4;
 			u64 min_ref = (vsize * 1000 + 999) / 1000;
 			if (fee_ref < min_ref) {
 				if (exit_code)
@@ -699,10 +837,18 @@ static char *mock_run_cliv_ex(const tal_t *ctx, const char **args,
 			}
 		}
 
+		if (tal_count(conflicts) == 0
+		    && mock_tx_ancestors_vsize(tx) > 101000) {
+			if (exit_code)
+				*exit_code = 26;
+			return NULL;	/* too-long-mempool-chain (size) */
+		}
+
 		if (tal_count(conflicts) > 0) {
 			u64 evicted_ref = 0;
-			size_t vsize = (bitcoin_tx_weight(tx) + 108 + 3) / 4;
+			size_t vsize = (bitcoin_tx_weight(tx) + 3) / 4;
 			u64 inc_ref = (vsize * 1000 + 999) / 1000;
+			u64 new_cfee = (fee_ref * 1000) / vsize;
 
 			/* BIP125 rule 2: replacement must not add a new unconfirmed
 			 * input not already spent by the replaced tx. */
@@ -733,12 +879,13 @@ static char *mock_run_cliv_ex(const tal_t *ctx, const char **args,
 			for (size_t k = 0; k < tal_count(conflicts); k++) {
 				int ci = mock_mempool_find(&conflicts[k]);
 				size_t old_vsize = (bitcoin_tx_weight(g_mock_mempool[ci].tx)
-						    + 108 + 3) / 4;
-				/* BIP125 PaysMoreThanConflicts: replacement
-				 * feerate must strictly exceed each direct
-				 * conflict's feerate. */
-				if ((__uint128_t)fee_ref * old_vsize
-				    <= (__uint128_t)g_mock_mempool[ci].fee_ref * vsize) {
+						    + 3) / 4;
+				u64 old_ref = mock_live_mempool_fee_ref(
+					&g_mock_mempool[ci]);
+				u64 old_cfee = (old_ref * 1000) / old_vsize;
+				/* BIP125 PaysMoreThanConflicts using integer
+				 * CFeeRate (nSatoshisPerK = fee_ref*1000/vsize). */
+				if (new_cfee <= old_cfee) {
 					if (exit_code)
 						*exit_code = 26;
 					return NULL;
@@ -2418,6 +2565,324 @@ static void test_scoped_eviction_subset_fallback_ext_desc_and_capped_upgrade(voi
 	}
 }
 
+/* Test 16:
+ *  (a) Cross-asset coin upgrade refuses to downgrade onto a smaller coin in
+ *      another accepted asset, and cross-asset RBF accounts for live upward
+ *      exchange-rate changes (RecomputeFees).
+ *  (b) Rate-converted dust avoids dust rejection on cheap assets and accepts
+ *      2-atom coins on high-value indivisible assets.
+ *  (c) Deep (>4) child-first chains recover completely in a single round, and
+ *      intermediate-ancestor RBF holds the entire subtree against unrelated
+ *      breaches until evicted descendants recover.
+ *  (d) Integer CFeeRate & floor ConvertAmountToValue on size-growing RBF at
+ *      par and on cheap assets, plus exact signed tx weight tracking.
+ *  (e) 101-kvB ancestorsize/descendantsize cap cleanly routes large breaches
+ *      to an alternate tree or confirmed coin. */
+static void test_cross_asset_dust_deep_chain_cfeerate_and_pkg_vsize(void)
+{
+	u8 asset_a[33], asset_c[33], asset_cheap[33], asset_hv[33];
+	char *hex_a, *hex_c, *hex_cheap, *hex_hv;
+	u8 *spk = make_p2wpkh_spk(tmpctx, 0x7b);
+
+	make_asset(0xe5, asset_a, &hex_a, tmpctx);
+	make_asset(0xe6, asset_c, &hex_c, tmpctx);
+	make_asset(0xe7, asset_cheap, &hex_cheap, tmpctx);
+	make_asset(0xe8, asset_hv, &hex_hv, tmpctx);
+
+	/* (a1) Cross-asset upgrade MUST NOT downgrade from 5,000-sat asset_A
+	 * coin onto a smaller 2,500-sat asset_C coin! */
+	mock_reset(tmpctx);
+	g_mock_rates_json = tal_fmt(tmpctx,
+				    "{\"%s\":100000000,\"%s\":100000000}",
+				    hex_a, hex_c);
+	refresh_rates();
+	mock_add_utxo(tmpctx, 0x60, 0, 5000, asset_a, spk, 6, 0);
+	mock_add_utxo(tmpctx, 0x61, 0, 2500, asset_c, spk, 6, 0);
+	{
+		struct revoked_commit *rc = make_breach(tmpctx, 0xe5, asset_a);
+		struct justice_state *st;
+
+		defend_breach(rc, 1, "tipNDG1", true, 144);
+		assert(tal_count(g_mock_mempool) == 1);
+		st = spd_find_state(tal_fmt(tmpctx, "%s:justice", rc->locator));
+		assert(memcmp(st->fee_asset33, asset_a, 33) == 0);
+		assert(st->feeutxo_val == 5000);
+
+		/* High urgency target (~10,000 sats) exceeds 5,000-sat coin ->
+		 * capped replacement stays on asset_A (4,000-sat fee) and does
+		 * NOT downgrade onto 2,500-sat asset_C! */
+		g_current_tip_height = 140;
+		defend_breach(rc, 40, "tipNDG2", true, 144);
+		assert(tal_count(g_mock_mempool) == 1);
+		assert(memcmp(st->fee_asset33, asset_a, 33) == 0);
+		assert(st->feeutxo_val == 5000);
+		assert(st->fee_paid.satoshis == 4000); /* Raw: capped fee */
+	}
+
+	/* (a2) Live exchange-rate increase (RecomputeFees): tx1 starts on
+	 * asset_A at 1e8, asset_A rate triples to 3e8 while tx1 is live, then
+	 * tx1 upgrades onto a large asset_C coin -> replacement strictly beats
+	 * tx1's live recomputed fee (3x original)! */
+	mock_reset(tmpctx);
+	g_mock_rates_json = tal_fmt(tmpctx,
+				    "{\"%s\":100000000,\"%s\":100000000}",
+				    hex_a, hex_c);
+	refresh_rates();
+	mock_add_utxo(tmpctx, 0x62, 0, 2000, asset_a, spk, 6, 0);
+	{
+		struct revoked_commit *rc = make_breach(tmpctx, 0xe6, asset_a);
+		struct justice_state *st;
+		u64 orig_atoms;
+
+		defend_breach(rc, 1, "tipRF1", true, 144);
+		assert(tal_count(g_mock_mempool) == 1);
+		st = spd_find_state(tal_fmt(tmpctx, "%s:justice", rc->locator));
+		orig_atoms = st->fee_paid.satoshis; /* Raw: atoms */
+
+		/* asset_A rate triples to 3e8 (live mempool fee_ref triples!),
+		 * and a 1 BTC coin in asset_C arrives. */
+		g_mock_rates_json = tal_fmt(tmpctx,
+					    "{\"%s\":300000000,\"%s\":100000000}",
+					    hex_a, hex_c);
+		refresh_rates();
+		mock_add_utxo(tmpctx, 0x63, 0, 100000000ULL, asset_c, spk, 1, 0);
+
+		g_current_tip_height = 140;
+		defend_breach(rc, 40, "tipRF2", true, 144);
+		assert(tal_count(g_mock_mempool) == 1);
+		assert(memcmp(st->fee_asset33, asset_c, 33) == 0);
+		assert(st->fee_paid_ref.satoshis > orig_atoms * 3); /* Raw: recomputed */
+	}
+
+	/* (b1) Cheap asset (rate = 1e5, 1,000 atoms = 1 ref sat):
+	 *  - 500,000-atom coin cannot cover fee + 1,000,000-atom dust -> skipped.
+	 *  - 10,000,000-atom coin produces change >= 1,000,000 atoms (> dust)
+	 *    and funds two simultaneous breaches cleanly! */
+	mock_reset(tmpctx);
+	g_mock_rates_json = tal_fmt(tmpctx, "{\"%s\":100000}", hex_cheap);
+	refresh_rates();
+	mock_add_utxo(tmpctx, 0x64, 0, 500000ULL, asset_cheap, spk, 6, 0);
+	{
+		struct revoked_commit *rc = make_breach(tmpctx, 0xe7, asset_cheap);
+		struct justice_state *st;
+
+		defend_breach(rc, 1, "tipCH1", true, 144);
+		assert(tal_count(g_mock_mempool) == 0);
+		st = spd_find_state(tal_fmt(tmpctx, "%s:justice", rc->locator));
+		assert(st && !st->have_broadcast_txid);
+	}
+
+	mock_reset(tmpctx);
+	g_mock_rates_json = tal_fmt(tmpctx, "{\"%s\":100000}", hex_cheap);
+	refresh_rates();
+	mock_add_utxo(tmpctx, 0x65, 0, 10000000ULL, asset_cheap, spk, 6, 0);
+	{
+		struct revoked_commit *r1 = make_breach(tmpctx, 0xe8, asset_cheap);
+		struct revoked_commit *r2 = make_breach(tmpctx, 0xe9, asset_cheap);
+		struct justice_state *s1, *s2;
+
+		defend_breach(r1, 1, "tipCH2", true, 144);
+		defend_breach(r2, 1, "tipCH2", true, 144);
+		assert(tal_count(g_mock_mempool) == 2);
+		s1 = spd_find_state(tal_fmt(tmpctx, "%s:justice", r1->locator));
+		s2 = spd_find_state(tal_fmt(tmpctx, "%s:justice", r2->locator));
+		assert(s1 && s1->have_broadcast_txid);
+		assert(s2 && s2->have_broadcast_txid);
+		assert(s1->changes[0].value >= 1000000ULL);
+		assert(s2->changes[0].value >= 1000000ULL);
+	}
+
+	/* (b2) High-value indivisible asset (rate = 5e12): a 2-atom coin
+	 * (1 atom fee + 1 atom dust-compliant change) funds a justice tx! */
+	mock_reset(tmpctx);
+	g_mock_rates_json = tal_fmt(tmpctx, "{\"%s\":5000000000000}", hex_hv);
+	refresh_rates();
+	mock_add_utxo(tmpctx, 0x66, 0, 2, asset_hv, spk, 6, 0);
+	{
+		struct revoked_commit *rc = make_breach(tmpctx, 0xea, asset_hv);
+		struct justice_state *st;
+
+		defend_breach(rc, 1, "tipHV2", true, 144);
+		assert(tal_count(g_mock_mempool) == 1);
+		st = spd_find_state(tal_fmt(tmpctx, "%s:justice", rc->locator));
+		assert(st && st->have_broadcast_txid);
+		assert(st->fee_paid.satoshis == 1); /* Raw: 1 atom fee */
+		assert(st->changes[0].value == 1);
+	}
+
+	/* (c1) 6-deep linear chain (T1 -> T2 -> T3 -> T4 -> T5 -> T6) on a
+	 * single non-splitting coin: next block iterates in worst-case reverse
+	 * order (T6..T1) -> ALL 6 recover in one round! */
+	mock_reset(tmpctx);
+	g_mock_rates_json = tal_fmt(tmpctx, "{\"%s\":100000000}", hex_a);
+	refresh_rates();
+	mock_add_utxo(tmpctx, 0x67, 0, 500000ULL, asset_a, spk, 6, 0);
+	{
+		struct revoked_commit *rcs[6];
+		struct justice_state *sts[6];
+		struct bitcoin_txid old_ids[6];
+
+		for (size_t i = 0; i < 6; i++) {
+			rcs[i] = make_breach(tmpctx, (u8)(0x01 + i), asset_a);
+			defend_breach(rcs[i], 1, "tipDC1", true, 144);
+			sts[i] = spd_find_state(tal_fmt(tmpctx, "%s:justice",
+							rcs[i]->locator));
+			assert(sts[i] && sts[i]->have_broadcast_txid);
+			old_ids[i] = sts[i]->broadcast_txid_bin;
+			assert(sts[i]->feeutxo_depth == i);
+		}
+		assert(tal_count(g_mock_mempool) == 6);
+
+		g_current_tip_height = 101;
+		spd_reconcile_states(true);
+		for (int pass = 0; pass < SPD_MAX_UNCONF_DESCENDANTS + 2; pass++) {
+			g_deferred_unfunded = false;
+			g_pass_progress = false;
+			for (int i = 5; i >= 0; i--)
+				defend_breach(rcs[i], 2, "tipDC2", true, 144);
+			if (!g_pass_progress
+			    || (!spd_any_parent_evicted() && !g_deferred_unfunded))
+				break;
+		}
+		assert(tal_count(g_mock_mempool) == 6);
+		for (size_t i = 0; i < 6; i++) {
+			assert(sts[i]->have_broadcast_txid);
+			assert(!bitcoin_txid_eq(&sts[i]->broadcast_txid_bin,
+						&old_ids[i]));
+		}
+	}
+
+	/* (c2) Intermediate-ancestor RBF: R0 -> A -> B -> C (single chain);
+	 * A replaces (evicting B and C), C recovers onto A's change first
+	 * (R0 -> A -> C), then brand-new breach D runs before B -> ancestor
+	 * walk sees A is held for B, so D MUST NOT steal C's change from B! */
+	mock_reset(tmpctx);
+	g_mock_rates_json = tal_fmt(tmpctx, "{\"%s\":100000000}", hex_a);
+	refresh_rates();
+	mock_add_utxo(tmpctx, 0x68, 0, 6200, asset_a, spk, 6, 0);
+	{
+		struct revoked_commit *r0 = make_breach(tmpctx, 0x0a, asset_a);
+		struct revoked_commit *a = make_breach(tmpctx, 0x0b, asset_a);
+		struct revoked_commit *b = make_breach(tmpctx, 0x0c, asset_a);
+		struct revoked_commit *c = make_breach(tmpctx, 0x0d, asset_a);
+		struct revoked_commit *d = make_breach(tmpctx, 0x0e, asset_a);
+		struct justice_state *sta, *stb, *stc, *std;
+
+		defend_breach(r0, 1, "tipIA1", true, 144);
+		defend_breach(a, 1, "tipIA1", true, 144);
+		defend_breach(b, 1, "tipIA1", true, 144);
+		defend_breach(c, 1, "tipIA1", true, 144);
+		assert(tal_count(g_mock_mempool) == 4);
+		sta = spd_find_state(tal_fmt(tmpctx, "%s:justice", a->locator));
+		stb = spd_find_state(tal_fmt(tmpctx, "%s:justice", b->locator));
+		stc = spd_find_state(tal_fmt(tmpctx, "%s:justice", c->locator));
+
+		/* Next block: only A bumps (leaving R0 untouched so A is an
+		 * intermediate node with root == R0 != A), then order C, D, B! */
+		g_current_tip_height = 101;
+		defend_breach(a, 2, "tipIA2", true, 144);
+		assert(stb->parent_evicted && stb->evicted_by == sta);
+		assert(stc->parent_evicted && stc->evicted_by == sta);
+
+		defend_breach(c, 2, "tipIA2", true, 144);
+		assert(stc->have_broadcast_txid);
+		/* Now C's parent is A (still held for B) and C's root is R0! */
+		defend_breach(d, 1, "tipIA2", true, 144);
+		std = spd_find_state(tal_fmt(tmpctx, "%s:justice", d->locator));
+		assert(std && !std->have_broadcast_txid);
+		assert(g_deferred_unfunded);
+
+		defend_breach(b, 2, "tipIA2", true, 144);
+		assert(stb->have_broadcast_txid && !stb->parent_evicted);
+		assert(tal_count(g_mock_mempool) == 4);
+	}
+
+	/* (d) Integer CFeeRate & floor ConvertAmountToValue on size-growing
+	 * RBF (1 -> 4 change outputs) on a cheap asset (rate = 1e5), plus exact
+	 * signed bitcoin_tx_weight(stx) stored in last_tx_weight! */
+	mock_reset(tmpctx);
+	g_mock_rates_json = tal_fmt(tmpctx, "{\"%s\":100000}", hex_cheap);
+	refresh_rates();
+	mock_add_utxo(tmpctx, 0x69, 0, 5000000ULL, asset_cheap, spk, 6, 0);
+	{
+		struct revoked_commit *rc = make_breach(tmpctx, 0xeb, asset_cheap);
+		struct justice_state *st;
+		int midx;
+
+		defend_breach(rc, 1, "tipCF1", true, 144);
+		assert(tal_count(g_mock_mempool) == 1);
+		st = spd_find_state(tal_fmt(tmpctx, "%s:justice", rc->locator));
+		midx = mock_mempool_find(&st->broadcast_txid_bin);
+		assert(midx >= 0);
+		assert(st->last_tx_weight == bitcoin_tx_weight(g_mock_mempool[midx].tx));
+		assert(tal_count(st->changes) == 1);
+
+		/* Add a huge confirmed coin in the same cheap asset so RBF
+		 * grows from 1 -> 4 change outputs and must satisfy integer
+		 * CFeeRate after floor ConvertAmountToValue! */
+		mock_add_utxo(tmpctx, 0x6a, 0, 100000000000ULL, asset_cheap,
+			      spk, 1, 0);
+		g_current_tip_height = 200;
+		defend_breach(rc, 100, "tipCF2", true, 144);
+		assert(tal_count(g_mock_mempool) == 1);
+		assert(st->feeutxo_val == 100000000000ULL);
+		assert(tal_count(st->changes) == SPD_CHANGE_SPLIT_MAX);
+		midx = mock_mempool_find(&st->broadcast_txid_bin);
+		assert(midx >= 0);
+		assert(st->last_tx_weight == bitcoin_tx_weight(g_mock_mempool[midx].tx));
+	}
+
+	/* (e1) 101-kvB package vsize cap across two large tracked breaches:
+	 * two 370-blob breaches (~52 kvB each -> 104 kvB > 95 kvB) with a big
+	 * coin + a smaller confirmed coin -> breach 2 skips breach 1's large
+	 * unconfirmed change and cleanly selects the 2nd confirmed coin! */
+	mock_reset(tmpctx);
+	g_fee_base_perkw = FEERATE_FLOOR;
+	g_fee_max_perkw = 1000;
+	g_mock_rates_json = tal_fmt(tmpctx, "{\"%s\":100000000}", hex_a);
+	refresh_rates();
+	mock_add_utxo(tmpctx, 0x6b, 0, 1000000000ULL, asset_a, spk, 6, 0);
+	mock_add_utxo(tmpctx, 0x6c, 0, 500000ULL, asset_a, spk, 6, 0);
+	{
+		struct revoked_commit *big1 = make_breach_n(tmpctx, 0xec, 370,
+							    asset_a);
+		struct revoked_commit *big2 = make_breach_n(tmpctx, 0xed, 370,
+							    asset_a);
+		struct justice_state *s1, *s2;
+
+		defend_breach(big1, 1, "tipVS1", true, 144);
+		defend_breach(big2, 1, "tipVS1", true, 144);
+		assert(tal_count(g_mock_mempool) == 2);
+		s1 = spd_find_state(tal_fmt(tmpctx, "%s:justice", big1->locator));
+		s2 = spd_find_state(tal_fmt(tmpctx, "%s:justice", big2->locator));
+		assert(s1 && s1->have_broadcast_txid && s1->feeutxo_val == 1000000000ULL);
+		assert(s2 && s2->have_broadcast_txid && !s2->feeutxo_unconfirmed);
+		assert(s2->feeutxo_val == 500000ULL);
+	}
+
+	/* (e2) External 0-conf root with descendantsize = 90,000 allows a small
+	 * 1-blob breach (~350 vB) but rejects a 40-blob breach (~6,000 vB,
+	 * 90k + 6k > 95k), cleanly falling back to a confirmed coin! */
+	mock_reset(tmpctx);
+	g_mock_rates_json = tal_fmt(tmpctx, "{\"%s\":100000000}", hex_a);
+	refresh_rates();
+	mock_add_utxo(tmpctx, 0x6d, 0, 50000000ULL, asset_a, spk, 0, 1);
+	g_mock_utxos[0].ancestor_vsize = 90000;
+	g_mock_utxos[0].descendant_vsize = 90000;
+	mock_add_utxo(tmpctx, 0x6e, 0, 100000ULL, asset_a, spk, 6, 0);
+	{
+		struct revoked_commit *med = make_breach_n(tmpctx, 0xee, 40,
+							   asset_a);
+		struct justice_state *sm;
+
+		defend_breach(med, 1, "tipVS2", true, 144);
+		assert(tal_count(g_mock_mempool) == 1);
+		sm = spd_find_state(tal_fmt(tmpctx, "%s:justice", med->locator));
+		assert(sm && sm->have_broadcast_txid && !sm->feeutxo_unconfirmed);
+		assert(sm->feeutxo_val == 100000ULL);
+	}
+}
+
 int main(int argc UNUSED, char *argv[])
 {
 	const tal_t *top;
@@ -2460,6 +2925,8 @@ int main(int argc UNUSED, char *argv[])
 	test_staged_unknown_persistent_eviction_and_archive_reorg();
 	clean_tmpctx();
 	test_scoped_eviction_subset_fallback_ext_desc_and_capped_upgrade();
+	clean_tmpctx();
+	test_cross_asset_dust_deep_chain_cfeerate_and_pkg_vsize();
 	clean_tmpctx();
 
 	tal_free(top);

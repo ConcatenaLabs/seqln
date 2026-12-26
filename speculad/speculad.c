@@ -195,9 +195,11 @@ static u32 g_assumed_csv    = 144;		/* deadline window when meta lacks
 #define SPD_CHANGE_SPLIT_MAX 4
 /* Limit fan-out when spending an already-unconfirmed change output. */
 #define SPD_UNCONF_SPLIT_MAX 2
-/* Stay safely below default mempool package limits (25 ancestors/descendants). */
+/* Stay safely below default mempool package limits (25 ancestors/descendants
+ * and 101 kvB ancestor/descendant virtual size). */
 #define SPD_MAX_UNCONF_ANCESTORS 20
 #define SPD_MAX_UNCONF_DESCENDANTS 20
+#define SPD_MAX_UNCONF_VSIZE 95000
 /* Minimum weight (wu) each split change output must be able to fund all the way
  * to g_fee_max_perkw: Bitcoin/Elements MAX_STANDARD_TX_WEIGHT (400,000 wu),
  * ensuring change splitting can never fragment a coin below what any standard
@@ -229,6 +231,8 @@ struct fee_coin {
 	bool unconfirmed;		/* false == confirmed (>=1 conf) */
 	u32 ancestor_count;		/* 0 if confirmed, >=1 unconfirmed ancestors */
 	u32 external_descendants;	/* >0 if from external 0-conf wallet tx */
+	u64 external_anc_vsize;		/* external 0-conf root ancestorsize (vB) */
+	u64 external_desc_vsize;	/* external 0-conf root descendantsize (vB) */
 	const struct justice_state *owner; /* non-NULL for tracked own change */
 };
 
@@ -252,6 +256,8 @@ struct justice_state {
 	u32 feeutxo_depth;		/* 0 if confirmed, else ancestor depth of feeutxo's tx */
 	u32 external_base_depth;	/* >0 if feeutxo came from external 0-conf wallet tx */
 	u32 external_base_descendants;	/* external root tx's descendant count */
+	u64 external_base_anc_vsize;	/* external root tx's ancestorsize (vB) */
+	u64 external_base_desc_vsize;	/* external root tx's descendantsize (vB) */
 	bool split_change;		/* fan out change outputs when ample */
 	char *no_fee_coin;		/* why no fee coin was found, as last said */
 	u32 rung;			/* RBF escalation counter */
@@ -283,6 +289,8 @@ struct justice_state {
 	u32 staged_feeutxo_depth;
 	u32 staged_external_base_depth;
 	u32 staged_external_base_descendants;
+	u64 staged_external_base_anc_vsize;
+	u64 staged_external_base_desc_vsize;
 	bool staged_split_change;
 	struct pending_change *staged_changes;
 	struct amount_sat staged_fee;
@@ -361,6 +369,8 @@ static void spd_clear_staged(struct justice_state *st)
 	st->staged_feeutxo_depth = 0;
 	st->staged_external_base_depth = 0;
 	st->staged_external_base_descendants = 0;
+	st->staged_external_base_anc_vsize = 0;
+	st->staged_external_base_desc_vsize = 0;
 	st->staged_split_change = false;
 	st->staged_changes = tal_free(st->staged_changes);
 	st->staged_fee = AMOUNT_SAT(0);
@@ -392,6 +402,10 @@ static void spd_stage_coin(struct justice_state *st, const struct fee_coin *c,
 		? c->ancestor_count : 0;
 	st->staged_external_base_descendants = (c->unconfirmed && !c->owner)
 		? c->external_descendants : 0;
+	st->staged_external_base_anc_vsize = (c->unconfirmed && !c->owner)
+		? c->external_anc_vsize : 0;
+	st->staged_external_base_desc_vsize = (c->unconfirmed && !c->owner)
+		? c->external_desc_vsize : 0;
 	st->staged_split_change = want_split;
 }
 
@@ -410,6 +424,8 @@ static void spd_stage_existing_coin(struct justice_state *st)
 	st->staged_feeutxo_depth = st->feeutxo_depth;
 	st->staged_external_base_depth = st->external_base_depth;
 	st->staged_external_base_descendants = st->external_base_descendants;
+	st->staged_external_base_anc_vsize = st->external_base_anc_vsize;
+	st->staged_external_base_desc_vsize = st->external_base_desc_vsize;
 	st->staged_split_change = st->split_change;
 }
 
@@ -447,6 +463,8 @@ static void spd_clear_fee_state(struct justice_state *st,
 	st->feeutxo_depth = 0;
 	st->external_base_depth = 0;
 	st->external_base_descendants = 0;
+	st->external_base_anc_vsize = 0;
+	st->external_base_desc_vsize = 0;
 	st->split_change = false;
 	if (!preserve_rung)
 		st->rung = 0;
@@ -653,6 +671,8 @@ static void spd_archive_confirmed_copy(const struct justice_state *st)
 	copy->feeutxo_depth = st->feeutxo_depth;
 	copy->external_base_depth = st->external_base_depth;
 	copy->external_base_descendants = st->external_base_descendants;
+	copy->external_base_anc_vsize = st->external_base_anc_vsize;
+	copy->external_base_desc_vsize = st->external_base_desc_vsize;
 	copy->split_change = st->split_change;
 	copy->rung = st->rung;
 	copy->broadcast_txid = st->broadcast_txid
@@ -734,7 +754,34 @@ spd_root_of(const struct justice_state *st)
 	return cur;
 }
 
-static size_t spd_subtree_size(const struct justice_state *root)
+static u64 spd_tx_vsize(const struct justice_state *s)
+{
+	size_t w = s->last_tx_weight ? s->last_tx_weight
+		: (s->last_est_weight ? s->last_est_weight : 2000);
+	return (u64)((w + 3) / 4);
+}
+
+static u64 spd_ancestors_vsize(const struct justice_state *s)
+{
+	const struct justice_state *cur = s;
+	size_t limit = tal_count(g_states) + tal_count(g_confirmed_archive);
+	u64 total = 0;
+
+	for (size_t step = 0; cur && step <= limit; step++) {
+		const struct justice_state *p = spd_find_parent_state(cur);
+
+		total += spd_tx_vsize(cur);
+		if (!p) {
+			total += cur->external_base_anc_vsize;
+			break;
+		}
+		cur = p;
+	}
+	return total;
+}
+
+static void spd_subtree_stats(const struct justice_state *root,
+			      size_t *count_out, u64 *vsize_out)
 {
 	size_t ns = tal_count(g_states);
 	size_t na = tal_count(g_confirmed_archive);
@@ -743,9 +790,12 @@ static size_t spd_subtree_size(const struct justice_state *root)
 	bool *visited;
 	size_t *queue;
 	size_t qh = 0, qt = 0, count = 0;
+	u64 total_vs = 0;
 
+	*count_out = 0;
+	*vsize_out = 0;
 	if (!root || n == 0)
-		return 0;
+		return;
 	all = tal_arr(tmpctx, const struct justice_state *, n);
 	for (size_t i = 0; i < ns; i++)
 		all[i] = g_states[i];
@@ -759,6 +809,7 @@ static size_t spd_subtree_size(const struct justice_state *root)
 			visited[i] = true;
 			queue[qt++] = i;
 			count = 1;
+			total_vs = spd_tx_vsize(root);
 			break;
 		}
 	}
@@ -778,11 +829,15 @@ static size_t spd_subtree_size(const struct justice_state *root)
 				visited[i] = true;
 				queue[qt++] = i;
 				count++;
+				total_vs += spd_tx_vsize(s);
 			}
 		}
 	}
-	return count;
+	*count_out = count;
+	*vsize_out = total_vs;
 }
+
+static u64 asset_rate(const char *asset_hex);
 
 static struct amount_sat fee_to_ref(struct amount_sat fee, u64 rate)
 {
@@ -792,6 +847,40 @@ static struct amount_sat fee_to_ref(struct amount_sat fee, u64 rate)
 					  rate,
 					  EXCHANGE_RATE_SCALE - 1,
 					  EXCHANGE_RATE_SCALE));
+}
+
+/* Floor reference-atom conversion matching Sequentia's ConvertAmountToValue
+ * ((atoms * rate) / EXCHANGE_RATE_SCALE). */
+static struct amount_sat fee_to_ref_floor(struct amount_sat fee, u64 rate)
+{
+	if (rate == 0)
+		return AMOUNT_SAT(0);
+	if (rate == EXCHANGE_RATE_SCALE)
+		return fee;
+	return amount_sat(u64_mul_add_div(fee.satoshis,	/* Raw: rate scale */
+					  rate, 0, EXCHANGE_RATE_SCALE));
+}
+
+/* Upper bound on a live mempool tx's fee value in reference atoms, accounting
+ * for both its original valuation and any setfeeexchangerates ->
+ * CTxMemPool::RecomputeFees() upward rate change. */
+static struct amount_sat live_fee_ref(struct amount_sat fee_paid,
+				      struct amount_sat fee_paid_ref,
+				      const char *asset_hex)
+{
+	u64 cur_rate = asset_hex ? asset_rate(asset_hex) : 0;
+	struct amount_sat cur_ref = cur_rate ? fee_to_ref(fee_paid, cur_rate)
+		: AMOUNT_SAT(0);
+	return amount_sat_greater(cur_ref, fee_paid_ref) ? cur_ref : fee_paid_ref;
+}
+
+/* Rate-converted dust floor: SPD_DUST_SAT (1,000 reference atoms) expressed
+ * in atoms of an asset at @rate (rounded up, at least 1 atom), safely above
+ * Sequentia's GetDustThreshold() for cheap assets and avoiding over-rejection
+ * on high-value assets. */
+static struct amount_sat dust_in_asset(u64 rate)
+{
+	return amount_sat_in_asset(SPD_DUST_SAT, rate);
 }
 
 static struct amount_sat target_fee_in_asset(u32 ref_perkw, size_t weight,
@@ -862,20 +951,28 @@ static bool spd_descendant_info(const struct justice_state *st,
 			count++;
 
 			if (s->have_broadcast_txid && !s->confirmed) {
-				if (memcmp(s->fee_asset33, active_asset33, 33) == 0)
+				if (memcmp(s->fee_asset33, active_asset33, 33) == 0) {
 					s_fee = s->fee_paid;
-				else
-					s_fee = amount_sat_in_asset(s->fee_paid_ref,
+				} else {
+					struct amount_sat s_ref = live_fee_ref(
+						s->fee_paid, s->fee_paid_ref,
+						s->fee_asset_hex);
+					s_fee = amount_sat_in_asset(s_ref,
 								    active_rate);
+				}
 				if (!amount_sat_add(&total_fees, total_fees, s_fee))
 					return false;
 			} else if (s->have_staged_txid) {
 				if (memcmp(s->staged_fee_asset33,
-					   active_asset33, 33) == 0)
+					   active_asset33, 33) == 0) {
 					s_fee = s->staged_fee;
-				else
-					s_fee = amount_sat_in_asset(s->staged_fee_ref,
+				} else {
+					struct amount_sat s_ref = live_fee_ref(
+						s->staged_fee, s->staged_fee_ref,
+						s->staged_fee_asset_hex);
+					s_fee = amount_sat_in_asset(s_ref,
 								    active_rate);
+				}
 				if (!amount_sat_add(&total_fees, total_fees, s_fee))
 					return false;
 			}
@@ -924,7 +1021,8 @@ static bool spd_descendant_info(const struct justice_state *st,
 
 			if (!amount_sat_add(&refund_fees, refund_fees, child_fee))
 				return false;
-			if (!amount_sat_add(&child_need, child_fee, SPD_DUST_SAT))
+			if (!amount_sat_add(&child_need, child_fee,
+					    dust_in_asset(active_rate)))
 				return false;
 			if (amount_sat_greater(child_need, max_child_need))
 				max_child_need = child_need;
@@ -1019,7 +1117,7 @@ static bool spd_evicted_siblings_need(const struct justice_state *self,
 	}
 	if (!any)
 		return true;
-	return amount_sat_add(need_out, total, SPD_DUST_SAT);
+	return amount_sat_add(need_out, total, dust_in_asset(rate));
 }
 
 /* Age out parent-evicted recovery reservations at the end of a poll round so a
@@ -1594,7 +1692,8 @@ static void spd_reconcile_one(struct justice_state *st, bool check_confirmed)
 }
 
 static bool rpc_external_unconf_ok(const struct bitcoin_txid *txid,
-				   u32 *anc_out, u32 *desc_out);
+				   u32 *anc_out, u32 *desc_out,
+				   u64 *anc_vsize_out, u64 *desc_vsize_out);
 
 static void spd_reconcile_states(bool check_confirmed)
 {
@@ -1646,6 +1745,8 @@ static void spd_reconcile_states(bool check_confirmed)
 		    == SPD_TX_CONFIRMED) {
 			s->external_base_depth = 0;
 			s->external_base_descendants = 0;
+			s->external_base_anc_vsize = 0;
+			s->external_base_desc_vsize = 0;
 		}
 	}
 
@@ -1724,6 +1825,8 @@ static void spd_on_broadcast_success(struct justice_state *st,
 		st->feeutxo_depth = st->staged_feeutxo_depth;
 		st->external_base_depth = st->staged_external_base_depth;
 		st->external_base_descendants = st->staged_external_base_descendants;
+		st->external_base_anc_vsize = st->staged_external_base_anc_vsize;
+		st->external_base_desc_vsize = st->staged_external_base_desc_vsize;
 		st->split_change = st->staged_split_change;
 		st->have_feeutxo = true;
 		st->confirmed = false;
@@ -2001,13 +2104,15 @@ static bool asset_from_rpchex(const char *hex, u8 asset33[33])
 
 /* Verify that an external (non-tracked) 0-conf wallet coin comes from a root
  * mempool transaction (ancestorcount == 1, so no hidden saturated ancestors)
- * whose descendantcount is safely below the package cap. */
+ * whose descendant count and ancestor/descendant virtual sizes are safely
+ * below the mempool package caps. */
 static bool rpc_external_unconf_ok(const struct bitcoin_txid *txid,
-				   u32 *anc_out, u32 *desc_out)
+				   u32 *anc_out, u32 *desc_out,
+				   u64 *anc_vsize_out, u64 *desc_vsize_out)
 {
 	const char **extra = tal_arr(tmpctx, const char *, 1);
 	char *res;
-	long anc, desc;
+	long anc, desc, anc_vs, desc_vs;
 
 	extra[0] = fmt_bitcoin_txid(tmpctx, txid);
 	res = run_cli(tmpctx, "getmempoolentry", extra);
@@ -2015,12 +2120,18 @@ static bool rpc_external_unconf_ok(const struct bitcoin_txid *txid,
 		return false;
 	anc = json_find_int(res, "ancestorcount");
 	desc = json_find_int(res, "descendantcount");
-	if (anc != 1 || desc < 1)
+	anc_vs = json_find_int(res, "ancestorsize");
+	desc_vs = json_find_int(res, "descendantsize");
+	if (anc != 1 || desc < 1 || anc_vs < 1 || desc_vs < 1)
 		return false;
-	if ((u32)desc >= SPD_MAX_UNCONF_DESCENDANTS)
+	if ((u32)desc >= SPD_MAX_UNCONF_DESCENDANTS
+	    || (u64)anc_vs >= SPD_MAX_UNCONF_VSIZE
+	    || (u64)desc_vs >= SPD_MAX_UNCONF_VSIZE)
 		return false;
 	*anc_out = (u32)anc;
 	*desc_out = (u32)desc;
+	*anc_vsize_out = (u64)anc_vs;
+	*desc_vsize_out = (u64)desc_vs;
 	return true;
 }
 
@@ -2094,6 +2205,8 @@ static struct fee_coin *list_fee_coins(const tal_t *ctx)
 			c.ancestor_count = 0;
 		}
 		c.external_descendants = 0;
+		c.external_anc_vsize = 0;
+		c.external_desc_vsize = 0;
 		c.owner = NULL;
 		tal_arr_expand(&coins, c);
 	}
@@ -2122,6 +2235,19 @@ static struct amount_sat target_fee_in_asset(u32 ref_perkw, size_t weight,
 					     u64 rate);
 static struct amount_sat max_fee_in_asset(size_t weight, u64 rate);
 
+/* Usable fee capacity of a coin (value minus rate-converted dust) expressed in
+ * reference atoms via floor conversion, for cross-asset upgrade comparisons. */
+static u64 usable_fee_ref(u64 coin_val, u64 rate)
+{
+	struct amount_sat dust = dust_in_asset(rate);
+
+	if (rate == 0 || coin_val <= dust.satoshis) /* Raw: dust check */
+		return 0;
+	return fee_to_ref_floor(
+		amount_sat(coin_val - dust.satoshis), /* Raw: usable fee */
+		rate).satoshis; /* Raw: ref atoms */
+}
+
 static bool coin_covers_feerate(const struct fee_coin *c, u32 ref_feerate_perkw,
 				size_t weight, bool allow_coarse_atom,
 				struct amount_sat *need_out)
@@ -2144,7 +2270,7 @@ static bool coin_covers_feerate(const struct fee_coin *c, u32 ref_feerate_perkw,
 		fee = minfee;
 	if (amount_sat_greater(fee, maxfee))
 		fee = maxfee;
-	if (!amount_sat_add(need_out, fee, SPD_DUST_SAT))
+	if (!amount_sat_add(need_out, fee, dust_in_asset(rate)))
 		return false;
 	return c->value >= need_out->satoshis;	/* Raw: an atom count */
 }
@@ -2153,12 +2279,13 @@ static bool coin_covers_feerate(const struct fee_coin *c, u32 ref_feerate_perkw,
  * confirmed vs unconfirmed, and covering @target_perkw + dust.
  * Unconfirmed selection minimizes ancestor depth first so sibling change
  * outputs are exhausted before deepening a mempool chain, then applies the
- * same channel-asset / fee-coverage preference. */
+ * same channel-asset / fee-coverage preference.  When @min_usable_ref > 0
+ * (confirmed-coin upgrades), candidates across ALL assets must offer strictly
+ * more usable reference-atom fee capacity than @min_usable_ref. */
 static const struct fee_coin *
 pick_fee_coin_tier(const struct fee_coin *coins, bool want_unconfirmed,
 		   u32 target_perkw, const u8 channel_asset33[33],
-		   size_t weight, u64 min_val_same_asset,
-		   const u8 *min_val_asset33, bool allow_coarse_atom,
+		   size_t weight, u64 min_usable_ref, bool allow_coarse_atom,
 		   const struct fee_coin **too_small_out,
 		   struct amount_sat *too_small_need)
 {
@@ -2170,14 +2297,14 @@ pick_fee_coin_tier(const struct fee_coin *coins, bool want_unconfirmed,
 		for (size_t i = 0; i < tal_count(coins); i++) {
 			const struct fee_coin *c = &coins[i];
 			struct amount_sat need;
+			u64 rate = asset_rate(c->asset_hex);
 
-			if (!c->unconfirmed)
+			if (!c->unconfirmed || rate == 0)
 				continue;
 			if (c->ancestor_count >= SPD_MAX_UNCONF_ANCESTORS)
 				continue;
-			if (min_val_asset33
-			    && memcmp(c->asset33, min_val_asset33, 33) == 0
-			    && c->value <= min_val_same_asset)
+			if (min_usable_ref > 0
+			    && usable_fee_ref(c->value, rate) <= min_usable_ref)
 				continue;
 			if (!coin_covers_feerate(c, target_perkw, weight,
 						 allow_coarse_atom, &need))
@@ -2196,9 +2323,8 @@ pick_fee_coin_tier(const struct fee_coin *coins, bool want_unconfirmed,
 			continue;
 		if (want_unconfirmed && c->ancestor_count >= SPD_MAX_UNCONF_ANCESTORS)
 			continue;
-		if (min_val_asset33
-		    && memcmp(c->asset33, min_val_asset33, 33) == 0
-		    && c->value <= min_val_same_asset)
+		if (min_usable_ref > 0
+		    && usable_fee_ref(c->value, rate) <= min_usable_ref)
 			continue;
 		if (!coin_covers_feerate(c, target_perkw, weight,
 					 allow_coarse_atom, &need)) {
@@ -2245,8 +2371,7 @@ pick_fee_coin_tier(const struct fee_coin *coins, bool want_unconfirmed,
  * coin switches), unconfirmed candidates are excluded to obey BIP125 rule 2. */
 static bool choose_fee_coin(const tal_t *ctx, const u8 channel_asset33[33],
 			    size_t weight, const struct justice_state *self,
-			    bool confirmed_only, u64 min_val_same_asset,
-			    const u8 *min_val_asset33,
+			    bool confirmed_only, u64 min_usable_ref,
 			    struct fee_coin *out, bool *want_split,
 			    const char **why)
 {
@@ -2255,6 +2380,7 @@ static bool choose_fee_coin(const tal_t *ctx, const u8 channel_asset33[33],
 	const struct fee_coin *chosen = NULL, *too_small = NULL;
 	struct amount_sat too_small_need = AMOUNT_SAT(0);
 	size_t reserved_accepted = 0, package_limited = 0, evicted_reserved = 0;
+	u64 cand_vsize = (u64)((weight + 3) / 4);
 
 	/* Wallet coins: skip outpoints reserved by another state, and skip any
 	 * unconfirmed output of a transaction already tracked in g_states so
@@ -2269,6 +2395,7 @@ static bool choose_fee_coin(const tal_t *ctx, const u8 channel_asset33[33],
 		}
 		if (c.unconfirmed) {
 			u32 anc = 0, desc = 0;
+			u64 anc_vs = 0, desc_vs = 0;
 
 			if (confirmed_only)
 				continue;
@@ -2278,12 +2405,17 @@ static bool choose_fee_coin(const tal_t *ctx, const u8 channel_asset33[33],
 				tal_arr_expand(&cands, c);
 				continue;
 			}
-			if (!rpc_external_unconf_ok(&c.op.txid, &anc, &desc)) {
+			if (!rpc_external_unconf_ok(&c.op.txid, &anc, &desc,
+						    &anc_vs, &desc_vs)
+			    || anc_vs + cand_vsize > SPD_MAX_UNCONF_VSIZE
+			    || desc_vs + cand_vsize > SPD_MAX_UNCONF_VSIZE) {
 				package_limited++;
 				continue;
 			}
 			c.ancestor_count = anc;
 			c.external_descendants = desc;
+			c.external_anc_vsize = anc_vs;
+			c.external_desc_vsize = desc_vs;
 		}
 		tal_arr_expand(&cands, c);
 	}
@@ -2299,7 +2431,8 @@ static bool choose_fee_coin(const tal_t *ctx, const u8 channel_asset33[33],
 				? g_states[idx] : g_confirmed_archive[idx - ns];
 			const struct justice_state *root;
 			u32 depth;
-			size_t pkg_desc;
+			size_t sub_count = 0, pkg_desc = 0;
+			u64 sub_vsize = 0, anc_vsize = 0, pkg_desc_vsize = 0;
 
 			if (s == self || !s->have_feeutxo || s->confirmed
 			    || !s->have_broadcast_txid || !s->changes)
@@ -2308,41 +2441,69 @@ static bool choose_fee_coin(const tal_t *ctx, const u8 channel_asset33[33],
 				continue;
 			depth = s->feeutxo_depth + 1;
 			root = spd_root_of(s);
-			/* Hold a replaced parent's change outputs for its
-			 * evicted children without blocking unrelated coins! */
-			if (spd_parent_held_for_evicted(s, self)
-			    || spd_parent_held_for_evicted(root, self)) {
-				evicted_reserved++;
-				continue;
+			/* Hold a replaced ancestor's entire subtree change
+			 * outputs for its evicted descendants without blocking
+			 * unrelated coins. */
+			{
+				bool held = false;
+				const struct justice_state *anc = s;
+
+				for (size_t step = 0; anc && step <= ns + na; step++) {
+					if (spd_parent_held_for_evicted(anc, self)) {
+						held = true;
+						break;
+					}
+					anc = spd_find_parent_state(anc);
+				}
+				if (held) {
+					evicted_reserved++;
+					continue;
+				}
 			}
+			spd_subtree_stats(root, &sub_count, &sub_vsize);
+			anc_vsize = spd_ancestors_vsize(s);
 			if (root->external_base_depth > 0) {
 				u32 live_anc = 0, live_desc = 0;
+				u64 live_anc_vs = 0, live_desc_vs = 0;
 				enum spd_tx_status ext_st = rpc_tx_status(
 					tmpctx,
 					fmt_bitcoin_txid(tmpctx,
 							 &root->feeutxo.txid));
 
 				if (ext_st == SPD_TX_CONFIRMED) {
-					pkg_desc = spd_subtree_size(root);
+					pkg_desc = sub_count;
+					pkg_desc_vsize = sub_vsize;
+					if (anc_vsize >= root->external_base_anc_vsize)
+						anc_vsize -= root->external_base_anc_vsize;
 				} else if (ext_st == SPD_TX_IN_MEMPOOL
 					   && rpc_external_unconf_ok(
 						   &root->feeutxo.txid,
-						   &live_anc, &live_desc)) {
-					/* live_desc already includes accepted
-					 * tracked descendants of the external root;
-					 * take the max with local accounting. */
+						   &live_anc, &live_desc,
+						   &live_anc_vs, &live_desc_vs)) {
+					/* live_desc/live_desc_vs already include
+					 * accepted tracked descendants of the
+					 * external root; take the max with
+					 * local accounting. */
 					size_t local_desc = root->external_base_descendants
-						+ spd_subtree_size(root);
+						+ sub_count;
+					u64 local_desc_vs = root->external_base_desc_vsize
+						+ sub_vsize;
 					pkg_desc = live_desc > local_desc
 						? live_desc : local_desc;
+					pkg_desc_vsize = live_desc_vs > local_desc_vs
+						? live_desc_vs : local_desc_vs;
 				} else {
 					pkg_desc = SPD_MAX_UNCONF_DESCENDANTS;
+					pkg_desc_vsize = SPD_MAX_UNCONF_VSIZE;
 				}
 			} else {
-				pkg_desc = spd_subtree_size(root);
+				pkg_desc = sub_count;
+				pkg_desc_vsize = sub_vsize;
 			}
 			if (depth >= SPD_MAX_UNCONF_ANCESTORS
-			    || pkg_desc >= SPD_MAX_UNCONF_DESCENDANTS) {
+			    || pkg_desc >= SPD_MAX_UNCONF_DESCENDANTS
+			    || anc_vsize + cand_vsize > SPD_MAX_UNCONF_VSIZE
+			    || pkg_desc_vsize + cand_vsize > SPD_MAX_UNCONF_VSIZE) {
 				if (asset_rate(s->fee_asset_hex) > 0)
 					package_limited++;
 				continue;
@@ -2374,6 +2535,8 @@ static bool choose_fee_coin(const tal_t *ctx, const u8 channel_asset33[33],
 				fc.unconfirmed = true;
 				fc.ancestor_count = depth;
 				fc.external_descendants = 0;
+				fc.external_anc_vsize = 0;
+				fc.external_desc_vsize = 0;
 				fc.owner = s;
 				tal_arr_expand(&cands, fc);
 			}
@@ -2383,39 +2546,37 @@ static bool choose_fee_coin(const tal_t *ctx, const u8 channel_asset33[33],
 	/* Tier 1: confirmed coin covering full escalation ceiling. */
 	chosen = pick_fee_coin_tier(cands, false, g_fee_max_perkw,
 				    channel_asset33, weight,
-				    min_val_same_asset, min_val_asset33,
-				    false, NULL, NULL);
+				    min_usable_ref, false, NULL, NULL);
 	/* Tier 2: unconfirmed change covering full escalation ceiling. */
 	if (!chosen && !confirmed_only)
 		chosen = pick_fee_coin_tier(cands, true, g_fee_max_perkw,
 					    channel_asset33, weight,
-					    min_val_same_asset, min_val_asset33,
-					    false, NULL, NULL);
+					    min_usable_ref, false, NULL, NULL);
 	/* Tier 3: confirmed coin covering at least base feerate + dust. */
 	if (!chosen)
 		chosen = pick_fee_coin_tier(cands, false, g_fee_base_perkw,
 					    channel_asset33, weight,
-					    min_val_same_asset, min_val_asset33,
-					    false, &too_small, &too_small_need);
+					    min_usable_ref, false,
+					    &too_small, &too_small_need);
 	/* Tier 4: unconfirmed change covering at least base feerate + dust. */
 	if (!chosen && !confirmed_only)
 		chosen = pick_fee_coin_tier(cands, true, g_fee_base_perkw,
 					    channel_asset33, weight,
-					    min_val_same_asset, min_val_asset33,
-					    false, &too_small, &too_small_need);
+					    min_usable_ref, false,
+					    &too_small, &too_small_need);
 	/* Tier 5 & 6 (last resort for first broadcasts): high-value asset
 	 * where a single indivisible atom exceeds --fee-max-perkw, so the
 	 * tower still defends when no finer-grained accepted asset is held. */
 	if (!chosen && !confirmed_only && g_fee_max_perkw >= FEERATE_FLOOR)
 		chosen = pick_fee_coin_tier(cands, false, g_fee_base_perkw,
 					    channel_asset33, weight,
-					    min_val_same_asset, min_val_asset33,
-					    true, &too_small, &too_small_need);
+					    min_usable_ref, true,
+					    &too_small, &too_small_need);
 	if (!chosen && !confirmed_only && g_fee_max_perkw >= FEERATE_FLOOR)
 		chosen = pick_fee_coin_tier(cands, true, g_fee_base_perkw,
 					    channel_asset33, weight,
-					    min_val_same_asset, min_val_asset33,
-					    true, &too_small, &too_small_need);
+					    min_usable_ref, true,
+					    &too_small, &too_small_need);
 
 	if (!chosen) {
 		if (evicted_reserved > 0)
@@ -2613,26 +2774,38 @@ static struct amount_sat max_fee_in_asset(size_t weight, u64 rate)
 	return amount_sat(u64_mul_add_div(max_ref, EXCHANGE_RATE_SCALE, 0, rate));
 }
 
-/* Minimum fee (asset atoms) whose virtual-size feerate strictly exceeds
- * @prev_fee / @prev_vsize (Core's BIP125 PaysMoreThanConflicts rule, with a
- * 1-vB safety margin on size increases for DER signature length jitter). */
-static bool min_strict_feerate_fee(struct amount_sat prev_fee, size_t prev_w,
-				   size_t new_w, struct amount_sat *out)
+/* Minimum fee (in atoms of asset at @rate) whose integer CFeeRate
+ * ((floor(atoms * rate / 1e8) * 1000) / new_vsize) strictly exceeds
+ * the replaced tx's CFeeRate ((prev_ref * 1000) / prev_vsize), with a
+ * +1 vB margin on new_vsize for ECDSA DER signature length jitter. */
+static bool min_strict_feerate_fee(struct amount_sat prev_ref, size_t prev_w,
+				   size_t new_w, u64 rate,
+				   struct amount_sat *out)
 {
 	size_t prev_vs, new_vs;
-	u64 needed;
+	u64 old_per_kvb, needed_ref;
+	struct amount_sat atoms;
 
-	if (prev_w == 0) {
+	if (prev_w == 0 || rate == 0) {
 		*out = AMOUNT_SAT(0);
 		return true;
 	}
 	prev_vs = prev_w >= 4 ? (prev_w / 4) : 1;
-	new_vs = (new_w + 3) / 4 + (new_w > prev_w ? 1 : 0);
-	needed = u64_mul_add_div(prev_fee.satoshis, /* Raw: feerate rule */
-				 new_vs, 0, prev_vs);
-	if (needed == UINT64_MAX)
+	new_vs = (new_w + 3) / 4 + 1;
+	old_per_kvb = u64_mul_add_div(prev_ref.satoshis, /* Raw: CFeeRate */
+				      1000, 0, prev_vs);
+	if (old_per_kvb == UINT64_MAX)
 		return false;
-	*out = amount_sat(needed + 1);
+	needed_ref = u64_mul_add_div(old_per_kvb + 1, new_vs, 999, 1000);
+	if (needed_ref == UINT64_MAX)
+		return false;
+	atoms = amount_sat_in_asset(amount_sat(needed_ref), rate);
+	/* Ensure floor ConvertAmountToValue((atoms * rate) / 1e8) >= needed_ref. */
+	if (fee_to_ref_floor(atoms, rate).satoshis < needed_ref) { /* Raw: check */
+		if (!amount_sat_add(&atoms, atoms, AMOUNT_SAT(1)))
+			return false;
+	}
+	*out = atoms;
 	return true;
 }
 
@@ -2655,8 +2828,10 @@ static bool spd_attach_fee_outputs(struct bitcoin_tx *tx,
 				   bool *coin_too_small)
 {
 	u64 uval = st->staged_feeutxo_val;
+	struct amount_sat dust = dust_in_asset(rate);
 	struct amount_sat feeamt, minfee, maxfee, max_fr_fee, fee_cap, changeamt;
 	struct amount_sat self_prev_fee = AMOUNT_SAT(0);
+	struct amount_sat self_prev_ref = AMOUNT_SAT(0);
 	struct amount_sat evicted_fees = AMOUNT_SAT(0);
 	struct amount_sat desc_refund_fees = AMOUNT_SAT(0);
 	struct amount_sat max_child_need = AMOUNT_SAT(0);
@@ -2677,7 +2852,7 @@ static bool spd_attach_fee_outputs(struct bitcoin_tx *tx,
 	st->staged_tx_weight = 0;
 	st->have_staged_txid = false;
 
-	if (!amount_sat_sub(&maxfee, amount_sat(uval), SPD_DUST_SAT)) {
+	if (!amount_sat_sub(&maxfee, amount_sat(uval), dust)) {
 		if (coin_too_small)
 			*coin_too_small = true;
 		return false;
@@ -2686,11 +2861,20 @@ static bool spd_attach_fee_outputs(struct bitcoin_tx *tx,
 	if (replacing) {
 		struct amount_sat desc_fees;
 
-		if (memcmp(st->fee_asset33, st->staged_fee_asset33, 33) == 0)
+		self_prev_ref = live_fee_ref(st->fee_paid, st->fee_paid_ref,
+					     st->fee_asset_hex);
+		if (memcmp(st->fee_asset33, st->staged_fee_asset33, 33) == 0) {
 			self_prev_fee = st->fee_paid;
-		else
-			self_prev_fee = amount_sat_in_asset(st->fee_paid_ref,
-							    rate);
+		} else {
+			self_prev_fee = amount_sat_in_asset(self_prev_ref, rate);
+			if (amount_sat_less(fee_to_ref_floor(self_prev_fee, rate),
+					    self_prev_ref)) {
+				if (!amount_sat_add(&self_prev_fee,
+						    self_prev_fee,
+						    AMOUNT_SAT(1)))
+					return false;
+			}
+		}
 		if (!spd_descendant_info(st, st->staged_fee_asset33, rate,
 					 &desc_count, &desc_fees,
 					 &desc_refund_fees, &max_child_need))
@@ -2730,17 +2914,17 @@ static bool spd_attach_fee_outputs(struct bitcoin_tx *tx,
 	typical_fee = target_fee_in_asset(feerate_perkw > FEERATE_FLOOR
 					  ? feerate_perkw : FEERATE_FLOOR,
 					  2000, rate);
-	if (!amount_sat_add(&min_split_sat, reserve_fee, SPD_DUST_SAT)) {
+	if (!amount_sat_add(&min_split_sat, reserve_fee, dust)) {
 		max_splits = 1;
-		min_split_sat = SPD_DUST_SAT;
+		min_split_sat = dust;
 	} else {
 		struct amount_sat four_typ, dust_floor;
 
 		if (amount_sat_mul(&four_typ, typical_fee, 4)
-		    && amount_sat_add(&four_typ, four_typ, SPD_DUST_SAT)
+		    && amount_sat_add(&four_typ, four_typ, dust)
 		    && amount_sat_greater(four_typ, min_split_sat))
 			min_split_sat = four_typ;
-		if (amount_sat_mul(&dust_floor, SPD_DUST_SAT, 4)
+		if (amount_sat_mul(&dust_floor, dust, 4)
 		    && amount_sat_greater(dust_floor, min_split_sat))
 			min_split_sat = dust_floor;
 		if (desc_count > 0 && amount_sat_greater(max_child_need, min_split_sat))
@@ -2770,9 +2954,9 @@ static bool spd_attach_fee_outputs(struct bitcoin_tx *tx,
 
 			if (!amount_sat_add(&inc, est_min, AMOUNT_SAT(1))
 			    || !amount_sat_add(&rbf_min, evicted_fees, inc)
-			    || !min_strict_feerate_fee(self_prev_fee,
+			    || !min_strict_feerate_fee(self_prev_ref,
 						       st->last_tx_weight,
-						       est_w, &fr_min))
+						       est_w, rate, &fr_min))
 				continue;
 			if (amount_sat_greater(fr_min, rbf_min))
 				rbf_min = fr_min;
@@ -2786,7 +2970,7 @@ static bool spd_attach_fee_outputs(struct bitcoin_tx *tx,
 		if (desc_count > 0) {
 			struct amount_sat need_all, k_dust;
 
-			if (!amount_sat_mul(&k_dust, SPD_DUST_SAT, k)
+			if (!amount_sat_mul(&k_dust, dust, k)
 			    || !amount_sat_add(&need_all, desc_refund_fees,
 					       k_dust)
 			    || amount_sat_less(est_change, need_all))
@@ -2845,9 +3029,9 @@ static bool spd_attach_fee_outputs(struct bitcoin_tx *tx,
 
 		if (!amount_sat_add(&inc, minfee, AMOUNT_SAT(1))
 		    || !amount_sat_add(&rbf_min, evicted_fees, inc)
-		    || !min_strict_feerate_fee(self_prev_fee,
+		    || !min_strict_feerate_fee(self_prev_ref,
 					       st->last_tx_weight,
-					       weight, &fr_min))
+					       weight, rate, &fr_min))
 			return false;
 		if (amount_sat_greater(fr_min, rbf_min))
 			rbf_min = fr_min;
@@ -2896,8 +3080,7 @@ static bool spd_attach_fee_outputs(struct bitcoin_tx *tx,
 		u64 largest_out = changeamt.satoshis / num_change /* Raw: split */
 			+ changeamt.satoshis % num_change; /* Raw: split */
 
-		if (!amount_sat_add(&min_desc_change, desc_refund_fees,
-				    SPD_DUST_SAT)
+		if (!amount_sat_add(&min_desc_change, desc_refund_fees, dust)
 		    || amount_sat_less(changeamt, min_desc_change)
 		    || largest_out < max_child_need.satoshis) { /* Raw: check */
 			if (coin_too_small)
@@ -2913,7 +3096,7 @@ static bool spd_attach_fee_outputs(struct bitcoin_tx *tx,
 
 	each = changeamt.satoshis / num_change;	/* Raw: exact split */
 	rem = changeamt.satoshis % num_change;	/* Raw: exact split */
-	if (each < SPD_DUST_SAT.satoshis) {	/* Raw: dust check */
+	if (each < dust.satoshis) {		/* Raw: dust check */
 		if (coin_too_small)
 			*coin_too_small = true;
 		return false;
@@ -2941,7 +3124,7 @@ static bool spd_attach_fee_outputs(struct bitcoin_tx *tx,
 	if (fee_idx >= 0)
 		bitcoin_tx_output_set_amount(tx, fee_idx, feeamt);
 	st->staged_fee = feeamt;
-	st->staged_fee_ref = fee_to_ref(feeamt, rate);
+	st->staged_fee_ref = fee_to_ref_floor(feeamt, rate);
 	st->staged_tx_weight = weight;
 	return true;
 }
@@ -2995,9 +3178,8 @@ static bool spd_prepare_coin(struct justice_state *st,
 				const char *why;
 
 				if (!choose_fee_coin(tmpctx, channel_asset33,
-						     est_weight, st, true,
-						     0, NULL, &coin,
-						     &want_split, &why)) {
+						     est_weight, st, true, 0,
+						     &coin, &want_split, &why)) {
 					if (!st->no_fee_coin
 					    || !streq(st->no_fee_coin, why)) {
 						fprintf(stderr, "speculad: %s: "
@@ -3028,8 +3210,7 @@ static bool spd_prepare_coin(struct justice_state *st,
 		const char *why;
 
 		if (!choose_fee_coin(tmpctx, channel_asset33, est_weight, st,
-				     false, 0, NULL, &coin, &want_split,
-				     &why)) {
+				     false, 0, &coin, &want_split, &why)) {
 			if (!st->no_fee_coin || !streq(st->no_fee_coin, why)) {
 				fprintf(stderr, "speculad: %s: cannot fund %s: "
 					"%s; trying again every round\n",
@@ -3185,16 +3366,20 @@ static char *attach_fee_and_sign(const tal_t *ctx,
 
 		/* Whenever the current fee coin limits the requested fee (even
 		 * if a capped replacement was built), try upgrading to a larger
-		 * confirmed coin (BIP125 rule 2), falling back to the capped
-		 * replacement if upgrading fails. */
+		 * confirmed coin (BIP125 rule 2) with strictly greater usable
+		 * reference-atom capacity, accepting the upgrade only if it
+		 * strictly improves the fee in reference atoms. */
 		if (coin_too_small && st->have_feeutxo && !upgraded) {
 			struct fee_coin bigger;
 			bool want_split = false;
 			const char *why;
+			u64 cur_usable = usable_fee_ref(
+				st->feeutxo_val, asset_rate(st->fee_asset_hex));
+			struct amount_sat orig_fee_ref = built_ok
+				? st->staged_fee_ref : AMOUNT_SAT(0);
 
 			if (choose_fee_coin(tmpctx, asset33, est_weight, st,
-					    true, st->feeutxo_val,
-					    st->fee_asset33, &bigger,
+					    true, cur_usable, &bigger,
 					    &want_split, &why)) {
 				struct bitcoin_tx *tx2
 					= build_justice_tx_base(ctx, blobs,
@@ -3203,7 +3388,10 @@ static char *attach_fee_and_sign(const tal_t *ctx,
 				spd_stage_coin(st, &bigger, want_split);
 				rate = asset_rate(st->staged_fee_asset_hex);
 				if (spd_attach_fee_outputs(tx2, st, feerate,
-							   rate, NULL)) {
+							   rate, NULL)
+				    && (!built_ok
+					|| amount_sat_greater(st->staged_fee_ref,
+							      orig_fee_ref))) {
 					tal_free(tx);
 					tx = tx2;
 					goto built;
@@ -3283,6 +3471,9 @@ built:
 			goto fail;
 		for (size_t k = 0; k < n; k++)
 			bitcoin_tx_input_copy_witness(stx, k, blobs[k]->tx, 0);
+		if (stx->wtx->inputs[n].witness
+		    && stx->wtx->inputs[n].witness->num_items > 0)
+			st->staged_tx_weight = bitcoin_tx_weight(stx);
 		bitcoin_txid(stx, &st->staged_txid);
 		st->have_staged_txid = true;
 		raw = linearize_tx(ctx, stx);
@@ -4365,10 +4556,13 @@ static char *sym_fund(const tal_t *ctx, const struct spd_sym *s,
 			struct fee_coin bigger;
 			bool want_split = false;
 			const char *why;
+			u64 cur_usable = usable_fee_ref(
+				st->feeutxo_val, asset_rate(st->fee_asset_hex));
+			struct amount_sat orig_fee_ref = built_ok
+				? st->staged_fee_ref : AMOUNT_SAT(0);
 
 			if (choose_fee_coin(tmpctx, s->asset, est_weight, st,
-					    true, st->feeutxo_val,
-					    st->fee_asset33, &bigger,
+					    true, cur_usable, &bigger,
 					    &want_split, &why)) {
 				struct bitcoin_tx *tx2
 					= build_sym_tx_base(ctx, s, k, witness,
@@ -4379,7 +4573,10 @@ static char *sym_fund(const tal_t *ctx, const struct spd_sym *s,
 				rate = asset_rate(st->staged_fee_asset_hex);
 				if (spd_attach_fee_outputs(tx2, st,
 							   feerate_perkw, rate,
-							   NULL)) {
+							   NULL)
+				    && (!built_ok
+					|| amount_sat_greater(st->staged_fee_ref,
+							      orig_fee_ref))) {
 					tal_free(tx);
 					tx = tx2;
 					goto built;
@@ -4443,6 +4640,9 @@ built:
 			goto fail;
 		}
 	}
+	if (stx->wtx->inputs[nin].witness
+	    && stx->wtx->inputs[nin].witness->num_items > 0)
+		st->staged_tx_weight = bitcoin_tx_weight(stx);
 	bitcoin_txid(stx, &st->staged_txid);
 	st->have_staged_txid = true;
 	raw = linearize_tx(tmpctx, stx);
@@ -4987,7 +5187,9 @@ int main(int argc, char *argv[])
 			spd_reconcile_states(reorg_or_new);
 
 		chans = load_channels(tmpctx, netdir);
-		for (int pass = 0; pass < (tip ? 4 : 1); pass++) {
+		for (int pass = 0;
+		     pass < (tip ? SPD_MAX_UNCONF_DESCENDANTS + 2 : 1);
+		     pass++) {
 			g_deferred_unfunded = false;
 			g_pass_progress = false;
 			spd_defend_channels(chans, tip, tip_height,
