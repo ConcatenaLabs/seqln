@@ -515,6 +515,19 @@ struct command_result *payment_abort(struct payment *p, enum jsonrpc_errcode cod
 struct payment *payment_root(struct payment *p);
 struct payment_tree_result payment_collect_result(struct payment *p);
 
+/* True when a finished root payment and every descendant attempt have reached
+ * a terminal state with no remaining in-flight RPC callbacks, so freeing it is
+ * safe.  Suspended duplicate payments that were resolved without starting the
+ * payment state machine also satisfy this once marked finished. */
+bool payment_is_quiesced(const struct payment *p);
+
+/* Prune the oldest quiesced finished payments from @payments until at most
+ * @max_history quiesced finished entries remain.  In-flight and non-quiesced
+ * payments are never removed.  Callers must attach a tal destructor to each
+ * entry that unlinks it from @payments on tal_free().  Returns the number of
+ * payments freed. */
+size_t payment_prune_finished(struct list_head *payments, size_t max_history);
+
 /* If you need an unmodified gossmap */
 struct gossmap *get_raw_gossmap(struct payment *payment);
 

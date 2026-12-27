@@ -22,6 +22,11 @@ static struct node_id my_id;
 static bool disablempp = false;
 static struct channel_hint_set *global_hints;
 
+/* Bound retained quiesced finished payments in memory for `paystatus`
+ * (pruned on each new start_payment), preventing unbounded RSS growth and
+ * O(N^2) scans on busy nodes while retaining recent payment history. */
+#define PAYSTATUS_HISTORY_MAX 1000
+
 static LIST_HEAD(payments);
 
 struct pay_command {
@@ -278,7 +283,7 @@ static void on_payment_success(struct payment *payment)
 			continue;
 
 		cmd = p->cmd;
-		p->cmd = aux_command(cmd);
+		p->cmd = tal_steal(p, aux_command(cmd));
 		p->finished = true;
 
 		ret = jsonrpc_stream_success(cmd);
@@ -367,7 +372,7 @@ static void on_payment_failure(struct payment *payment)
 			continue;
 
 		cmd = p->cmd;
-		p->cmd = aux_command(cmd);
+		p->cmd = tal_steal(p, aux_command(cmd));
 		p->finished = true;
 		if (p->aborterror != NULL) {
 			/* We set an explicit toplevel error message,
@@ -542,17 +547,21 @@ payment_listsendpays_previous(struct command *cmd,
 	u32 created_at;
 
 	err = json_get_member(buf, result, "error");
-	if (err)
+	if (err) {
+		tal_free(p);
 		return command_fail(
 			   cmd, LIGHTNINGD,
 			   "Error retrieving previous pay attempts: %s",
 			   json_strdup(tmpctx, buf, err));
+	}
 
-			   arr = json_get_member(buf, result, "payments");
-	if (!arr || arr->type != JSMN_ARRAY)
+	arr = json_get_member(buf, result, "payments");
+	if (!arr || arr->type != JSMN_ARRAY) {
+		tal_free(p);
 		return command_fail(
 		    cmd, LIGHTNINGD,
 		    "Unexpected non-array result from listsendpays");
+	}
 
 	/* We iterate through all prior sendpays, looking for the
 	 * latest group and remembering what its state is. */
@@ -615,6 +624,7 @@ payment_listsendpays_previous(struct command *cmd,
 		json_add_sha256(ret, "payment_hash", p->payment_hash);
 		json_add_u32(ret, "created_at", created_at);
 		json_add_num(ret, "parts", parts);
+		tal_free(p);
 		return command_finished(cmd, ret);
 	} else if (pending) {
 		/* We suspend this call and wait for the
@@ -681,6 +691,7 @@ start_payment(struct command *cmd, struct payment *p)
 {
 	struct out_req *req;
 
+	payment_prune_finished(&payments, PAYSTATUS_HISTORY_MAX);
 	list_add_tail(&payments, &p->list);
 	tal_add_destructor(p, destroy_payment);
 	/* We're keeping this around now */
