@@ -2430,9 +2430,9 @@ top:
 	}
 }
 
-/* Note: every paymod and out_req in libplugin-pay must transition out of
- * PAYMENT_STEP_SUCCESS / PAYMENT_STEP_FAILED before issuing any new RPC or
- * spawning a child; terminal leaves carry no pending callbacks. */
+/* A leaf may enter PAYMENT_STEP_SUCCESS or PAYMENT_STEP_FAILED only once it
+ * has no pending RPC callbacks, and must not issue new RPCs or spawn children
+ * while in either state. */
 static bool payment_subtree_quiesced(const struct payment *p)
 {
 top:
