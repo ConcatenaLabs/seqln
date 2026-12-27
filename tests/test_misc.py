@@ -1688,6 +1688,8 @@ def test_rescan(node_factory, bitcoind):
     assert not l1.daemon.is_in_log(r'Adding block 102')
 
 
+@pytest.mark.skipif(TEST_NETWORK == 'sequentia-regtest',
+                    reason='Sequentia rewinds rescan start across shorter-chain reorgs instead of fataling')
 def test_bitcoind_goes_backwards(node_factory, bitcoind):
     """Check that we refuse to acknowledge bitcoind giving a shorter chain without explicit rescan"""
     l1 = node_factory.get_node(may_fail=True)

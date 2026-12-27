@@ -50,7 +50,7 @@ def test_sequentia_defaults(node_factory, bitcoind):
     assert configs['watchtime-blocks']['value_int'] == 1440
     assert configs['cltv-delta']['value_int'] == 270
     assert configs['cltv-final']['value_int'] == 180
-    assert configs['rescan']['value_int'] == -1
+    assert configs['rescan']['value_int'] == 144
     assert l1.rpc.getinfo()['network'] == 'sequentia-regtest'
 
 
@@ -178,3 +178,48 @@ def test_bitcoin_reorg_reorgs_sequentia(node_factory, bitcoind):
     l1.daemon.wait_for_logs([r'Removing stale block {}: {}'.format(base + 2, gone[1]),
                              r'Removing stale block {}: {}'.format(base + 1, gone[0])])
     sync_blockheight(bitcoind, [l1])
+
+
+def test_deep_reorg_past_rescan_root(node_factory, bitcoind):
+    """A Bitcoin-driven reorg deeper than the bounded rescan window unwinds
+    cleanly past topo->root (both live and across restart) without hitting
+    'Initial block ... reorganized out!'."""
+    l1 = node_factory.get_node(options={'rescan': 2})
+    bitcoind.generate_block(2)
+    sync_blockheight(bitcoind, [l1])
+    base = bitcoind.rpc.getblockcount()
+
+    # Mine 4 Sequentia blocks anchored to a single parent block, then restart
+    # with rescan=2 so topo->root sits at base + 2 (inside the anchored branch).
+    orphan = bitcoind.mine_parent(1)[0]
+    gone = bitcoind.generate_block(4, advance_parent=False)
+    sync_blockheight(bitcoind, [l1])
+    l1.restart()
+    sync_blockheight(bitcoind, [l1])
+    assert l1.rpc.getinfo()['blockheight'] == base + 4
+
+    # Live deep reorg: orphan the parent block (unwinding 4 blocks > rescan=2,
+    # straight through topo->root at base + 2 down to base).
+    bitcoind.parent.rpc.invalidateblock(orphan)
+    bitcoind.mine_parent(2)
+    wait_for(lambda: bitcoind.rpc.getblockcount() == base)
+    new = bitcoind.generate_block(5, advance_parent=False)
+    assert not set(new) & set(gone)
+    sync_blockheight(bitcoind, [l1])
+    assert l1.rpc.getinfo()['blockheight'] == base + 5
+    assert not l1.daemon.is_in_log(r'Initial block .* reorganized out')
+
+    # Offline deep reorg (shorter chain + hash mismatch below blockscan_start):
+    # stop l1, drop 4 anchored blocks (> rescan=2), and restart on the shorter chain.
+    base2 = bitcoind.rpc.getblockcount()
+    orphan2 = bitcoind.mine_parent(1)[0]
+    bitcoind.generate_block(4, advance_parent=False)
+    sync_blockheight(bitcoind, [l1])
+    l1.stop()
+    bitcoind.parent.rpc.invalidateblock(orphan2)
+    bitcoind.mine_parent(2)
+    wait_for(lambda: bitcoind.rpc.getblockcount() == base2)
+    bitcoind.generate_block(1, advance_parent=False)
+    l1.start()
+    sync_blockheight(bitcoind, [l1])
+    assert l1.rpc.getinfo()['blockheight'] == base2 + 1
