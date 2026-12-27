@@ -1266,6 +1266,12 @@ void wallet_blocks_rollback(struct wallet *w, u32 height);
 bool wallet_have_block(struct wallet *w, u32 blockheight);
 
 /**
+ * Fetch the highest stored block at or below `max_height`, if any.
+ */
+bool wallet_block_max_at_or_below(struct wallet *w, u32 max_height,
+				  u32 *height, struct bitcoin_blkid *blkid);
+
+/**
  * Mark an outpoint as spent, both in the owned as well as the UTXO set
  *
  * Given the outpoint (txid, outnum), and the blockheight, mark the

@@ -5679,6 +5679,24 @@ bool wallet_have_block(struct wallet *w, u32 blockheight)
 	return result;
 }
 
+bool wallet_block_max_at_or_below(struct wallet *w, u32 max_height,
+				  u32 *height, struct bitcoin_blkid *blkid)
+{
+	bool result;
+	struct db_stmt *stmt = db_prepare_v2(
+	    w->db, SQL("SELECT height, hash FROM blocks WHERE height <= ?"
+		       " ORDER BY height DESC LIMIT 1"));
+	db_bind_int(stmt, max_height);
+	db_query_prepared(stmt);
+	result = db_step(stmt);
+	if (result) {
+		*height = db_col_int(stmt, "height");
+		db_col_sha256d(stmt, "hash", &blkid->shad);
+	}
+	tal_free(stmt);
+	return result;
+}
+
 struct outpoint *wallet_outpoint_for_scid(const tal_t *ctx, struct wallet *w,
 					  struct short_channel_id scid)
 {

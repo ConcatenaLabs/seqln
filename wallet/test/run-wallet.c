@@ -2424,6 +2424,17 @@ static bool check_coinbase_maturity(struct lightningd *ld,
 	db_begin_transaction(w->db);
 	wallet_block_add(w, &block);
 	CHECK_MSG(!wallet_err, wallet_err);
+	{
+		u32 got_h = 0;
+		struct bitcoin_blkid got_id;
+		CHECK(wallet_block_max_at_or_below(w, coinbase_height, &got_h, &got_id));
+		CHECK(got_h == coinbase_height);
+		CHECK(bitcoin_blkid_eq(&got_id, &block.blkid));
+		CHECK(wallet_block_max_at_or_below(w, coinbase_height + 50, &got_h, &got_id));
+		CHECK(got_h == coinbase_height);
+		CHECK(bitcoin_blkid_eq(&got_id, &block.blkid));
+		CHECK(!wallet_block_max_at_or_below(w, coinbase_height - 1, &got_h, &got_id));
+	}
 	CHECK(wallet_add_utxo(w, &u, WALLET_OUTPUT_P2WPKH));
 
 	/* Immature at coinbase block and at maturity - 2 blocks later. */
@@ -2482,6 +2493,12 @@ static bool check_coinbase_maturity(struct lightningd *ld,
 	 * ON DELETE SET NULL while leaving is_in_coinbase set: the orphaned
 	 * coinbase must stay unspendable and must not crash coin selection. */
 	wallet_blocks_rollback(w, coinbase_height - 1);
+	{
+		u32 got_h = 0;
+		struct bitcoin_blkid got_id;
+		CHECK(!wallet_block_max_at_or_below(w, coinbase_height + 50,
+						    &got_h, &got_id));
+	}
 	CHECK(wallet_find_utxo(w, w, coinbase_height + maturity + 10, NULL,
 			       253, 0, false, NULL, NULL) == NULL);
 	needed = AMOUNT_SAT(1000);

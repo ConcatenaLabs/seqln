@@ -1264,15 +1264,10 @@ static void remove_tip(struct chain_topology *topo)
 	/* Move tip back one. */
 	topo->tip = b->prev;
 
-	/* SEQUENTIA anchoring supremacy (first principle #1): on a
-	 * reorg-following chain the start block must NOT be treated as final.
-	 * Sequentia networks (chainparams has_anchor_header) default to
-	 * config.rescan = -1 (see lightningd/options.c handle_early_opts),
-	 * which pins topo->root at absolute height 1 - just above genesis -
-	 * so a Bitcoin-driven reorg of any depth can never unwind the chain
-	 * past root and this fatal() is unreachable there.  It remains for
-	 * upstream Bitcoin networks, whose shallow rescan window makes an
-	 * over-deep reorg a genuine "give up and resync" condition. */
+	/* On Sequentia (has_anchor_header), get_new_block() extends topo->root
+	 * backward before calling remove_tip() whenever a live reorg reaches
+	 * topo->root above genesis, so this fatal() is only reachable on
+	 * upstream Bitcoin networks or if genesis itself were replaced. */
 	if (!topo->tip)
 		fatal("Initial block %u (%s) reorganized out!",
 		      b->height,
@@ -1304,6 +1299,102 @@ static void remove_tip(struct chain_topology *topo)
 	tal_free(b);
 }
 
+static void extend_root_backward(struct chain_topology *topo);
+
+static void get_prev_root_block(struct bitcoind *bitcoind UNUSED,
+				u32 prev_height,
+				struct bitcoin_blkid *prev_blkid,
+				struct bitcoin_block *prev_blk,
+				struct chain_topology *topo)
+{
+	struct bitcoin_blkid db_blkid;
+	u32 db_height;
+	struct block *prev_b;
+	bool have_db;
+	bool hash_mismatch;
+	bool gap_above_db;
+	bool deeper_reorg;
+
+	if (!prev_blkid || !prev_blk) {
+		log_unusual(topo->ld->log,
+			    "Could not fetch block %u while extending root backward; "
+			    "will retry on next poll",
+			    prev_height);
+		trace_span_end(topo);
+		/* Do not call updates_complete() while rewinding_root may be
+		 * active; schedule the next poll so try_extend_tip() resumes
+		 * extend_root_backward() cleanly. */
+		next_topology_timer(topo);
+		return;
+	}
+
+	if (topo->tip != topo->root || topo->root->height != prev_height + 1) {
+		topo->rewinding_root = false;
+		trace_span_end(topo);
+		try_extend_tip(topo);
+		return;
+	}
+
+	if (prev_height == 0 && !bitcoin_blkid_eq(prev_blkid, &chainparams->genesis_blockhash))
+		fatal("Genesis block mismatch: backend returned %s, expected %s",
+		      fmt_bitcoin_blkid(tmpctx, prev_blkid),
+		      fmt_bitcoin_blkid(tmpctx, &chainparams->genesis_blockhash));
+
+	have_db = wallet_block_max_at_or_below(topo->ld->wallet, prev_height,
+					       &db_height, &db_blkid);
+	hash_mismatch = have_db && db_height == prev_height
+		&& !bitcoin_blkid_eq(&db_blkid, prev_blkid);
+	gap_above_db = have_db && db_height < prev_height;
+
+	if (prev_height == 0 && hash_mismatch)
+		fatal("Genesis block mismatch between backend (%s) and wallet DB (%s)",
+		      fmt_bitcoin_blkid(tmpctx, prev_blkid),
+		      fmt_bitcoin_blkid(tmpctx, &db_blkid));
+
+	deeper_reorg = hash_mismatch || gap_above_db;
+
+	/* Always construct via new_block() so every struct block field is
+	 * initialized uniformly; drop full transactions on the historical root. */
+	prev_b = new_block(topo, prev_blk, prev_height);
+	prev_b->full_txs = tal_free(prev_b->full_txs);
+	prev_b->txids = tal_free(prev_b->txids);
+
+	if (hash_mismatch) {
+		/* The reorg unwinds deeper than prev_height: carry the stored
+		 * stale hash temporarily so the next remove_tip() deletes its
+		 * DB row cleanly, and keep rewinding_root set so this synthetic
+		 * root can never survive an interrupted fetch or concurrent reorg. */
+		prev_b->blkid = db_blkid;
+		assert(!block_map_get(topo->block_map, &prev_b->blkid));
+	}
+
+	topo->rewinding_root = deeper_reorg;
+
+	prev_b->prev = NULL;
+	prev_b->next = topo->root;
+	topo->root->prev = prev_b;
+	topo->root = prev_b;
+	block_map_add(topo->block_map, prev_b);
+
+	remove_tip(topo);
+	trace_span_end(topo);
+
+	if (deeper_reorg)
+		extend_root_backward(topo);
+	else
+		try_extend_tip(topo);
+}
+
+static void extend_root_backward(struct chain_topology *topo)
+{
+	assert(topo->tip == topo->root);
+	assert(topo->root->height > 0);
+	trace_span_start("extend_root_backward", topo);
+	bitcoind_getrawblockbyheight(topo->request_ctx, topo->bitcoind,
+				     topo->root->height - 1,
+				     get_prev_root_block, topo);
+}
+
 static void get_new_block(struct bitcoind *bitcoind,
 			  u32 height,
 			  struct bitcoin_blkid *blkid,
@@ -1323,9 +1414,15 @@ static void get_new_block(struct bitcoind *bitcoind,
 		blk->tx[i]->chainparams = chainparams;
 
 	/* Unexpected predecessor?  Free predecessor, refetch it. */
-	if (!bitcoin_blkid_eq(&topo->tip->blkid, &blk->hdr.prev_hash))
+	if (!bitcoin_blkid_eq(&topo->tip->blkid, &blk->hdr.prev_hash)) {
+		if (chainparams->has_anchor_header && !topo->tip->prev && topo->tip->height > 0) {
+			topo->rewinding_root = true;
+			trace_span_end(topo);
+			extend_root_backward(topo);
+			return;
+		}
 		remove_tip(topo);
-	else {
+	} else {
 		add_tip(topo, new_block(topo, blk, height));
 
 		/* tell plugins a new block was processed */
@@ -1340,6 +1437,10 @@ static void get_new_block(struct bitcoind *bitcoind,
 static void try_extend_tip(struct chain_topology *topo)
 {
 	topo->extend_timer = NULL;
+	if (topo->rewinding_root) {
+		extend_root_backward(topo);
+		return;
+	}
 	trace_span_start("extend_tip", topo);
 	bitcoind_getrawblockbyheight(topo->request_ctx, topo->bitcoind, topo->tip->height + 1,
 				     get_new_block, topo);
@@ -1515,6 +1616,7 @@ struct chain_topology *new_topology(struct lightningd *ld, struct logger *log)
 	topo->smoothed_feerates = NULL;
 	topo->asset_fee_rates = NULL;
 	topo->root = NULL;
+	topo->rewinding_root = false;
 	topo->sync_waiters = tal(topo, struct list_head);
 	topo->extend_timer = NULL;
 	topo->rebroadcast_timer = NULL;
@@ -1738,8 +1840,17 @@ void setup_topology(struct chain_topology *topo)
 		 * always explicitly request a reindex from that block number
 		 * using --rescan=. */
 		if (chaininfo->headercount < blockscan_start) {
-			fatal("bitcoind has gone backwards from %u to %u blocks!",
-			      blockscan_start, chaininfo->blockcount);
+			if (chainparams->has_anchor_header && topo->ld->config.rescan >= 0) {
+				log_unusual(topo->ld->log,
+					    "Sequentia chain height (%u) is below rescan start %u; "
+					    "rewinding start height",
+					    chaininfo->blockcount, blockscan_start);
+				blockscan_start = blocknum_reduce(chaininfo->blockcount,
+								  topo->ld->config.rescan);
+			} else {
+				fatal("bitcoind has gone backwards from %u to %u blocks!",
+				      blockscan_start, chaininfo->blockcount);
+			}
 		} else if (chaininfo->blockcount < blockscan_start) {
 			struct wait_for_height *wh = tal(local_ctx, struct wait_for_height);
 			wh->bitcoind = topo->bitcoind;
@@ -1786,6 +1897,124 @@ void setup_topology(struct chain_topology *topo)
 	assert(ret == topo);
 
 	tal_steal(local_ctx, blk);
+
+	/* On Sequentia (has_anchor_header), an offline Bitcoin-driven reorg
+	 * deeper than the rescan window may have replaced blocks stored in our
+	 * DB at or below blockscan_start.  Verify the highest stored block at
+	 * or below blockscan_start against the backend and walk back until the
+	 * node and DB agree (or no stored rows remain at or below
+	 * blockscan_start), so wallet_blocks_rollback() removes every orphaned
+	 * block cleanly even when stored history has gaps. */
+	if (chainparams->has_anchor_header) {
+		u32 orig_blockscan_start = blockscan_start;
+		for (;;) {
+			struct bitcoin_blkid blk_id, db_id;
+			u32 db_height;
+			bool have;
+
+			if (!blk) {
+				if (blockscan_start == 0)
+					fatal("Could not fetch genesis block from backend");
+				blockscan_start--;
+				bitcoind_getrawblockbyheight(topo, topo->bitcoind,
+							     blockscan_start,
+							     get_block_once, &blk);
+				ret = io_loop_with_timers(topo->ld);
+				assert(ret == topo);
+				tal_steal(local_ctx, blk);
+				continue;
+			}
+
+			db_begin_transaction(topo->ld->wallet->db);
+			have = wallet_block_max_at_or_below(topo->ld->wallet,
+							    blockscan_start,
+							    &db_height, &db_id);
+			db_commit_transaction(topo->ld->wallet->db);
+
+			if (!have)
+				break;
+
+			if (db_height < blockscan_start) {
+				/* Highest stored row sits below blockscan_start:
+				 * check that row against the backend; if it
+				 * matches, blockscan_start can stay put, else
+				 * rewind below it. */
+				struct bitcoin_block *check_blk = NULL;
+				bitcoind_getrawblockbyheight(topo, topo->bitcoind,
+							     db_height,
+							     get_block_once,
+							     &check_blk);
+				ret = io_loop_with_timers(topo->ld);
+				assert(ret == topo);
+				tal_steal(local_ctx, check_blk);
+				if (check_blk) {
+					bitcoin_block_blkid(check_blk, &blk_id);
+					tal_free(check_blk);
+					if (db_height == 0
+					    && !bitcoin_blkid_eq(&blk_id, &chainparams->genesis_blockhash))
+						fatal("Genesis block mismatch: backend returned %s, expected %s",
+						      fmt_bitcoin_blkid(local_ctx, &blk_id),
+						      fmt_bitcoin_blkid(local_ctx, &chainparams->genesis_blockhash));
+					if (bitcoin_blkid_eq(&db_id, &blk_id))
+						break;
+				}
+				if (db_height == 0)
+					fatal("Genesis block mismatch between backend and wallet DB");
+				log_unusual(topo->ld->log,
+					    "Stored block %u (%s) no longer matches backend; "
+					    "walking rescan start back",
+					    db_height,
+					    fmt_bitcoin_blkid(local_ctx, &db_id));
+				blk = tal_free(blk);
+				blockscan_start = db_height - 1;
+				bitcoind_getrawblockbyheight(topo, topo->bitcoind,
+							     blockscan_start,
+							     get_block_once, &blk);
+				ret = io_loop_with_timers(topo->ld);
+				assert(ret == topo);
+				tal_steal(local_ctx, blk);
+				continue;
+			}
+
+			bitcoin_block_blkid(blk, &blk_id);
+			if (bitcoin_blkid_eq(&db_id, &blk_id))
+				break;
+			if (blockscan_start == 0)
+				fatal("Genesis block mismatch between backend (%s) and wallet DB (%s)",
+				      fmt_bitcoin_blkid(local_ctx, &blk_id),
+				      fmt_bitcoin_blkid(local_ctx, &db_id));
+			log_unusual(topo->ld->log,
+				    "Block %u hash %s differs from stored %s; "
+				    "walking rescan start back",
+				    blockscan_start,
+				    fmt_bitcoin_blkid(local_ctx, &blk_id),
+				    fmt_bitcoin_blkid(local_ctx, &db_id));
+			blk = tal_free(blk);
+			blockscan_start--;
+			bitcoind_getrawblockbyheight(topo, topo->bitcoind,
+						     blockscan_start,
+						     get_block_once, &blk);
+			ret = io_loop_with_timers(topo->ld);
+			assert(ret == topo);
+			tal_steal(local_ctx, blk);
+		}
+		if (!blk)
+			fatal("Could not fetch initial block %u from backend",
+			      blockscan_start);
+		if (blockscan_start == 0) {
+			struct bitcoin_blkid gen_id;
+			bitcoin_block_blkid(blk, &gen_id);
+			if (!bitcoin_blkid_eq(&gen_id, &chainparams->genesis_blockhash))
+				fatal("Genesis block mismatch: backend returned %s, expected %s",
+				      fmt_bitcoin_blkid(local_ctx, &gen_id),
+				      fmt_bitcoin_blkid(local_ctx, &chainparams->genesis_blockhash));
+		}
+		if (blockscan_start != orig_blockscan_start)
+			log_info(topo->ld->log,
+				 "Rewound Sequentia rescan start from %u to %u to match backend chain",
+				 orig_blockscan_start, blockscan_start);
+	}
+
 	topo->root = new_block(topo, blk, blockscan_start);
 	block_map_add(topo->block_map, topo->root);
 	topo->tip = topo->root;

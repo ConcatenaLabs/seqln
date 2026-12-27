@@ -178,6 +178,11 @@ struct chain_topology {
 
 	/* Progress on routine to look for old missed transactions.  0 = not interested. */
 	u32 old_block_scan;
+
+	/* True while extending topo->root backward through orphaned DB history
+	 * on a reorg-following chain so transient backend failures or reorgs
+	 * always resume rewinding before normal forward syncing resumes. */
+	bool rewinding_root;
 };
 
 /* Information relevant to locating a TX in a blockchain. */
