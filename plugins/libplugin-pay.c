@@ -95,6 +95,7 @@ struct payment *payment_new(tal_t *ctx, struct command *cmd,
 	p->parent = parent;
 	p->modifiers = mods;
 	p->cmd = cmd;
+	p->step = PAYMENT_STEP_INITIALIZED;
 	p->finished = false;
 	p->start_time = clock_time();
 	p->result = NULL;
@@ -2429,6 +2430,70 @@ top:
 	}
 }
 
+/* A leaf may enter PAYMENT_STEP_SUCCESS or PAYMENT_STEP_FAILED only once it
+ * has no pending RPC callbacks, and must not issue new RPCs or spawn children
+ * while in either state. */
+static bool payment_subtree_quiesced(const struct payment *p)
+{
+top:
+	if (p->step == PAYMENT_STEP_SUCCESS || p->step == PAYMENT_STEP_FAILED)
+		return tal_count(p->children) == 0;
+	if (p->step == PAYMENT_STEP_SPLIT || p->step == PAYMENT_STEP_RETRY) {
+		size_t n = tal_count(p->children);
+		if (n == 0)
+			return false;
+		if (n == 1) {
+			p = p->children[0];
+			goto top;
+		}
+		for (size_t i = 0; i < n; i++) {
+			if (!payment_subtree_quiesced(p->children[i]))
+				return false;
+		}
+		return true;
+	}
+	return false;
+}
+
+bool payment_is_quiesced(const struct payment *p)
+{
+	assert(p->parent == NULL);
+	if (!p->finished)
+		return false;
+	/* Suspended duplicate pay resolved by on_payment_success/failure
+	 * never entered the libplugin-pay state machine. */
+	if (p->step == PAYMENT_STEP_INITIALIZED &&
+	    tal_count(p->children) == 0 &&
+	    p->on_payment_success == NULL &&
+	    p->on_payment_failure == NULL)
+		return true;
+	return payment_subtree_quiesced(p);
+}
+
+size_t payment_prune_finished(struct list_head *payments, size_t max_history)
+{
+	struct payment *p, *nxt;
+	size_t quiesced = 0, pruned = 0;
+
+	list_for_each(payments, p, list) {
+		if (payment_is_quiesced(p))
+			quiesced++;
+	}
+	if (quiesced <= max_history)
+		return 0;
+
+	list_for_each_safe(payments, p, nxt, list) {
+		if (quiesced <= max_history)
+			break;
+		if (!payment_is_quiesced(p))
+			continue;
+		tal_free(p);
+		quiesced--;
+		pruned++;
+	}
+	return pruned;
+}
+
 static enum payment_step payment_aggregate_states(struct payment *p)
 {
 	enum payment_step agg = p->step;
@@ -2712,8 +2777,9 @@ static struct command_result *payment_finished(struct payment *p)
 	}
 
 	/* We're going to resolve p->cmd.  Put an aux_command in place
-	 * so we can use that to wrap up any remaining payments */
-	p->cmd = aux_command(cmd);
+	 * so we can use that to wrap up any remaining payments.  Parent it to
+	 * p so freeing a completed payment releases the aux command too. */
+	p->cmd = tal_steal(p, aux_command(cmd));
 
 	return command_finished(cmd, ret);
 }

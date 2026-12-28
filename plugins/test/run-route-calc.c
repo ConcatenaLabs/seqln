@@ -239,6 +239,152 @@ static struct short_channel_id_dir add_connection(int store_fd, char from, char 
 	return scidd;
 }
 
+static void test_destroy_payment(struct payment *p)
+{
+	list_del(&p->list);
+}
+
+static void dummy_payment_cb(struct payment *p UNUSED)
+{
+}
+
+static struct payment *mk_test_payment(const tal_t *ctx, struct list_head *list,
+				       enum payment_step step, bool finished)
+{
+	struct payment *p = talz(ctx, struct payment);
+	p->step = step;
+	p->finished = finished;
+	p->children = tal_arr(p, struct payment *, 0);
+	if (list != NULL) {
+		list_add_tail(list, &p->list);
+		tal_add_destructor(p, test_destroy_payment);
+	}
+	return p;
+}
+
+static void test_payment_quiesced_and_prune(struct channel_hint_set *hints,
+					    struct payment_modifier **mods)
+{
+	struct list_head hist;
+	struct payment *p1, *p2, *p_active, *p_mpp_partial, *p_mpp_done,
+		       *p_dup, *p_retry, *p_neg;
+	struct payment *c1, *c2, *rc, *sub, *gc1, *gc2;
+	tal_t *ctx = tal(tmpctx, char);
+
+	list_head_init(&hist);
+
+	/* 0. Pruning an empty list is a no-op. */
+	assert(payment_prune_finished(&hist, 0) == 0);
+	assert(payment_prune_finished(&hist, 2) == 0);
+
+	/* 1. Basic finished payments are quiesced; active payments are not. */
+	p1 = mk_test_payment(ctx, &hist, PAYMENT_STEP_SUCCESS, true);
+	p2 = mk_test_payment(ctx, &hist, PAYMENT_STEP_FAILED, true);
+	p_active = mk_test_payment(ctx, &hist, PAYMENT_STEP_ONION_PAYLOAD, false);
+	assert(payment_is_quiesced(p1));
+	assert(payment_is_quiesced(p2));
+	assert(!payment_is_quiesced(p_active));
+
+	/* 2. Aborted/finished MPP split with a non-terminal child MUST NOT be pruned. */
+	p_mpp_partial = mk_test_payment(ctx, &hist, PAYMENT_STEP_SPLIT, true);
+	p_mpp_partial->abort = true;
+	c1 = mk_test_payment(p_mpp_partial, NULL, PAYMENT_STEP_SUCCESS, false);
+	c1->parent = p_mpp_partial;
+	c2 = mk_test_payment(p_mpp_partial, NULL, PAYMENT_STEP_ONION_PAYLOAD, false);
+	c2->parent = p_mpp_partial;
+	tal_arr_expand(&p_mpp_partial->children, c1);
+	tal_arr_expand(&p_mpp_partial->children, c2);
+	assert(!payment_is_quiesced(p_mpp_partial));
+
+	/* 3. Finished MPP split where every child reached a terminal state IS quiesced. */
+	p_mpp_done = mk_test_payment(ctx, &hist, PAYMENT_STEP_SPLIT, true);
+	c1 = mk_test_payment(p_mpp_done, NULL, PAYMENT_STEP_SUCCESS, false);
+	c1->parent = p_mpp_done;
+	c2 = mk_test_payment(p_mpp_done, NULL, PAYMENT_STEP_FAILED, false);
+	c2->parent = p_mpp_done;
+	tal_arr_expand(&p_mpp_done->children, c1);
+	tal_arr_expand(&p_mpp_done->children, c2);
+	assert(payment_is_quiesced(p_mpp_done));
+
+	/* 4. Finished multi-level tree (SPLIT -> RETRY -> SPLIT) is non-quiesced
+	 *    while any grandchild is non-terminal, and quiesced once terminal. */
+	p_retry = mk_test_payment(ctx, &hist, PAYMENT_STEP_SPLIT, true);
+	rc = mk_test_payment(p_retry, NULL, PAYMENT_STEP_RETRY, false);
+	rc->parent = p_retry;
+	sub = mk_test_payment(rc, NULL, PAYMENT_STEP_SPLIT, false);
+	sub->parent = rc;
+	gc1 = mk_test_payment(sub, NULL, PAYMENT_STEP_SUCCESS, false);
+	gc1->parent = sub;
+	gc2 = mk_test_payment(sub, NULL, PAYMENT_STEP_GOT_ROUTE, false);
+	gc2->parent = sub;
+	tal_arr_expand(&sub->children, gc1);
+	tal_arr_expand(&sub->children, gc2);
+	tal_arr_expand(&rc->children, sub);
+	tal_arr_expand(&p_retry->children, rc);
+	assert(!payment_is_quiesced(p_retry));
+	gc2->step = PAYMENT_STEP_FAILED;
+	assert(payment_is_quiesced(p_retry));
+
+	/* 5. Resolved suspended duplicate constructed via payment_new() without
+	 *    payment_start() must have step initialized and be quiesced once finished. */
+	p_dup = payment_new(ctx, talz(ctx, struct command), NULL, hints, mods);
+	assert(p_dup->step == PAYMENT_STEP_INITIALIZED);
+	list_add_tail(&hist, &p_dup->list);
+	tal_add_destructor(p_dup, test_destroy_payment);
+	assert(!payment_is_quiesced(p_dup));
+	p_dup->finished = true;
+	assert(payment_is_quiesced(p_dup));
+
+	/* 6. Negative boundary cases: none of these may be considered quiesced. */
+	p_neg = mk_test_payment(ctx, NULL, PAYMENT_STEP_INITIALIZED, true);
+	p_neg->on_payment_success = dummy_payment_cb;
+	assert(!payment_is_quiesced(p_neg));
+	p_neg->on_payment_success = NULL;
+	p_neg->on_payment_failure = dummy_payment_cb;
+	assert(!payment_is_quiesced(p_neg));
+
+	p_neg = mk_test_payment(ctx, NULL, PAYMENT_STEP_SPLIT, true);
+	assert(!payment_is_quiesced(p_neg));
+	p_neg = mk_test_payment(ctx, NULL, PAYMENT_STEP_RETRY, true);
+	assert(!payment_is_quiesced(p_neg));
+
+	p_neg = mk_test_payment(ctx, NULL, PAYMENT_STEP_SUCCESS, true);
+	c1 = mk_test_payment(p_neg, NULL, PAYMENT_STEP_SUCCESS, false);
+	c1->parent = p_neg;
+	tal_arr_expand(&p_neg->children, c1);
+	assert(!payment_is_quiesced(p_neg));
+
+	p_neg = mk_test_payment(ctx, NULL, PAYMENT_STEP_FAILED, true);
+	c1 = mk_test_payment(p_neg, NULL, PAYMENT_STEP_FAILED, false);
+	c1->parent = p_neg;
+	tal_arr_expand(&p_neg->children, c1);
+	assert(!payment_is_quiesced(p_neg));
+
+	/* Currently 5 quiesced entries (p1, p2, p_mpp_done, p_retry, p_dup) + 2 active/partial.
+	 * Pruning to max_history=2 must free the 3 oldest quiesced (p1, p2, p_mpp_done)
+	 * while keeping p_active, p_mpp_partial, p_retry, and p_dup intact. */
+	assert(payment_prune_finished(&hist, 2) == 3);
+	assert(payment_prune_finished(&hist, 2) == 0);
+
+	/* Remaining order: p_active, p_mpp_partial, p_retry, p_dup. */
+	assert(list_top(&hist, struct payment, list) == p_active);
+	assert(list_tail(&hist, struct payment, list) == p_dup);
+
+	/* Once p_mpp_partial's non-terminal child reaches a terminal step, it becomes prunable. */
+	p_mpp_partial->children[1]->step = PAYMENT_STEP_FAILED;
+	assert(payment_is_quiesced(p_mpp_partial));
+	assert(payment_prune_finished(&hist, 1) == 2);
+	assert(list_top(&hist, struct payment, list) == p_active);
+	assert(list_tail(&hist, struct payment, list) == p_dup);
+
+	/* Pruning to max_history=0 frees the last quiesced entry (p_dup) and keeps p_active. */
+	assert(payment_prune_finished(&hist, 0) == 1);
+	assert(list_top(&hist, struct payment, list) == p_active);
+	assert(list_tail(&hist, struct payment, list) == p_active);
+
+	tal_free(ctx);
+}
+
 /* A -> B -> C -> D -> E
  *
  * Each node has two channels with the next, one has worse characteristics.
@@ -254,6 +400,7 @@ int main(int argc, char *argv[])
 	hints = channel_hint_set_new(tmpctx);
 
 	mods = tal_arrz(tmpctx, struct payment_modifier *, 1);
+	test_payment_quiesced_and_prune(hints, mods);
 	p = payment_new(mods, tal(tmpctx, struct command), NULL, hints, mods);
 
 	/* We want to permute order of channels between each node, to
