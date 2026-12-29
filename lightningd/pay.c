@@ -281,6 +281,8 @@ sendpay_fail(struct command *cmd,
 {
 	struct json_stream *data;
 
+	assert(!payment || payment->status == PAYMENT_FAILED);
+
 	data = json_stream_fail(cmd, pay_errcode,
 				errmsg);
 	json_sendpay_fail_fields(data,
@@ -655,6 +657,13 @@ void payment_failed(struct lightningd *ld,
 				    NULL,
 				    failstr,
 				    fail ? fail->channel_dir : 0);
+
+	/* Re-read so waiters and sendpay_failure notifications see the updated
+	 * PAYMENT_FAILED status, completed_at, and updated_index. */
+	payment = wallet_payment_by_hash(tmpctx, ld->wallet,
+					 payment_hash,
+					 partid, groupid);
+	assert(payment);
 
 	tell_waiters_failed(ld, payment_hash, payment, pay_errcode,
 			    failonion, fail, failstr);
@@ -1562,7 +1571,7 @@ static struct command_result *self_payment(struct lightningd *ld,
 					  PAYMENT_FAILED, NULL);
 
 		/* tell_waiters_failed expects one of these! */
-		fail = tal(payment, struct routing_failure);
+		fail = tal(tmpctx, struct routing_failure);
 		fail->failcode = WIRE_INCORRECT_OR_UNKNOWN_PAYMENT_DETAILS;
 		fail->erring_node = &ld->our_nodeid;
 		fail->erring_index = 0;
@@ -1579,6 +1588,9 @@ static struct command_result *self_payment(struct lightningd *ld,
 					    NULL, NULL,
 					    err,
 					    0);
+		payment = wallet_payment_by_hash(tmpctx, ld->wallet,
+						 rhash, partid, groupid);
+		assert(payment);
 		/* We do this even though there really can't be any waiters,
 		 * since we didn't block. */
 		tell_waiters_failed(ld, rhash, payment, PAY_DESTINATION_PERM_FAIL,
@@ -1591,6 +1603,11 @@ static struct command_result *self_payment(struct lightningd *ld,
 	if (!invoices_find_by_rhash(ld->wallet->invoices, &inv_dbid, rhash)
 	    || !invoices_resolve(ld->wallet->invoices, inv_dbid, msat, inv->label, NULL)) {
 		log_broken(ld->log, "Could not resolve invoice %"PRIu64"!?!", inv_dbid);
+		wallet_payment_set_status(ld->wallet, rhash, partid, groupid,
+					  PAYMENT_FAILED, NULL);
+		payment = wallet_payment_by_hash(tmpctx, ld->wallet,
+						 rhash, partid, groupid);
+		assert(payment);
 		return sendpay_fail(cmd, payment, PAY_DESTINATION_PERM_FAIL, NULL, NULL, "broken", NULL);
 	}
 

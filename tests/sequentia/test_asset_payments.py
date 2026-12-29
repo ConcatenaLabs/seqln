@@ -102,8 +102,15 @@ def test_payee_refuses_wrong_asset(node_factory, bitcoind):
                                      'cltv': dec['min_final_cltv_expiry'] + 5})['route']
     l1.rpc.call('sendpay', {'route': route, 'payment_hash': dec['payment_hash'],
                             'payment_secret': dec['payment_secret']})
-    with pytest.raises(RpcError):
+    with pytest.raises(RpcError) as err:
         l1.rpc.waitsendpay(dec['payment_hash'])
+    fail_data = err.value.error['data']
+    assert fail_data['status'] == 'failed'
+    assert fail_data['completed_at'] is not None
+    assert fail_data['updated_index'] > 0
+    stored = only_one(l1.rpc.listsendpays(payment_hash=dec['payment_hash'])['payments'])
+    for field in ('status', 'completed_at', 'updated_index'):
+        assert fail_data[field] == stored[field]
     assert only_one(l3.rpc.listinvoices('wants-gold')['invoices'])['status'] == 'unpaid'
     l3.daemon.wait_for_log(r'paid in asset {}, invoice wants {}'.format(silv, gold))
 

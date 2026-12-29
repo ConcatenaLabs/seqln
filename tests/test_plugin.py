@@ -1667,6 +1667,13 @@ def test_sendpay_notifications(node_factory, bitcoind):
 
     assert results['sendpay_success'][0] == response1
     assert results['sendpay_failure'][0] == err.value.error
+    fail_data = err.value.error['data']
+    assert fail_data['status'] == 'failed'
+    assert fail_data['completed_at'] is not None
+    assert fail_data['updated_index'] > 0
+    stored = only_one(l1.rpc.listsendpays(payment_hash=payment_hash2)['payments'])
+    for field in ('status', 'completed_at', 'updated_index'):
+        assert fail_data[field] == stored[field]
 
 
 def test_sendpay_notifications_nowaiter(node_factory):
@@ -1694,6 +1701,10 @@ def test_sendpay_notifications_nowaiter(node_factory):
     results = l1.rpc.call('listsendpays_plugin')
     assert len(results['sendpay_success']) == 1
     assert len(results['sendpay_failure']) == 1
+    fail_data = results['sendpay_failure'][0]['data']
+    assert fail_data['status'] == 'failed'
+    assert fail_data['completed_at'] is not None
+    assert fail_data['updated_index'] > 0
 
 
 def test_rpc_command_hook(node_factory):

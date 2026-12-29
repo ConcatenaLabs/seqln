@@ -737,8 +737,7 @@ static void payment_point_lock_refused(struct payment *p,
 
 /* Has an attempt under @p gone out point-locked, with no failure back?
  * lightningd answers waitsendpay with one of these codes only once the
- * attempt's HTLC has failed (and the answer's "status" can still read
- * "pending" then: it is the payment's in memory, not yet updated). */
+ * attempt's HTLC has failed. */
 static bool payment_point_lock_pending(const struct payment *p)
 {
 	if (p->point_locked
