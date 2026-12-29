@@ -1061,12 +1061,15 @@ alone, lanes crossed, assets exchanged, one lane settled alone) forced into a bl
   asset than the first is refused (`incorrect_or_unknown_payment_details`, logged as "in asset X,
   the payment set is in asset Y"), so an invoice that names no asset never adds one asset's atoms
   to another's.
-- `lightningd/peer_htlcs.c`, `lightningd/invoice.c`, `lightningd/notification.c`: the
-  `htlc_accepted` hook (`htlc.asset`), the `invoice_payment` hook (`payment.asset`), and the
-  `forward_event` and `invoice_payment` notifications (`asset`) name the asset of the channel the
-  HTLC arrived on, as a 32-byte display id, the Sequence token's included; the amounts are in
+- `lightningd/peer_htlcs.c`, `lightningd/invoice.c`, `lightningd/notification.c`,
+  `lightningd/forwards.c` (column `forwards.asset`, `migrate_fill_forwards_asset` in
+  `wallet/db.c`): the
+  `htlc_accepted` hook (`htlc.asset`), the `invoice_payment` hook (`payment.asset`),
+  `listforwards` (`asset`), and the
+  `forward_event` and `invoice_payment` notifications (`asset`) name the asset the
+  HTLC arrived in, as a 32-byte display id, the Sequence token's included; the amounts are in
   thousandths of that asset's atoms. The fields appear on Sequentia networks only. The schemas in
-  `doc/schemas/hook/` and `doc/schemas/notification/` describe them, and the typed bindings
+  `doc/schemas/`, `doc/schemas/hook/` and `doc/schemas/notification/` describe them, and the typed bindings
   msggen generates from the schemas (`cln-rpc`, `cln-grpc`, `pyln-grpc-proto`) carry them, as
   they carry the fork's request fields (`asset` on `pay`, `invoice`, `fundchannel`, `withdraw` and
   the rest, `lock_point` on `sendonion`). Every field the fork adds to a schema takes an

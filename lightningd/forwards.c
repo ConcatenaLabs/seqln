@@ -141,6 +141,11 @@ void json_add_forwarding_fields(struct json_stream *response,
 		json_add_timeabs(response, "resolved_time", *cur->resolved_time);
 	if (preimage)
 		json_add_preimage(response, "preimage", preimage);
+	/* On a Sequentia network, the asset the HTLC arrived in: the amounts
+	 * are in thousandths of its atoms, and a forward never leaves it. */
+	if (cur->asset && chainparams->has_anchor_header)
+		json_add_string(response, "asset",
+				fmt_asset_id(tmpctx, cur->asset));
 }
 
 static void listforwardings_add_forwardings(struct json_stream *response,

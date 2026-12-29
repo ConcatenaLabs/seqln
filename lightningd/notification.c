@@ -4,6 +4,7 @@
 #include <lightningd/channel.h>
 #include <lightningd/coin_mvts.h>
 #include <lightningd/notification.h>
+#include <lightningd/peer_htlcs.h>
 
 bool notifications_topic_is_native(const char *topic)
 {
@@ -398,12 +399,8 @@ static void forward_event_notification_serialize(struct json_stream *stream,
 	cur->htlc_id_in = in->key.id;
 	cur->created_index = created_index;
 	cur->updated_index = updated_index;
+	cur->asset = chainparams->has_anchor_header ? htlc_in_asset(in) : NULL;
 	json_add_forwarding_fields(stream, cur, &in->payment_hash, in->preimage);
-	/* On a Sequentia network, the asset the HTLC arrived in: the amounts
-	 * are in thousandths of its atoms, and a forward never leaves it. */
-	if (chainparams->has_anchor_header)
-		json_add_string(stream, "asset",
-				fmt_asset_id(tmpctx, in->key.channel->channel_asset));
 }
 
 REGISTER_NOTIFICATION(forward_event);

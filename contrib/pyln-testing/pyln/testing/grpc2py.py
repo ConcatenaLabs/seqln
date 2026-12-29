@@ -1718,6 +1718,7 @@ def listforwards_forwards2py(m):
     return remove_default({
         "status": str(m.status),  # EnumField in generate_composite
         "style": str(m.style),  # EnumField in generate_composite
+        "asset": hexlify(m.asset),  # PrimitiveField in generate_composite
         "created_index": m.created_index,  # PrimitiveField in generate_composite
         "failcode": m.failcode,  # PrimitiveField in generate_composite
         "failreason": m.failreason,  # PrimitiveField in generate_composite

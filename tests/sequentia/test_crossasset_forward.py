@@ -490,6 +490,12 @@ def test_lightningd_alone_never_converts(node_factory, bitcoind):
     assert l2.daemon.is_in_log('Refusing to forward HTLC across an asset boundary')
     wait_for(lambda: no_htlcs(l1, l2, l3))
     assert books(l1, l2, l3, gold, silv) == before
+    fwds = l2.rpc.listforwards()['forwards']
+    assert [(f['status'], f['asset']) for f in fwds] == [
+        ('settled', gold),
+        ('local_failed', gold),
+        ('local_failed', gold),
+    ]
 
 
 def test_default_maxdelay_is_the_networks_cap(node_factory, bitcoind):

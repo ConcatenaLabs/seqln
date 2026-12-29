@@ -3038,6 +3038,7 @@
             "ListDatastore.datastore[]": 1
         },
         "ListforwardsForwards": {
+            "ListForwards.forwards[].asset": 17,
             "ListForwards.forwards[].created_index": 12,
             "ListForwards.forwards[].failcode": 15,
             "ListForwards.forwards[].failreason": 16,
@@ -11128,6 +11129,10 @@
         },
         "ListForwards.forwards[]": {
             "added": "pre-v0.10.1",
+            "deprecated": null
+        },
+        "ListForwards.forwards[].asset": {
+            "added": "v26.06",
             "deprecated": null
         },
         "ListForwards.forwards[].created_index": {

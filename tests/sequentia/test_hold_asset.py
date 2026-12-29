@@ -126,6 +126,9 @@ def test_plugins_see_the_asset(node_factory, bitcoind):
     h = inv['payment_hash']
     l2.daemon.wait_for_log('asset_seen htlc_accepted {} asset={}'.format(h, gold))
     l2.daemon.wait_for_log('asset_seen forward_event {} settled asset={}'.format(h, gold))
+    fwd = only_one(l2.rpc.listforwards()['forwards'])
+    assert fwd['status'] == 'settled' and fwd['asset'] == gold
+    assert l2.rpc.sql('SELECT status, asset FROM forwards')['rows'] == [['settled', gold]]
     l3.daemon.wait_for_log('asset_seen htlc_accepted {} asset={}'.format(h, gold))
     l3.daemon.wait_for_log('asset_seen invoice_payment hook seen asset={}'.format(gold))
     l3.daemon.wait_for_log('asset_seen invoice_payment notification seen asset={}'.format(gold))

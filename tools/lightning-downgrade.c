@@ -344,6 +344,9 @@ void migrate_fill_in_channel_type(struct lightningd *ld UNNEEDED,
 /* Generated stub for migrate_fill_close_output_asset */
 void migrate_fill_close_output_asset(struct lightningd *ld UNNEEDED, struct db *db UNNEEDED)
 { fprintf(stderr, "migrate_fill_close_output_asset called!\n"); abort(); }
+/* Generated stub for migrate_fill_forwards_asset */
+void migrate_fill_forwards_asset(struct lightningd *ld UNNEEDED, struct db *db UNNEEDED)
+{ fprintf(stderr, "migrate_fill_forwards_asset called!\n"); abort(); }
 /* Generated stub for migrate_fix_payments_faildetail_type */
 void migrate_fix_payments_faildetail_type(struct lightningd *ld UNNEEDED, struct db *db UNNEEDED)
 { fprintf(stderr, "migrate_fix_payments_faildetail_type called!\n"); abort(); }

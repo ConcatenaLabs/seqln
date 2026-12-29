@@ -2459,6 +2459,7 @@ message ListforwardsForwards {
 	optional double resolved_time = 14;
 	optional uint32 failcode = 15;
 	optional string failreason = 16;
+	optional bytes asset = 17;
 }
 
 message ListoffersRequest {

@@ -9600,6 +9600,8 @@ pub mod responses {
 	#[derive(Clone, Debug, Deserialize, Serialize)]
 	pub struct ListforwardsForwards {
 	    #[serde(skip_serializing_if = "Option::is_none")]
+	    pub asset: Option<String>,
+	    #[serde(skip_serializing_if = "Option::is_none")]
 	    pub failcode: Option<u32>,
 	    #[serde(skip_serializing_if = "Option::is_none")]
 	    pub failreason: Option<String>,

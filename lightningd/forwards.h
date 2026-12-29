@@ -49,6 +49,9 @@ struct forwarding {
 	struct timeabs received_time;
 	/* May not be present if the HTLC was not resolved yet. */
 	struct timeabs *resolved_time;
+	/* On a Sequentia network, the asset the HTLC arrived in (33-byte
+	 * version+tag), or NULL if unknown or on another chain. */
+	const u8 *asset;
 };
 
 /* This json function will be used as the serialize method for
