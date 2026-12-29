@@ -441,13 +441,15 @@ void init(int *argc, char ***argv)
 
 void run(const u8 *data, size_t size)
 {
-	if (setjmp(fuzz_env) != 0)
-		goto cleanup;
-
 	/* The function under test: fundee_channel(), calls
 	 * clean_tmpctx() mid-run, so create a separate context.
+	 * Allocate before setjmp so run_ctx is not modified between
+	 * setjmp and longjmp (C11 7.13.2.1).
 	 */
-	const tal_t *run_ctx = tal(NULL, tal_t);
+	const tal_t *const run_ctx = tal(NULL, tal_t);
+
+	if (setjmp(fuzz_env) != 0)
+		goto cleanup;
 
 	/* Initialize the global pointers to the fuzz data. */
 	cursor = &data;
