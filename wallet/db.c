@@ -2,6 +2,7 @@
 #include <bitcoin/script.h>
 #include <ccan/array_size/array_size.h>
 #include <ccan/tal/str/str.h>
+#include <common/sym_lanes.h>
 #include <common/utils.h>
 #include <common/version.h>
 #include <db/bindings.h>
@@ -1102,6 +1103,130 @@ void migrate_fill_close_output_asset(struct lightningd *ld,
 	log_info(ld->log, "Gave %zu close output(s) their channel's asset",
 		 db_count_changes(stmt));
 	tal_free(stmt);
+}
+
+/* Forwards recorded before forwards.asset existed get the asset of the
+ * incoming channel (or the HTLC's lane on a channel of several assets) where
+ * that channel is still in the database.  Rows whose channel is gone, or from
+ * a multi-asset channel whose HTLC row is gone, stay NULL. */
+void migrate_fill_forwards_asset(struct lightningd *ld,
+				 struct db *db)
+{
+	struct fwd_asset_fill {
+		u64 rowid;
+		u8 asset[33];
+	};
+	struct fwd_asset_fill *fills;
+	struct db_stmt *stmt;
+	size_t filled = 0;
+
+	if (!chainparams->has_anchor_header)
+		return;
+
+	fills = tal_arr(tmpctx, struct fwd_asset_fill, 0);
+	stmt = db_prepare_v2(db, SQL("SELECT"
+				     "  f.rowid"
+				     ", c.channel_asset"
+				     ", l.lanes"
+				     ", h.sym_lane"
+				     " FROM forwards f"
+				     " JOIN channels c"
+				     "  ON (c.scid = f.in_channel_scid"
+				     "      OR c.alias_local = f.in_channel_scid)"
+				     " LEFT JOIN channel_sym_lanes l"
+				     "  ON l.channel_id = c.id"
+				     " LEFT JOIN channel_htlcs h"
+				     "  ON h.channel_id = c.id"
+				     "  AND h.direction = ?"
+				     "  AND h.channel_htlc_id = f.in_htlc_id"
+				     " WHERE f.asset IS NULL;"));
+	db_bind_int(stmt, 0); /* DIRECTION_INCOMING */
+	db_query_prepared(stmt);
+
+	while (db_step(stmt)) {
+		const tal_t *rowctx = tal(tmpctx, char);
+		u64 rowid = db_col_u64(stmt, "f.rowid");
+		const u8 *chan_asset = NULL;
+		u8 *ca = NULL;
+		u8 *lanes_blob;
+		bool have_htlc_lane;
+		int lane_num;
+		struct fwd_asset_fill item;
+		bool have_asset = false;
+
+		if (!db_col_is_null(stmt, "c.channel_asset")) {
+			ca = db_col_arr(rowctx, stmt, "c.channel_asset", u8);
+			if (tal_bytelen(ca) == sizeof(item.asset))
+				chan_asset = ca;
+		} else {
+			chan_asset = chainparams->fee_asset_tag;
+		}
+
+		lanes_blob = db_col_is_null(stmt, "l.lanes")
+			? NULL : db_col_arr(rowctx, stmt, "l.lanes", u8);
+		have_htlc_lane = !db_col_is_null(stmt, "h.sym_lane");
+		lane_num = have_htlc_lane ? db_col_int(stmt, "h.sym_lane") : -1;
+
+		item.rowid = rowid;
+		if (!lanes_blob) {
+			if (chan_asset) {
+				memcpy(item.asset, chan_asset, sizeof(item.asset));
+				have_asset = true;
+			}
+		} else if (have_htlc_lane && lane_num == 0) {
+			if (chan_asset) {
+				memcpy(item.asset, chan_asset, sizeof(item.asset));
+				have_asset = true;
+			}
+		} else if (have_htlc_lane && lane_num > 0) {
+			const u8 *b = lanes_blob;
+			size_t max = tal_bytelen(lanes_blob);
+			u16 n = fromwire_u16(&b, &max);
+
+			if (b && lane_num <= n) {
+				struct sym_lane sl;
+
+				for (int i = 0; i < lane_num; i++) {
+					secp256k1_ecdsa_signature sig;
+
+					fromwire_sym_lane(&b, &max, &sl);
+					fromwire_amount_msat(&b, &max);
+					fromwire_secp256k1_ecdsa_signature(&b, &max,
+									   &sig);
+					fromwire_secp256k1_ecdsa_signature(&b, &max,
+									   &sig);
+				}
+				if (b) {
+					memcpy(item.asset, sl.asset,
+					       sizeof(item.asset));
+					have_asset = true;
+				}
+			}
+		}
+
+		if (have_asset)
+			tal_arr_expand(&fills, item);
+		tal_free(rowctx);
+	}
+	tal_free(stmt);
+
+	for (size_t i = 0; i < tal_count(fills); i++) {
+		struct db_stmt *upd;
+
+		upd = db_prepare_v2(db, SQL("UPDATE forwards"
+					    " SET asset = ?"
+					    " WHERE rowid = ?"
+					    " AND asset IS NULL;"));
+		db_bind_blob(upd, fills[i].asset, sizeof(fills[i].asset));
+		db_bind_u64(upd, fills[i].rowid);
+		db_exec_prepared_v2(upd);
+		if (db_count_changes(upd) != 0)
+			filled++;
+		tal_free(upd);
+	}
+	tal_free(fills);
+
+	log_info(ld->log, "Gave %zu forward(s) their asset", filled);
 }
 
 void migrate_fix_payments_faildetail_type(struct lightningd *ld UNUSED,

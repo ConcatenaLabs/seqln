@@ -2327,6 +2327,7 @@ impl From<responses::ListaddressesResponse> for pb::ListaddressesResponse {
 impl From<responses::ListforwardsForwards> for pb::ListforwardsForwards {
     fn from(c: responses::ListforwardsForwards) -> Self {
         Self {
+            asset: c.asset.map(|v| hex::decode(v).unwrap()), // Rule #2 for type hex?
             created_index: c.created_index, // Rule #2 for type u64
             failcode: c.failcode, // Rule #2 for type u32?
             failreason: c.failreason, // Rule #2 for type string?

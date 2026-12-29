@@ -1592,9 +1592,11 @@ def test_forward_event_notification(node_factory, bitcoind, executor):
         del p['payment_hash']
         if p.get('preimage') is not None:
             del p['preimage']
-        # SeqLN's forward_event names the asset; listforwards does not
-        # (ConcatenaLabs/seqln#163).
-        p.pop('asset', None)
+
+    if TEST_NETWORK in SEQUENTIA_NETWORKS:
+        assert all(s.get('asset') == bitcoind.POLICY_ASSET for s in stats)
+    else:
+        assert all('asset' not in s for s in stats)
 
     # use stats to build what we expect went to plugin.
     expect = stats[0].copy()
@@ -3664,6 +3666,9 @@ def test_sql(node_factory, bitcoind):
                          'type': 'u64'},
                         {'name': 'style',
                          'type': 'string'},
+                        # SeqLN: the forward's asset.
+                        {'name': 'asset',
+                         'type': 'hex'},
                         {'name': 'fee_msat',
                          'type': 'msat'},
                         {'name': 'out_msat',

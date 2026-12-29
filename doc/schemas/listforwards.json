@@ -161,6 +161,13 @@
               "description": [
                 "Either a legacy onion format or a modern tlv format."
               ]
+            },
+            "asset": {
+              "added": "v26.06",
+              "type": "hex",
+              "description": [
+                "On a Sequentia network, the 32-byte display id of the asset the incoming HTLC arrived in: the amounts are in thousandths of its atoms, and a forward never leaves it. Omitted on other networks, and on historical forwards from before this field was recorded whose asset could not be recovered during database migration."
+              ]
             }
           },
           "allOf": [
@@ -203,7 +210,8 @@
                     "description": [
                       "The amount we sent out the *out_channel*."
                     ]
-                  }
+                  },
+                  "asset": {}
                 }
               },
               "else": {
@@ -222,7 +230,8 @@
                   "resolved_time": {},
                   "failcode": {},
                   "failreason": {},
-                  "out_channel": {}
+                  "out_channel": {},
+                  "asset": {}
                 }
               }
             },
@@ -267,7 +276,8 @@
                     "description": [
                       "The UNIX timestamp when this was resolved."
                     ]
-                  }
+                  },
+                  "asset": {}
                 }
               },
               "else": {
@@ -289,7 +299,8 @@
                   "failcode": {},
                   "failreason": {},
                   "out_msatoshi": {},
-                  "out_msat": {}
+                  "out_msat": {},
+                  "asset": {}
                 }
               }
             },
@@ -337,7 +348,8 @@
                     "description": [
                       "The name of the onion code returned."
                     ]
-                  }
+                  },
+                  "asset": {}
                 }
               },
               "else": {
@@ -359,7 +371,8 @@
                   "fee_msat": {},
                   "out_msatoshi": {},
                   "out_msat": {},
-                  "resolved_time": {}
+                  "resolved_time": {},
+                  "asset": {}
                 }
               }
             }

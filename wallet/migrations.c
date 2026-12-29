@@ -1195,6 +1195,13 @@ static const struct db_migration dbmigrations[] = {
 	 ", PRIMARY KEY (channel_id)"
 	 ");"), NULL,
      SQL("DROP TABLE channel_sym_clock"), NULL},
+    /* Asset-aware forwards: the asset the forwarded HTLC arrived in (33-byte
+     * version+tag).  Existing rows get it from their incoming channel where
+     * that channel is still known; rows whose channel is gone, or on other
+     * chains, stay NULL. */
+    {SQL("ALTER TABLE forwards ADD asset BLOB DEFAULT NULL;"),
+     migrate_fill_forwards_asset,
+     SQL("ALTER TABLE forwards DROP COLUMN asset"), NULL},
 };
 
 const struct db_migration *get_db_migrations(size_t *num)

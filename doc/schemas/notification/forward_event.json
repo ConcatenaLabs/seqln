@@ -104,7 +104,7 @@
       "asset": {
         "type": "hex",
         "description": [
-          "On a Sequentia network, the 32-byte display id of the asset of the incoming channel: the amounts are in thousandths of its atoms, and a forward never leaves it."
+          "On a Sequentia network, the 32-byte display id of the asset the incoming HTLC arrived in: the amounts are in thousandths of its atoms, and a forward never leaves it."
         ]
       }
     }

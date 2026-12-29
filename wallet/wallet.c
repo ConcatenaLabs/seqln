@@ -6107,6 +6107,7 @@ static bool wallet_forwarded_payment_update(struct wallet *w,
 				 ", resolved_time=?"
 				 ", failcode=?"
 				 ", forward_style=?"
+				 ", asset=?"
 				 " WHERE in_htlc_id=? AND in_channel_scid=?"));
 	/* This may not work so don't increment index yet! */
 	db_bind_u64(stmt, w->ld->indexes[WAIT_SUBSYSTEM_FORWARD].i[WAIT_INDEX_UPDATED] + 1);
@@ -6138,6 +6139,12 @@ static bool wallet_forwarded_payment_update(struct wallet *w,
 		db_bind_null(stmt);
 	else
 		db_bind_int(stmt, forward_style_in_db(forward_style));
+
+	if (chainparams->has_anchor_header)
+		db_bind_blob(stmt, htlc_in_asset(in), 33);
+	else
+		db_bind_null(stmt);
+
 	db_bind_u64(stmt, in->key.id);
 	db_bind_short_channel_id(stmt, channel_scid_or_local_alias(in->key.channel));
 	db_exec_prepared_v2(stmt);
@@ -6192,7 +6199,8 @@ void wallet_forwarded_payment_add(struct wallet *w, const struct htlc_in *in,
 				 ", resolved_time"
 				 ", failcode"
 				 ", forward_style"
-				 ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);"));
+				 ", asset"
+				 ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);"));
 	id = forward_index_created(w->ld,
 				   state,
 				   channel_scid_or_local_alias(in->key.channel),
@@ -6250,6 +6258,11 @@ void wallet_forwarded_payment_add(struct wallet *w, const struct htlc_in *in,
 		db_bind_null(stmt);
 	else
 		db_bind_int(stmt, forward_style_in_db(forward_style));
+
+	if (chainparams->has_anchor_header)
+		db_bind_blob(stmt, htlc_in_asset(in), 33);
+	else
+		db_bind_null(stmt);
 
 	db_exec_prepared_v2(take(stmt));
 
@@ -6318,6 +6331,7 @@ struct db_stmt *forwarding_first(struct wallet *w,
 			    ", forward_style "
 			    ", rowid "
 			    ", updated_index "
+			    ", asset "
 			    "FROM forwards "
 			    "WHERE (1 = ? OR state = ?) AND "
 			    "(1 = ? OR in_channel_scid = ?) AND "
@@ -6369,6 +6383,7 @@ struct db_stmt *forwarding_first(struct wallet *w,
 			    ", forward_style "
 			    ", rowid "
 			    ", updated_index "
+			    ", asset "
 			    "FROM forwards "
 			    " WHERE"
 			    "  (1 = ? OR state = ?)"
@@ -6407,6 +6422,7 @@ struct db_stmt *forwarding_first(struct wallet *w,
 			    ", forward_style "
 			    ", rowid "
 			    ", updated_index "
+			    ", asset "
 			    "FROM forwards "
 			    " WHERE"
 			    "  (1 = ? OR state = ?)"
@@ -6516,6 +6532,12 @@ const struct forwarding *forwarding_details(const tal_t *ctx,
 	} else {
 		fwd->forward_style
 			= forward_style_in_db(db_col_int(stmt, "forward_style"));
+	}
+	if (!db_col_is_null(stmt, "asset")) {
+		u8 *a = db_col_arr(fwd, stmt, "asset", u8);
+		fwd->asset = (tal_bytelen(a) == 33) ? a : tal_free(a);
+	} else {
+		fwd->asset = NULL;
 	}
 
 	return fwd;
