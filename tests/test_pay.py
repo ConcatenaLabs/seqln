@@ -5613,8 +5613,11 @@ def test_self_sendpay(node_factory):
         l1.rpc.sendpay([], inv['payment_hash'], label='selfpay', bolt11=inv['bolt11'], payment_secret=inv['payment_secret'], amount_msat='100000sat', partid=1)
 
     # Bad payment_hash.
-    with pytest.raises(RpcError, match="Unknown invoice"):
+    with pytest.raises(RpcError, match="Unknown invoice") as err:
         l1.rpc.sendpay([], '00' * 32, label='selfpay-badimage', bolt11=inv['bolt11'], payment_secret=inv['payment_secret'], amount_msat='100000sat')
+    assert err.value.error['data']['status'] == 'failed'
+    assert err.value.error['data']['completed_at'] is not None
+    assert err.value.error['data']['updated_index'] > 0
 
     # Missing payment_secret
     with pytest.raises(RpcError, match="Attempt to pay .* without secret"):
