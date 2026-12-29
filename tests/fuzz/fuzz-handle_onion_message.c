@@ -71,7 +71,8 @@ void init(int *argc, char ***argv)
 
 void run(const uint8_t *data, size_t size)
 {
-	struct daemon *daemon = NULL;
+	/* Volatile so daemon remains determinate after longjmp (C11 7.13.2.1). */
+	struct daemon *volatile daemon = NULL;
 	struct peer *peer;
 	struct pubkey dummy_key;
 
