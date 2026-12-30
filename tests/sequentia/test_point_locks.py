@@ -373,3 +373,38 @@ def test_point_lock_claimed_on_chain(node_factory, bitcoind, executor):
     assert res['status'] == 'complete'
     assert sha256(bytes.fromhex(res['payment_preimage'])) == dec['payment_hash']
     l2.daemon.wait_for_log('gave us scalar')
+
+
+def test_point_lock_mixed_route_listpays_pending(node_factory, bitcoind, executor):
+    """`listpays` reports a point-locked payment `pending` while `pay` is
+    between its failed point-locked attempt (keyed on point_hash0) and its
+    hash-locked fallback."""
+    plugin = os.path.join(os.path.dirname(os.path.dirname(__file__)),
+                          'plugins', 'hold_pay_retry.py')
+    gold = gold_market(bitcoind)
+    l1, l2, l3 = node_factory.get_nodes(3, opts=[{**POINT, 'plugin': plugin,
+                                                  'xpay-handle-pay': False},
+                                                 POINT,
+                                                 POINT])
+    tc.fund_node(bitcoind, l1, gold, 10 * PAR)
+    tc.fund_node(bitcoind, l2, gold, 10 * PAR)
+    connect_channel(bitcoind, l1, l2, gold, 2 * PAR)
+    connect_channel(bitcoind, l2, l3, gold, 2 * PAR, channel_type=OLDER)
+    announce(bitcoind, [l1, l2, l3], 2)
+    inv = l3.rpc.call('invoice', {'amount_msat': 500_000_000, 'label': 'mixp',
+                                  'description': 'mixed pending', 'asset': gold})
+    dec = l1.rpc.decode(inv['bolt11'])
+    l1.rpc.call('hold_method', {'method': 'createonion', 'skip': 1})
+    fut = executor.submit(l1.rpc.pay, inv['bolt11'])
+    wait_for(lambda: l1.rpc.call('retry_held')['held'])
+    attempts = sendpays(l1)
+    assert len(attempts) == 1
+    assert attempts[0]['payment_hash'] != dec['payment_hash']
+    assert attempts[0]['status'] == 'failed'
+    assert [p['status'] for p in l1.rpc.listpays()['pays']] == ['pending']
+
+    l1.rpc.call('release_retry')
+    res = fut.result(TIMEOUT)
+    assert res['status'] == 'complete'
+    assert sha256(bytes.fromhex(res['payment_preimage'])) == dec['payment_hash']
+    assert [p['status'] for p in l1.rpc.listpays()['pays']] == ['failed', 'complete']
