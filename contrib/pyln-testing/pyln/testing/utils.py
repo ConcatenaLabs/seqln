@@ -896,7 +896,7 @@ class SequentiaD(BitcoinD):
             hashes += self.parent.rpc.generatetoaddress(1, self.parent.rpc.getnewaddress())
         return hashes
 
-    def _produce(self, members):
+    def _produce(self, members, before_attempt=None):
         """Produce one block with some staker as leader and `members` (count)
         of the others countersigning.  The VRF decides which staker may lead a
         slot, so try each until one is eligible."""
@@ -904,6 +904,8 @@ class SequentiaD(BitcoinD):
         while True:
             for i, (wif, _) in enumerate(self.STAKERS):
                 others = [w for j, (w, _) in enumerate(self.STAKERS) if j != i]
+                if before_attempt is not None:
+                    before_attempt()
                 try:
                     return self.rpc.generateposblock(wif, others[:members])['hash']
                 except JSONRPCError as e:
@@ -938,15 +940,31 @@ class SequentiaD(BitcoinD):
                 if feerate >= needfeerate:
                     return self.generate_block(1, advance_parent=advance_parent)
                 print(f"Feerate {feerate} for {txid} below {needfeerate}")
-            # generateposblock takes no transaction list: hold every
-            # transaction back by its priority for this one block.
+            # generateposblock takes no transaction list. Once we choose
+            # an empty block, also hold arrivals during parent mining and
+            # while waiting for an eligible leader.
             hold = 10**8
-            for txid in mempool:
-                self.rpc.prioritisetransaction(txid, None, -hold)
+            held = set()
+
+            def hold_back(txids):
+                for txid in txids:
+                    if txid not in held:
+                        self.rpc.prioritisetransaction(txid, None, -hold)
+                        held.add(txid)
+
             try:
-                return self.generate_block(1, advance_parent=advance_parent)
+                hold_back(mempool)
+                if advance_parent:
+                    self.mine_parent(1)
+                block = self._produce(len(self.STAKERS) - 1,
+                                      before_attempt=lambda: hold_back(self.rpc.getrawmempool()))
+                # A transaction can still arrive during the final RPC.
+                unexpected = self.rpc.getblock(block)['tx'][1:]
+                if unexpected:
+                    raise RuntimeError(f"Expected empty block {block}, mined transactions {unexpected}")
+                return [block]
             finally:
-                for txid in mempool:
+                for txid in held:
                     self.rpc.prioritisetransaction(txid, None, hold)
 
         hashes = []
