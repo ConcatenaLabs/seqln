@@ -500,9 +500,16 @@ default `seqln-signer-channels` in the working directory), `SEQLN_SIGNER_CONNECT
 `--connect`), and `SEQLN_SIGNER_NETWORK=bitcoin|elements`, which selects the sighash family when one
 binary serves both a Bitcoin and a Sequentia node (unset: sniffed from the request's witness UTXO,
 defaulting to Elements; `src/wire.rs`). On the proxy side: `SEQLN_SIGNER_HS_TIMEOUT_MS` (Noise
-handshake timeout, `hsmd/signer_noise.c`), `SEQLN_SIGNER_OP_TIMEOUT_MS` (per-request timeout,
-default 120000) and `SEQLN_SIGNER_TCP_{USER_TIMEOUT_MS,KEEPIDLE_S,KEEPINTVL_S,KEEPCNT}` (TCP
+handshake timeout, `hsmd/signer_noise.c`) and
+`SEQLN_SIGNER_TCP_{USER_TIMEOUT_MS,KEEPIDLE_S,KEEPINTVL_S,KEEPCNT}` (TCP
 keepalive; `hsmd/hsmd_proxy.c`). `SEQLN_HSM_SECRET` is read only by the conformance harness.
+
+In LISTEN mode, `SEQLN_SIGNER_OP_TIMEOUT_MS` sets the timeout for each request and each
+priming replay. The default is 120000 ms. The proxy raises positive values below 5000 ms
+to 5000 ms and falls back to the default for invalid values. After a live request times out,
+the proxy drops the device and doubles the timeout for that request on reconnect, up to
+120000 ms. Longer configured timeouts stay unchanged. A reply resets the timeout. Keep the
+default for WASM devices whose first commitment can take more than 10 seconds.
 
 ## Browser / WASM
 
