@@ -221,11 +221,11 @@ have_function_sections()
 {
     # This gets removed automatically on exit!
     TMPCFILE=$CONFIG_VAR_FILE.$$.c
-    TMPOBJFILE=$CONFIG_VAR_FILE.$$.o
+    TMPEXEFILE=$CONFIG_VAR_FILE.$$.exe
     
-    echo "int foo(void); int foo(void) { return 0; }" > $TMPCFILE
+    echo "int main(void) { return 0; }" > $TMPCFILE
     # We *want* this to fail if we get a warning, hence use -Werror.
-    $1 $2 -Werror -ffunction-sections -Wl,--gc-sections -c $TMPCFILE -o $TMPOBJFILE
+    $1 $2 -Werror -ffunction-sections -Wl,--gc-sections $TMPCFILE -o $TMPEXEFILE
 }
 
 usage()
