@@ -242,7 +242,8 @@ int main(int argc, char *argv[])
 {
 	u8 secret[64];
 	u8 *init_reply;
-	struct hsmd_client *client;
+	struct hsmd_client *client, *peer;
+	struct node_id peer_id = { 0 };
 	struct privkey priv;
 	struct pubkey pub, dest_pub;
 	u8 *p2tr_btc_tweak, *p2tr_elem_tweak, *p2wpkh_spk, *dest_spk;
@@ -260,7 +261,9 @@ int main(int argc, char *argv[])
 	tal_free_if_taken(init_reply);
 
 	client = hsmd_client_new_main(tmpctx, HSM_PERM_MASTER, NULL);
-	client->chainparams = chainparams;
+	assert(client->chainparams == chainparams);
+	peer = hsmd_client_new_peer(tmpctx, HSM_PERM_ECDH, 1, &peer_id, NULL);
+	assert(peer->chainparams == chainparams);
 
 	bip86_key(&priv, &pub, keyidx);
 	bip86_key(&priv, &dest_pub, keyidx + 1);
