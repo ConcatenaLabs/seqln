@@ -1856,9 +1856,6 @@ def test_pay_retry(node_factory, bitcoind, executor, chainparams):
         l1.dev_pay(inv, dev_use_shadow=False)
 
 
-@pytest.mark.xfail(TEST_NETWORK in SEQUENTIA_NETWORKS, strict=False,
-                   reason="ConcatenaLabs/seqln#152: listpays can show failed while pay retries"
-                   " (when the poll falls between two parts)")
 def test_pay_avoid_low_fee_chan(node_factory, bitcoind, executor, chainparams):
     """Make sure we're able to route around a low fee depleted channel """
 
@@ -5288,6 +5285,47 @@ def test_listpays_finished_xpay(node_factory, bitcoind):
     wait_for(lambda: [c['active'] for c in l1.rpc.listchannels(scid)['channels']] == [True, True])
     l1.rpc.xpay(inv, amount_msat='10000msat')
     assert [p['status'] for p in l1.rpc.listpays()['pays']] == ['failed', 'failed', 'complete']
+
+
+def test_listpays_pay_retrying(node_factory, executor):
+    """`listpays` reports a payment `pending` while the `pay` plugin is between
+    a failed part and its next attempt, and `failed` once `pay` gives up, or
+    is gone."""
+    plugin = os.path.join(os.getcwd(), 'tests/plugins/hold_pay_retry.py')
+    l1, l2, l3 = node_factory.line_graph(3, wait_for_announce=True,
+                                         opts=[{'plugin': plugin,
+                                                'xpay-handle-pay': False},
+                                               {'may_reconnect': True},
+                                               {'may_reconnect': True}])
+    inv = l3.rpc.invoice('any', 'lbl', 'desc')['bolt11']
+    l3.stop()
+
+    def statuses():
+        # No part is in flight: only pay knows it has not finished.
+        assert all(p['status'] == 'failed' for p in l1.rpc.listsendpays()['payments'])
+        return [p['status'] for p in l1.rpc.listpays(inv)['pays']]
+
+    fut = executor.submit(l1.rpc.pay, inv, 10000)
+    wait_for(lambda: l1.rpc.call('retry_held')['held'])
+    assert statuses() == ['pending']
+
+    # It has no other route, so this is the end of it.
+    l1.rpc.call('release_retry')
+    with pytest.raises(RpcError, match=r'Ran out of routes to try'):
+        fut.result(TIMEOUT)
+    assert statuses() == ['failed']
+
+    # A new attempt does not revive the old one.  (Pay less this time: pay
+    # remembers that the channel could not take the first amount).
+    fut = executor.submit(l1.rpc.pay, inv, 5000)
+    wait_for(lambda: l1.rpc.call('retry_held')['held'])
+    assert statuses() == ['failed', 'pending']
+
+    # With the pay plugin gone, nothing will retry it.
+    l1.rpc.plugin_stop('pay')
+    with pytest.raises(RpcError, match=r'Plugin terminated before replying'):
+        fut.result(TIMEOUT)
+    assert statuses() == ['failed', 'failed']
 
 
 def test_sendpay_grouping(node_factory, bitcoind):

@@ -237,6 +237,48 @@ static struct command_result *json_paystatus(struct command *cmd,
 	return command_finished(cmd, ret);
 }
 
+/* listpays lives in the xpay plugin, and sees only the parts lightningd
+ * recorded: between a failed part and the next one, it can't tell that we are
+ * still trying.  So it asks us. */
+static struct command_result *json_pay_ongoing(struct command *cmd,
+					       const char *buf,
+					       const jsmntok_t *params)
+{
+	struct json_stream *ret;
+	const struct payment *p;
+
+	if (!param(cmd, buf, params, NULL))
+		return command_param_failed();
+
+	ret = jsonrpc_stream_success(cmd);
+	json_array_start(ret, "ongoing");
+	list_for_each(&payments, p, list) {
+		/* The callbacks are set once we start a payment of our own:
+		 * without them, this is still being set up, or is waiting on
+		 * a payment already pending, and attempts nothing itself. */
+		if (p->finished || !p->on_payment_success)
+			continue;
+		json_object_start(ret, NULL);
+		json_add_sha256(ret, "payment_hash", p->payment_hash);
+		json_add_u64(ret, "groupid", p->groupid);
+		json_object_end(ret);
+		/* Point-locked attempts are keyed in lightningd under
+		 * point_hash0, which remains set after falling back to the
+		 * invoice hash.  Emit it too so listpays stays pending across
+		 * both point-locked retries and the fallback gap. */
+		if (p->point_lock_chans && tal_count(p->point_lock_chans)
+		    && !sha256_eq(&p->point_hash0, p->payment_hash)) {
+			json_object_start(ret, NULL);
+			json_add_sha256(ret, "payment_hash", &p->point_hash0);
+			json_add_u64(ret, "groupid", p->groupid);
+			json_object_end(ret);
+		}
+	}
+	json_array_end(ret);
+
+	return command_finished(cmd, ret);
+}
+
 static void memleak_mark_payments(struct plugin *p, struct htable *memtable)
 {
 	memleak_scan_list_head(memtable, &payments);
@@ -1274,6 +1316,11 @@ static const struct plugin_command commands[] = {
 	{
 		"pay",
 		json_pay
+	},
+	{
+		/* Internal: for listpays */
+		"pay-ongoing",
+		json_pay_ongoing
 	},
 };
 

@@ -1,5 +1,4 @@
 #include "config.h"
-#include <ccan/cast/cast.h>
 #include <ccan/crypto/siphash24/siphash24.h>
 #include <ccan/htable/htable_type.h>
 #include <common/amount.h>
@@ -96,6 +95,37 @@ static bool pay_mpp_eq(const struct pay_mpp *pm, const struct pay_sort_key *key)
 HTABLE_DEFINE_NODUPS_TYPE(struct pay_mpp, pay_mpp_key, pay_mpp_hash, pay_mpp_eq,
 			  pay_map);
 
+/* A payment which the pay plugin has not given up on */
+struct ongoing_pay {
+	struct sha256 payment_hash;
+	u64 groupid;
+};
+
+/* What we need to remember while we gather the answer */
+struct listpays_info {
+	/* Parameters for listsendpays (all but liststart can be NULL) */
+	const char *invstring;
+	const struct sha256 *payment_hash;
+	const char *status_str;
+	const char *listindex;
+	u64 liststart;
+	const u32 *listlimit;
+
+	/* What the pay plugin is still attempting. */
+	struct ongoing_pay *ongoing;
+};
+
+static bool pay_ongoing(const struct listpays_info *info,
+			const struct pay_mpp *pm)
+{
+	for (size_t i = 0; i < tal_count(info->ongoing); i++) {
+		if (sha256_eq(&info->ongoing[i].payment_hash, pm->payment_hash)
+		    && info->ongoing[i].groupid == pm->sortkey.groupid)
+			return true;
+	}
+	return false;
+}
+
 static void add_amount_sent(struct plugin *p,
 			    const char *invstring,
 			    struct pay_mpp *mpp,
@@ -145,6 +175,7 @@ static void add_amount_sent(struct plugin *p,
 static void add_new_entry(struct plugin *plugin,
 			  struct json_stream *ret,
 			  const char *buf,
+			  const struct listpays_info *info,
 			  const struct pay_mpp *pm)
 {
 	json_object_start(ret, NULL);
@@ -160,7 +191,8 @@ static void add_new_entry(struct plugin *plugin,
 	if (pm->state & PAYMENT_COMPLETE)
 		json_add_string(ret, "status", "complete");
 	else if (pm->state & PAYMENT_PENDING ||
-		 attempt_ongoing(plugin, pm->payment_hash, pm->sortkey.groupid))
+		 attempt_ongoing(plugin, pm->payment_hash, pm->sortkey.groupid) ||
+		 pay_ongoing(info, pm))
 		json_add_string(ret, "status", "pending");
 	else
 		json_add_string(ret, "status", "failed");
@@ -197,7 +229,7 @@ static struct command_result *listsendpays_done(struct command *cmd,
 						const char *method,
 						const char *buf,
 						const jsmntok_t *result,
-						char *invstring)
+						struct listpays_info *info)
 {
 	size_t i;
 	const jsmntok_t *t, *arr;
@@ -217,7 +249,7 @@ static struct command_result *listsendpays_done(struct command *cmd,
 	json_for_each_arr(i, t, arr) {
 		const jsmntok_t *status, *invstrtok, *hashtok, *createdtok,
 		    *completedtok, *grouptok, *created_indextok, *updated_indextok;
-		const char *invstr = invstring;
+		const char *invstr = info->invstring;
 		struct sha256 payment_hash;
 		u32 created_at;
 		u64 completed_at;
@@ -330,10 +362,82 @@ static struct command_result *listsendpays_done(struct command *cmd,
 	for (i = 0; i < tal_count(order); i++) {
 		pm = pay_map_get(pay_map, &order[i]);
 		assert(pm != NULL);
-		add_new_entry(cmd->plugin, ret, buf, pm);
+		add_new_entry(cmd->plugin, ret, buf, info, pm);
 	}
 	json_array_end(ret);
 	return command_finished(cmd, ret);
+}
+
+static struct command_result *start_listsendpays(struct command *cmd,
+						 struct listpays_info *info)
+{
+	struct out_req *req;
+
+	req = jsonrpc_request_start(cmd, "listsendpays",
+				    listsendpays_done, forward_error,
+				    info);
+	if (info->invstring)
+		json_add_string(req->js, "bolt11", info->invstring);
+
+	if (info->payment_hash)
+		json_add_sha256(req->js, "payment_hash", info->payment_hash);
+
+	if (info->status_str)
+		json_add_string(req->js, "status", info->status_str);
+
+	if (info->listindex) {
+		json_add_string(req->js, "index", info->listindex);
+		json_add_u64(req->js, "start", info->liststart);
+		if (info->listlimit)
+			json_add_u32(req->js, "limit", *info->listlimit);
+	}
+	return send_outreq(req);
+}
+
+static struct command_result *pay_ongoing_done(struct command *cmd,
+					       const char *method,
+					       const char *buf,
+					       const jsmntok_t *result,
+					       struct listpays_info *info)
+{
+	size_t i;
+	const jsmntok_t *t, *arr = json_get_member(buf, result, "ongoing");
+
+	if (!arr || arr->type != JSMN_ARRAY) {
+		plugin_log(cmd->plugin, LOG_UNUSUAL,
+			   "Bad pay-ongoing '%.*s': missing ongoing array",
+			   json_tok_full_len(result),
+			   json_tok_full(buf, result));
+		return start_listsendpays(cmd, info);
+	}
+
+	json_for_each_arr(i, t, arr) {
+		struct ongoing_pay o;
+		const char *err;
+
+		err = json_scan(tmpctx, buf, t, "{payment_hash:%,groupid:%}",
+				JSON_SCAN(json_to_sha256, &o.payment_hash),
+				JSON_SCAN(json_to_u64, &o.groupid));
+		if (err) {
+			plugin_log(cmd->plugin, LOG_UNUSUAL,
+				   "Bad pay-ongoing '%.*s': %s",
+				   json_tok_full_len(result),
+				   json_tok_full(buf, result), err);
+			break;
+		}
+		tal_arr_expand(&info->ongoing, o);
+	}
+	return start_listsendpays(cmd, info);
+}
+
+/* The pay plugin is disabled, stopped or died: it's not attempting anything. */
+static struct command_result *pay_ongoing_failed(struct command *cmd,
+						 const char *method,
+						 const char *buf,
+						 const jsmntok_t *result,
+						 struct listpays_info *info)
+{
+	return start_listsendpays(cmd, info);
 }
 
 struct command_result *json_listpays(struct command *cmd,
@@ -342,7 +446,7 @@ struct command_result *json_listpays(struct command *cmd,
 {
 	const char *invstring, *status_str;
 	struct sha256 *payment_hash;
-	struct out_req *req;
+	struct listpays_info *info;
 	const char *listindex;
 	u64 *liststart;
 	u32 *listlimit;
@@ -368,24 +472,19 @@ struct command_result *json_listpays(struct command *cmd,
 				    "Can only specify {limit} with {index}");
 	}
 
-	req = jsonrpc_request_start(cmd, "listsendpays",
-				    listsendpays_done, forward_error,
-				    cast_const(char *, invstring));
-	if (invstring)
-		json_add_string(req->js, "bolt11", invstring);
+	info = tal(cmd, struct listpays_info);
+	info->invstring = invstring;
+	info->payment_hash = payment_hash;
+	info->status_str = status_str;
+	info->listindex = listindex;
+	info->liststart = *liststart;
+	info->listlimit = listlimit;
+	info->ongoing = tal_arr(info, struct ongoing_pay, 0);
 
-	if (payment_hash)
-		json_add_sha256(req->js, "payment_hash", payment_hash);
-
-	if (status_str)
-		json_add_string(req->js, "status", status_str);
-
-	if (listindex){
-		json_add_string(req->js, "index", listindex);
-		if (liststart)
-			json_add_u64(req->js, "start", *liststart);
-		if (listlimit)
-			json_add_u32(req->js, "limit", *listlimit);
-	}
-	return send_outreq(req);
+	/* Ask this *before* listsendpays: the other way around, a retry could
+	 * succeed in between, and we'd call that payment failed. */
+	return send_outreq(jsonrpc_request_start(cmd, "pay-ongoing",
+						 pay_ongoing_done,
+						 pay_ongoing_failed,
+						 info));
 }
