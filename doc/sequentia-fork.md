@@ -248,9 +248,9 @@ policy asset by default). File-level map of the threading:
   UTXOs of any issued asset (the output a peer's commitment pays this node, which onchaind hands
   to the wallet, in the channel's asset), selects coins per-asset, funds single-asset
   transactions (change and fee in the funding asset, fee sized per section 4), and `listfunds`
-  shows an `asset` field on issued-asset UTXOs (amounts are that asset's atoms). The per-asset
-  selection, including the fee-bump coins of anchor spends and HTLC transactions, applies on
-  Sequentia networks only; a Bitcoin node selects from all its UTXOs, as upstream does.
+  shows `asset` on every Sequentia UTXO, including policy-asset UTXOs (amounts are that
+  asset's atoms). Only Sequentia selects coins per asset. A Bitcoin node selects from all
+  its UTXOs, as upstream does.
 - `fundpsbt`, `utxopsbt`, `addpsbtoutput`, `txprepare` and `withdraw` (`wallet/reservation.c`,
   `plugins/txprepare.c`) take the `asset` being moved (32-byte display-hex id) and pay the fee in
   it, at the node's rate for it. Without it they move the asset of their inputs: `utxopsbt`
@@ -259,9 +259,10 @@ policy asset by default). File-level map of the threading:
   output recorded without an asset its channel's.
 - `plugins/spender/fundchannel.c`, `plugins/spender/multifundchannel.{c,h}`: the `asset` parameter
   (32-byte display-hex id); all channels in one funding tx must share one asset.
-- `onchaind/onchaind.c` + `onchaind/onchaind_wire.csv`, `lightningd/onchain_control.c`,
-  `lightningd/anchorspend.c`: force-close resolution and anchor CPFP in the channel asset
-  (single-asset CPFP; no privileged coin is assumed for fee-bumping).
+- `onchaind/onchaind.c` + `onchaind/onchaind_wire.csv`, `lightningd/onchain_control.c`:
+  force-close resolution uses the channel asset. Sequentia channels use `static_remotekey`
+  without anchors (`lightningd/options.c`). Anchor CPFP (`lightningd/anchorspend.c`) and
+  fee-bumping of zero-fee HTLC transactions apply only on Bitcoin.
 
 ## 5b. Taproot-covenant channels (`option_seq_taproot_covenant`)
 
@@ -1193,8 +1194,8 @@ a user device while a host runs the node:
   peer closes it (the cutover closes them from the hubs). The device reports these channels to the
   wallet (`predatingChannels`).
 - A keyless node's device signs a spend of the node's wallet (a withdrawal, a channel funding,
-  an anchor fee bump, and what a channel close paid it) only when every output but the fee pays
-  one of its own wallet scripts or is the funding output of a channel this side is opening, with
+  an anchor fee bump on Bitcoin, and what a channel close paid it) only when every output but the fee
+  pays one of its own wallet scripts or is the funding output of a channel this side is opening, with
   the fee, and anything the channel's first commitment gives the peer, within its payment limit
   for the asset (the signer README, "Withdrawals"). A spend to any other address waits for a way
   to approve an address on the device. A withdrawal it declines comes back unsigned, so the node

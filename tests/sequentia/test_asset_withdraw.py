@@ -51,7 +51,8 @@ def close_output(bitcoind, node_factory):
     l2.start()
     wait_for(lambda: any(o['txid'] == commitment for o in l2.rpc.listfunds()['outputs']))
     out = only_one([o for o in l2.rpc.listfunds()['outputs'] if o['txid'] == commitment])
-    # The peer's commitment pays after one block (CSV 1) on an anchor channel.
+    # Give the commitment another confirmation. On this static_remotekey
+    # channel without anchors, l2's to_remote output has no CSV delay.
     bitcoind.generate_block(1)
     sync_blockheight(bitcoind, [l2])
     return asset, l1, l2, commitment, out
