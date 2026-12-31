@@ -10,6 +10,7 @@ two lanes is one update, applied whole or not at all.
 Run with TEST_NETWORK=sequentia-regtest (README.md, "Testing").
 """
 from fixtures import *  # noqa: F401,F403
+from mempool import spender_of
 from pyln.client import RpcError
 from utils import TEST_NETWORK, only_one, wait_for
 
@@ -345,15 +346,21 @@ def test_lanes_keyless_watcher(node_factory, bitcoind, directory):
                          for o in l2.rpc.listfunds()['outputs']))
 
 
-def mempool_spender(bitcoind, txid, n):
-    """The transaction the mempool holds spending txid:n, and the input
-    that spends it; None if there is none."""
-    for t in bitcoind.rpc.getrawmempool():
-        d = bitcoind.rpc.getrawtransaction(t, 1)
-        for i, vin in enumerate(d['vin']):
-            if vin.get('txid') == txid and vin.get('vout') == n:
-                return d, i
-    return None
+def wait_lane_spenders(bitcoind, outpoints):
+    """Wait for both lanes to be spent in the same mempool snapshot."""
+    spent = {}
+
+    def found():
+        txids = bitcoind.rpc.getrawmempool()
+        for asset, (txid, n) in outpoints.items():
+            tx, i = spender_of(bitcoind, txid, n, txids)
+            if tx is None:
+                return False
+            spent[asset] = (tx, i)
+        return True
+
+    wait_for(found)
+    return spent
 
 
 def strand_lane(node_factory, bitcoind, executor, opts=None):
@@ -381,18 +388,13 @@ def strand_lane(node_factory, bitcoind, executor, opts=None):
     l1.stop()
 
     l2.rpc.dev_fail(l1.info['id'])
-    wait_for(lambda: mempool_spender(bitcoind, ftxid, gold_n)
-             and mempool_spender(bitcoind, ftxid, silv_n))
-    ko = {}
-    for asset, n in ((gold, gold_n), (silv, silv_n)):
-        d, i = mempool_spender(bitcoind, ftxid, n)
-        ko[asset] = (d['txid'], i)
+    kickoffs = wait_lane_spenders(bitcoind, {gold: (ftxid, gold_n), silv: (ftxid, silv_n)})
+    ko = {asset: (tx['txid'], i) for asset, (tx, i) in kickoffs.items()}
     bitcoind.generate_block(1)
     for asset in ko:
         assert bitcoind.rpc.gettxout(*ko[asset], False) is not None
 
-    wait_for(lambda: all(mempool_spender(bitcoind, *ko[a]) for a in ko))
-    upd = {a: mempool_spender(bitcoind, *ko[a]) for a in ko}
+    upd = wait_lane_spenders(bitcoind, ko)
     state = update_n(*upd[gold])
     assert update_n(*upd[silv]) == state
     l2.stop()

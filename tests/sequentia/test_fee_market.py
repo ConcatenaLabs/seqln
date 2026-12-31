@@ -11,6 +11,7 @@ with TEST_NETWORK=sequentia-regtest (README.md, "Testing").
 """
 from decimal import Decimal
 from fixtures import *  # noqa: F401,F403
+from mempool import wait_mempool_spender
 from pyln.client import RpcError
 from utils import TEST_NETWORK, only_one, sync_blockheight, wait_for
 
@@ -135,14 +136,7 @@ def test_dear_asset_sweep_fee(node_factory, bitcoind):
     bitcoind.generate_block(delay - 1, advance_parent=False)
     sync_blockheight(bitcoind, [l1])
 
-    def spender():
-        for txid in bitcoind.rpc.getrawmempool():
-            d = bitcoind.rpc.getrawtransaction(txid, True)
-            if any(v.get('txid') == commit_txid for v in d['vin']):
-                return d
-        return None
-    wait_for(lambda: spender() is not None)
-    relayed = spender()
+    relayed = wait_mempool_spender(bitcoind, commit_txid)
     asset, atoms, vsize, weight = fee_of(bitcoind, relayed['hex'])
     print("sweep in the mempool after {} blocks: fee {} atoms, vsize {}"
           .format(delay - 1, atoms, vsize))

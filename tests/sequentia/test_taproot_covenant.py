@@ -11,6 +11,7 @@ Run with TEST_NETWORK=sequentia-regtest (README.md, "Testing").
 """
 from decimal import Decimal
 from fixtures import *  # noqa: F401,F403
+from mempool import spender_of
 from pyln.client import RpcError
 from pyln.testing.utils import TIMEOUT
 from utils import TEST_NETWORK, only_one, sync_blockheight, wait_for
@@ -148,22 +149,17 @@ def asset_of(bitcoind, vout):
     return vout.get('asset')
 
 
-def spender_of(bitcoind, txid, n, txids):
-    for t in txids:
-        d = bitcoind.rpc.getrawtransaction(t, 1)
-        for i, vin in enumerate(d['vin']):
-            if vin.get('txid') == txid and vin.get('vout') == n:
-                return d, i
-    return None, None
-
-
-def recent_txids(bitcoind, blocks=30):
-    """The mempool, then the last `blocks` blocks' transactions."""
-    txids = list(bitcoind.rpc.getrawmempool())
+def recent_spender(bitcoind, txid, n, blocks=30, *, confirmed=False):
+    """Check the mempool unless a confirmed spend is required, then recent blocks."""
+    if not confirmed:
+        d, i = spender_of(bitcoind, txid, n, bitcoind.rpc.getrawmempool())
+        if d:
+            return d, i
+    txids = []
     h = bitcoind.rpc.getblockcount()
     for height in range(max(0, h - blocks), h + 1):
         txids += bitcoind.rpc.getblock(bitcoind.rpc.getblockhash(height))['tx'][1:]
-    return txids
+    return spender_of(bitcoind, txid, n, txids, confirmed=True)
 
 
 def wait_spender(bitcoind, txid, n):
@@ -171,7 +167,7 @@ def wait_spender(bitcoind, txid, n):
     found = []
 
     def f():
-        d, i = spender_of(bitcoind, txid, n, recent_txids(bitcoind))
+        d, i = recent_spender(bitcoind, txid, n)
         if d:
             found.append((d, i))
         return bool(d)
@@ -189,11 +185,7 @@ def confirmed_spender(bitcoind, txid, n):
     """The transaction spending txid:n that a block holds, mining until one
     does: lightningd may have replaced the one first seen in the mempool."""
     for _ in range(10):
-        h = bitcoind.rpc.getblockcount()
-        txids = []
-        for height in range(max(0, h - 30), h + 1):
-            txids += bitcoind.rpc.getblock(bitcoind.rpc.getblockhash(height))['tx'][1:]
-        d, i = spender_of(bitcoind, txid, n, txids)
+        d, i = recent_spender(bitcoind, txid, n, confirmed=True)
         if d:
             return d, i
         bitcoind.generate_block(1)
@@ -288,7 +280,7 @@ def wait_spender_after(bitcoind, txid, n, blocks):
     """The spend of txid:n, in the mempool or a block, mining up to `blocks`
     more blocks (plus a margin) for it to appear."""
     for _ in range(blocks + 5):
-        d, i = spender_of(bitcoind, txid, n, recent_txids(bitcoind, blocks + 40))
+        d, i = recent_spender(bitcoind, txid, n, blocks + 40)
         if d:
             return d, i
         bitcoind.generate_block(1)
@@ -356,7 +348,8 @@ def test_tcov_revoked_commitment_punished(node_factory, bitcoind, executor):
     victim_addrs = set(a.get('bech32') for a in l2.rpc.call('listaddresses')['addresses'])
     for n in targets:
         pen, i = spender_of(bitcoind, revoked['txid'], n,
-                            bitcoind.rpc.getblock(bitcoind.rpc.getbestblockhash())['tx'])
+                            bitcoind.rpc.getblock(bitcoind.rpc.getbestblockhash())['tx'],
+                            confirmed=True)
         assert pen is not None
         assert pen['vout'][0]['scriptPubKey']['address'] in victim_addrs
 
@@ -371,7 +364,7 @@ def test_tcov_tower_punishes_revoked_commitment(node_factory, bitcoind, executor
     by their REVOKE leaf, whose witness is the revoked per-commitment secret,
     into the victim's static payment script, paying the fee from a SILV
     coin.  Back online, the victim's wallet holds both."""
-    from test_watchtower import (Speculad, fee_wallet, sqlite_backup,
+    from test_watchtower import (Speculad, fee_wallet, punished, sqlite_backup,
                                  sqlite_restore, channel)
     victim = {'watchtower-store': 'on', 'may_reconnect': True}
     cheater = {'may_fail': True, 'may_reconnect': True, 'broken_log': '.*',
@@ -434,24 +427,11 @@ def test_tcov_tower_punishes_revoked_commitment(node_factory, bitcoind, executor
     wallet = fee_wallet(bitcoind, silv)
     tower = Speculad(l2, bitcoind, wallet, directory)
 
-    def punished(txids):
-        found = {}
-        for t in txids:
-            try:
-                dec = bitcoind.rpc.getrawtransaction(t, True)
-            except Exception:
-                continue
-            for i, vin in enumerate(dec.get('vin', [])):
-                key = (vin.get('txid'), vin.get('vout'))
-                if key in targets:
-                    found[key] = (dec, i)
-        return found
-
     tower.start()
     try:
         deadline = time.time() + TIMEOUT
         while True:
-            pending = punished(bitcoind.rpc.getrawmempool())
+            pending = punished(bitcoind, bitcoind.rpc.getrawmempool(), targets)
             if set(targets) <= set(pending) or time.time() > deadline:
                 break
             time.sleep(1)
@@ -461,7 +441,7 @@ def test_tcov_tower_punishes_revoked_commitment(node_factory, bitcoind, executor
     finally:
         tower.stop()
 
-    mined = punished(bitcoind.rpc.getblock(block)['tx'])
+    mined = punished(bitcoind, bitcoind.rpc.getblock(block)['tx'], targets, confirmed=True)
     assert set(mined) == set(targets), (mined.keys(), targets)
     for key, (j, i) in mined.items():
         sweep = j['vout'][i]

@@ -25,6 +25,7 @@ SEQLN_DEVICE=wasm serves the node from the browser build (see
 test_keyless_close.py).
 """
 from fixtures import *  # noqa: F401,F403
+from mempool import spender_of, wait_mempool_spender
 from pyln.client import RpcError
 from pyln.testing.utils import JSONRPCError
 from utils import TEST_NETWORK, only_one, sync_blockheight, wait_for
@@ -76,17 +77,6 @@ def spend(node, addr, asset, feerate):
     except RpcError:
         node.rpc.unreserveinputs(psbt)
         raise
-
-
-def spender_of(bitcoind, txid):
-    """The mempool transaction spending an output of `txid`, once there."""
-    def find():
-        for t in bitcoind.rpc.getrawmempool():
-            if any(i.get('txid') == txid for i in bitcoind.rpc.getrawtransaction(t, True)['vin']):
-                return t
-        return None
-    wait_for(lambda: find() is not None)
-    return find()
 
 
 def own_address(node):
@@ -193,7 +183,7 @@ def test_peers_commitment_output(node_factory, bitcoind, directory):
         scid = ks.open_paid_channel(bitcoind, l2, l1, asset)
         funding = ks.chan(l2, scid)['funding_txid']
         l2.rpc.dev_fail(l1.info['id'])
-        theirs = spender_of(bitcoind, funding)
+        theirs = wait_mempool_spender(bitcoind, funding)['txid']
         bitcoind.generate_block(1, wait_for_mempool=theirs)
         wait_for(lambda: ks.chan(l1, scid)['state'] == 'ONCHAIN')
         out = ks.holds(bitcoind, l1, theirs, asset)
@@ -235,15 +225,6 @@ def test_mutual_close_output(node_factory, bitcoind, directory):
         if kc.answers(l1, timeout=2):
             l1.stop()
         device.stop()
-
-
-def sweep_of(bitcoind, node, commitment):
-    """The transaction in the mempool spending `commitment`'s to_local."""
-    for txid in bitcoind.rpc.getrawmempool():
-        tx = bitcoind.rpc.getrawtransaction(txid, True)
-        if any(i['txid'] == commitment for i in tx['vin']):
-            return txid, tx
-    return None
 
 
 def sweep_taken_in_block(bitcoind, sweep_txid):
@@ -329,7 +310,7 @@ def test_own_commitment_after_delay(node_factory, bitcoind, directory):
         wait_for(lambda: not kc.answers(l1, timeout=2))
         l1.daemon.proc.wait()
         assert l1.daemon.is_in_log('EOF reading from HSM after WIRE_HSMD_SIGN_ANY_DELAYED_PAYMENT_TO_US')
-        assert sweep_of(bitcoind, l1, commitment) is None
+        assert spender_of(bitcoind, commitment, None, bitcoind.rpc.getrawmempool())[0] is None
 
         device.env['SEQLN_SIGNER_PAY_LIMIT'] = str(10**7)
         ks.restart_device(device)
@@ -338,8 +319,8 @@ def test_own_commitment_after_delay(node_factory, bitcoind, directory):
 
         bitcoind.generate_block(DELAY - 1)
         sync_blockheight(bitcoind, [l1])
-        wait_for(lambda: sweep_of(bitcoind, l1, commitment) is not None)
-        sweep, tx = sweep_of(bitcoind, l1, commitment)
+        tx = wait_mempool_spender(bitcoind, commitment)
+        sweep = tx['txid']
         print('the node swept its commitment {} in {}'.format(commitment, sweep))
         # One output to a script (the wallet lists it below), in the
         # channel's asset.
