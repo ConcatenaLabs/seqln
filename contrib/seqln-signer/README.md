@@ -353,11 +353,11 @@ What enforce mode checks:
   msat), fits in what the payment limit leaves for the period. An invoice names the asset it is
   paid in (its `a` field on a Sequentia network, where an invoice without one is declined;
   bitcoin on a Bitcoin network), and the amount must fit in that asset's limit. A keysend
-  request names no asset, so its amount must fit for every asset the device has channels in.
-  A commitment, ours or the
-  peer's, that lists for the first time an HTLC this node offers is signed only when that HTLC's
-  payment hash was approved, and its amount is charged to the channel asset; that holds for an
-  HTLC trimmed as dust too, which the request lists although it has no output. A commitment that
+  request names no asset, so the amount plus the fee allowance must fit in at least one asset
+  held by an open channel or one of its lanes. Approval reserves no funds. When a commitment
+  on either side first lists an HTLC we offer, the device checks the payment hash for approval
+  and charges the HTLC's actual amount to the channel or lane's asset. This also covers HTLCs
+  trimmed as dust, which the request lists although they have no output. A commitment that
   would take the asset over its limit is refused. A payment sent without approval (`sendpay`, `sendonion` or
   `xpay` on their own) is therefore refused at the commitment: channeld stops, lightningd fails
   the HTLC back, and the channel is idle until the peer reconnects. Call `preapproveinvoice` or

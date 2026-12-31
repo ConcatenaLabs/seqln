@@ -9,8 +9,8 @@
 //!    `a` field on a Sequentia network; bitcoin on a Bitcoin network), and
 //!    the amount (with a routing-fee allowance) must fit in what that
 //!    asset's limit leaves. A keysend request names no asset, so its amount
-//!    must fit in the smallest allowance left among the assets of the
-//!    device's channels.
+//!    including the fee allowance must fit in at least one channel asset's
+//!    remaining allowance. Approval reserves no funds.
 //!  * Every commitment the device signs or validates. An HTLC we offer that a
 //!    commitment lists for the first time must carry an approved payment hash,
 //!    and its amount is charged to the channel asset's allowance. A

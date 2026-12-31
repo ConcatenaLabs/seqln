@@ -1375,10 +1375,9 @@ impl Signer {
     /// amount, with a routing-fee allowance, fits in what the limit leaves.
     /// An invoice names its asset (`a` on a Sequentia network, bitcoin on a
     /// Bitcoin network), and the amount must fit in that asset's allowance;
-    /// a keysend request names none, so its amount must fit in the smallest
-    /// allowance left among the device's channel assets. A check-only request
-    /// records nothing. The reply is the one libhsmd gives, with the decision
-    /// in it.
+    /// a keysend request names none, so at least one channel asset must
+    /// have room for it. A check-only request records nothing. The reply
+    /// is the one libhsmd gives, with the decision in it.
     fn preapprove(&mut self, req: &Request, t: u16) -> Outcome {
         let parsed = match t {
             msg::HSMD_PREAPPROVE_INVOICE | msg::HSMD_PREAPPROVE_INVOICE_CHECK => {
@@ -1402,7 +1401,12 @@ impl Signer {
         };
         let decision = decoded.and_then(|inv| {
             if self.policy.is_enforce() {
-                self.payment_fits(inv.amount_msat, inv.asset.as_ref())?;
+                match (t, inv.amount_msat) {
+                    (msg::HSMD_PREAPPROVE_KEYSEND | msg::HSMD_PREAPPROVE_KEYSEND_CHECK, Some(amount)) => {
+                        self.keysend_fits(amount)?;
+                    }
+                    _ => self.payment_fits(inv.amount_msat, inv.asset.as_ref())?,
+                }
             }
             Ok(inv.hash)
         });
@@ -1420,6 +1424,33 @@ impl Signer {
                 Outcome::Reply(approve_reply(reply_type, false))
             }
         }
+    }
+
+    /// Keysend has no asset on the wire. At commitment time,
+    /// [`Self::check_plan_charges`] checks each new offer in its actual asset.
+    fn keysend_fits(&self, amount: u64) -> Result<(), String> {
+        let mut assets = self
+            .store
+            .iter()
+            .filter(|(_, st)| !st.closed)
+            .flat_map(|(_, st)| {
+                st.pay.asset.into_iter().chain(st.lanes.iter().filter_map(|l| explicit_asset(&l.asset)))
+            })
+            .peekable();
+        if assets.peek().is_none() {
+            return self.payment_fits(Some(amount), None);
+        }
+        let need = amount.saturating_add(payments::fee_allowance_msat(amount));
+        if assets.any(|asset| {
+            self.store.ledger.remaining_msat(&self.limits, &asset, self.now).map_or(true, |left| need <= left)
+        }) {
+            return Ok(());
+        }
+        Err(format!(
+            "a keysend of {amount} msat (with {} of fee allowance) exceeds the remaining \
+             allowance of every channel asset",
+            need - amount
+        ))
     }
 
     /// Whether a payment of `amount_msat` (and its fee allowance) fits: in
@@ -7987,16 +8018,27 @@ mod close_and_revocation_tests {
     }
 
     fn preapprove_keysend(s: &mut Signer, k: u8, amount_msat: u64, check: bool) -> bool {
-        let mut w = Writer::new(if check { msg::HSMD_PREAPPROVE_KEYSEND_CHECK } else { msg::HSMD_PREAPPROVE_KEYSEND });
+        keysend_request(s, k, amount_msat, check.then_some(true))
+    }
+
+    fn keysend_request(s: &mut Signer, k: u8, amount_msat: u64, check_only: Option<bool>) -> bool {
+        let mut w = Writer::new(if check_only.is_some() {
+            msg::HSMD_PREAPPROVE_KEYSEND_CHECK
+        } else {
+            msg::HSMD_PREAPPROVE_KEYSEND
+        });
         w.bytes(&point(s, 7)); // destination
         w.bytes(&[k; 32]);
         w.u64(amount_msat);
-        if check {
-            w.bool(true);
+        if let Some(check) = check_only {
+            w.bool(check);
         }
         let mut r = req(w.into_vec());
         r.is_main = true;
-        approved(s.handle(&r))
+        let reply = s.handle(&r);
+        assert!(matches!(&reply, Outcome::Reply(r)
+            if r.starts_with(&msg::HSMD_PREAPPROVE_KEYSEND_REPLY.to_be_bytes())));
+        approved(reply)
     }
 
     fn preapprove_invoice(s: &mut Signer, inv: &str, check: bool) -> bool {
@@ -8199,6 +8241,58 @@ mod close_and_revocation_tests {
     }
 
     #[test]
+    fn keysend_checks_the_actual_asset_at_commitment() {
+        let first = AssetKey::Asset([0x55; 32]);
+        let second = AssetKey::Asset([0x66; 32]);
+        // The commitment fixture spends the first channel. Run it once as
+        // GOLD and once as SILV, with the same limits and payment hash.
+        for (gold, silv) in [(first, second), (second, first)] {
+            let mut s = paying_signer(false, 0, 600_000, 399_000);
+            assert_eq!(st(&s).pay.asset, Some(first));
+            let mut other = st(&s).clone();
+            other.pay.asset = Some(second);
+            s.store.insert(PEER, DBID + 1, other);
+            s.limits.per_asset.insert(gold, Some(500));
+            s.limits.per_asset.insert(silv, Some(10));
+
+            s.take_channels_dirty();
+            assert!(preapprove_keysend(&mut s, 0xA1, 200_000, true));
+            assert!(preapprove_keysend(&mut s, 0xA1, 495_000, true));
+            assert!(!preapprove_keysend(&mut s, 0xB2, 501_000, false));
+            // Even the larger allowance cannot cover 496 atoms plus 5 for fees.
+            for check in [None, Some(true), Some(false)] {
+                assert!(!keysend_request(&mut s, 0xB2, 496_000, check));
+            }
+            assert!(!s.take_channels_dirty());
+            assert!(s.store.ledger.approvals.is_empty());
+            let check_only = if first == gold { None } else { Some(false) };
+            assert!(keysend_request(&mut s, 0xA1, 200_000, check_only));
+            assert!(s.store.ledger.spends.is_empty());
+
+            let a = htlc(0, 200_000, 0xA1);
+            let remote = sign_remote_with(&mut s, 1, 399_000, 599_800, 1_000, &[a]);
+            let local = validate_with(&mut s, 1, 599_800, 399_000, 1_000, &[a]);
+            if first == silv {
+                for o in [remote, local] {
+                    assert!(refusal(&o).contains("would pass its limit of 10000 msat"), "{}", verdict(&o));
+                }
+                assert!(s.store.ledger.spends.is_empty());
+                continue;
+            }
+            assert!(matches!(remote, Outcome::Reply(_)), "{}", verdict(&remote));
+            assert!(matches!(local, Outcome::Reply(_)), "{}", verdict(&local));
+            assert_eq!(spent(&s), 200_000);
+            assert_eq!(s.store.ledger.spent_msat(&silv, s.now, s.limits.period_secs), 0);
+            // A new HTLC under the same hash still has to fit the 300 left.
+            assert!(!preapprove_keysend(&mut s, 0xC3, 301_000, false));
+            let b = htlc(0, 301_000, 0xA1);
+            let o = sign_remote_with(&mut s, 2, 399_000, 599_499, 1_000, &[a, b]);
+            assert!(refusal(&o).contains("would pass its limit of 500000 msat"), "{}", verdict(&o));
+            assert_eq!(spent(&s), 200_000);
+        }
+    }
+
+    #[test]
     fn r2b_h2_invoice_approval() {
         // 300m: 30,000,000 atoms of an asset, over the default limit of 10,000,000.
         let gold = "d024f89a8119d84ecf31fcabc87bc94e2b7d7966bc47dfb76b6237e75f2defdb";
@@ -8249,8 +8343,7 @@ mod close_and_revocation_tests {
         // 60,000 in the other asset: over its limit of 50,000, though the
         // channel's asset has 200,000 left.
         assert!(!preapprove_invoice(&mut s, &inv("600u", 0xB4, other), false));
-        // A keysend names no asset: its amount must fit in the smallest
-        // allowance among the channels' assets (only the channel's here).
+        // Only the channel's asset is available for keysend.
         assert!(!preapprove_keysend(&mut s, 0xB5, 250_000_000, true));
         assert!(preapprove_keysend(&mut s, 0xB6, 150_000_000, true));
         // Approving charges nothing; the commitment charges the channel asset.
@@ -13129,6 +13222,23 @@ mod sym_tests {
             Outcome::Reply(_) => panic!("signed"),
             _ => panic!("not refused"),
         }
+    }
+
+    #[test]
+    fn keysend_includes_further_lanes_of_open_channels() {
+        let mut s = signer();
+        s.limits.default = payments::DefaultLimit::Atoms(10);
+        assert!(s.keysend_fits(500_000).is_err());
+        track_lanes(&mut s);
+        let silver = explicit_asset(&silv()).unwrap();
+        s.limits.per_asset.insert(silver, Some(1_000));
+        assert!(s.keysend_fits(500_000).is_ok());
+        s.store.ledger.charge(silver, 500_000, s.now);
+        assert!(s.keysend_fits(500_000).is_err());
+        s.limits.per_asset.insert(silver, None);
+        assert!(s.keysend_fits(500_000).is_ok());
+        s.store.get_mut(&PEER, DBID).unwrap().closed = true;
+        assert!(s.keysend_fits(500_000).is_err());
     }
 
     /// Every lane's funds are held by the device: a state that gives a
