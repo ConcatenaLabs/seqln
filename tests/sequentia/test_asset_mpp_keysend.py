@@ -87,7 +87,7 @@ def test_mpp_in_one_asset(node_factory, bitcoind):
 
     # More than all the remaining GOLD, but easily covered in SILV.
     big = l2.rpc.call('invoice', {'amount_msat': 100_000_000_000, 'label': 'big',
-                                 'description': 'big', 'asset': gold})
+                                  'description': 'big', 'asset': gold})
     with pytest.raises(RpcError, match='Insufficient funds') as err:
         l1.rpc.pay(big['bolt11'], retry_for=10)
     assert err.value.error['code'] == 215
@@ -107,7 +107,7 @@ def test_lane_only_shortfall(node_factory, bitcoind):
     amount = balances[silv] + 1
     assert balances[gold] > amount
     inv = l2.rpc.call('invoice', {'amount_msat': amount, 'label': 'lane',
-                                 'description': 'lane', 'asset': silv})
+                                  'description': 'lane', 'asset': silv})
     with pytest.raises(RpcError, match='Insufficient funds') as err:
         l1.rpc.pay(inv['bolt11'], retry_for=10)
     assert err.value.error['code'] == 215
