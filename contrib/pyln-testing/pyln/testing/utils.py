@@ -956,13 +956,22 @@ class SequentiaD(BitcoinD):
                 hold_back(mempool)
                 if advance_parent:
                     self.mine_parent(1)
-                block = self._produce(len(self.STAKERS) - 1,
-                                      before_attempt=lambda: hold_back(self.rpc.getrawmempool()))
-                # A transaction can still arrive during the final RPC.
-                unexpected = self.rpc.getblock(block)['tx'][1:]
-                if unexpected:
-                    raise RuntimeError(f"Expected empty block {block}, mined transactions {unexpected}")
-                return [block]
+                for _ in range(3):
+                    block = self._produce(len(self.STAKERS) - 1,
+                                          before_attempt=lambda: hold_back(self.rpc.getrawmempool()))
+                    unexpected = self.rpc.getblock(block)['tx'][1:]
+                    if not unexpected:
+                        return [block]
+
+                    # A transaction can arrive during generateposblock. Disconnect
+                    # only our tip and retry at the same height and Bitcoin anchor.
+                    # Connecting the block cleared any deltas on its transactions.
+                    held.difference_update(unexpected)
+                    if self.rpc.getbestblockhash() != block:
+                        raise RuntimeError(f"Cannot invalidate non-tip block {block}, mined transactions {unexpected}")
+                    self.rpc.invalidateblock(block)
+                    hold_back(unexpected)
+                raise RuntimeError(f"Expected empty block {block}, mined transactions {unexpected}")
             finally:
                 for txid in held:
                     self.rpc.prioritisetransaction(txid, None, hold)
