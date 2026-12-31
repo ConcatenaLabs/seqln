@@ -270,6 +270,7 @@ static struct payment *make_test_payment(const tal_t *ctx,
 	p->getroute->cltv = p->min_final_cltv_expiry;
 	p->getroute->max_hops = ROUTING_MAX_HOPS;
 	p->mods = gossmap_localmods_new(p);
+	p->preflight_done = true;
 	p->payment_hash = talz(p, struct sha256);
 	p->deadline = timemono_add(time_mono(), time_from_sec(60));
 	return p;
@@ -1584,12 +1585,44 @@ static void test_direct_fallback_stale_vs_updated_gossip(bool gossip_updated)
 	clean_tmpctx();
 }
 
+static void test_payment_preflight(void)
+{
+	struct payment_modifier *mods[] = { NULL };
+	struct node_id id = { 0 };
+	struct payment *root, *child;
+	const char *buf = "{\"channels\":[]}";
+	const jsmntok_t *toks = json_parse_simple(tmpctx, buf, strlen(buf));
+
+	root = make_test_payment(tmpctx, mods, &id, &id, AMOUNT_MSAT(100), 14);
+	root->routes = NULL;
+	root->features = NULL;
+	root->invstring = NULL;
+	child = payment_new(root, NULL, root, NULL, mods);
+	assert(child->mods == root->mods);
+	child->mods = NULL;
+	assert(!payment_load_localmods(child, buf, toks));
+	assert(child->mods == root->mods);
+
+	/* The fallback must check even on retry with mods already present.
+	 * Suppress delivery of the response so we can inspect both aborts. */
+	root->preflight_done = false;
+	root->finished = true;
+	payment_set_step(root, PAYMENT_STEP_RETRY_GETROUTE);
+	assert(payment_listpeerchannels_success(root->cmd, "listpeerchannels",
+					       buf, toks, root));
+	assert(root->errorcode == PAY_INSUFFICIENT_FUNDS);
+	payment_abort(root, PAY_UNREACHABLE, "later failure");
+	assert(root->errorcode == PAY_INSUFFICIENT_FUNDS);
+	assert(strstarts(root->aborterror, "Insufficient funds"));
+}
+
 int main(int argc, char *argv[])
 {
 	common_setup(argv[0]);
 	chainparams = chainparams_for_network("sequentia-regtest");
 	assert(chainparams != NULL);
 
+	test_payment_preflight();
 	test_fee_insufficient_updates_routehint();
 	test_multihop_and_shared_routehints();
 	test_validation_and_spoofing_rejected();

@@ -385,6 +385,64 @@ static void test_payment_quiesced_and_prune(struct channel_hint_set *hints,
 	tal_free(ctx);
 }
 
+static void test_payment_balance(void)
+{
+	const struct chainparams *saved = chainparams;
+	const u8 silver[33] = { 1, 3 };
+	u8 gold[33] = { 0 };
+	const char *buf, *gold_id, *silver_id;
+	const jsmntok_t *toks, *channels;
+	struct amount_msat sum;
+
+	chainparams = chainparams_for_network("sequentia-regtest");
+	buf = "\"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\"";
+	toks = json_parse_simple(tmpctx, buf, strlen(buf));
+	assert(toks && listpeerchannels_asset_tag(buf, toks, gold));
+	assert(gold[0] == 1);
+	for (size_t i = 0; i < 32; i++)
+		assert(gold[i + 1] == 31 - i);
+
+	gold_id = fmt_asset_id(tmpctx, gold);
+	silver_id = fmt_asset_id(tmpctx, silver);
+	buf = tal_fmt(tmpctx,
+		      "{\"channels\":["
+		      "{\"spendable_msat\":\"10msat\"},"
+		      "{\"channel_asset\":\"%s\",\"spendable_msat\":\"20msat\"},"
+		      "{\"channel_asset\":\"bad\",\"spendable_msat\":\"1000msat\","
+		      " \"seq_lanes\":[{\"lane\":1,\"asset\":\"%s\",\"to_us_msat\":\"7msat\"}]},"
+		      "{\"channel_asset\":\"%s\",\"spendable_msat\":\"40msat\","
+		      " \"seq_lanes\":[{\"lane\":0,\"asset\":\"%s\",\"to_us_msat\":\"50msat\"},"
+		      "              {\"lane\":1,\"asset\":\"%s\",\"to_us_msat\":\"60msat\"},"
+		      "              {\"lane\":2,\"asset\":\"%s\",\"to_us_msat\":\"70msat\"},"
+		      "              {\"lane\":3,\"asset\":\"%s\",\"to_us_msat\":\"80msat\"}]},"
+		      "{\"channel_asset\":\"%s\"}]}",
+		      fmt_asset_id(tmpctx, chainparams->fee_asset_tag), gold_id,
+		      gold_id, gold_id, silver_id, gold_id, silver_id, gold_id);
+	toks = json_parse_simple(tmpctx, buf, strlen(buf));
+	assert(toks);
+	channels = json_get_member(buf, toks, "channels");
+	assert(listpeerchannels_holds(buf, json_get_arr(channels, 2), gold));
+	assert(payment_listpeerchannels_balance_sum(buf, toks, chainparams->fee_asset_tag, &sum));
+	assert(amount_msat_eq(sum, AMOUNT_MSAT(30)));
+	/* Count lane 0 once at its spendable limit, plus every other match. */
+	assert(payment_listpeerchannels_balance_sum(buf, toks, gold, &sum));
+	assert(amount_msat_eq(sum, AMOUNT_MSAT(7 + 40 + 70)));
+	assert(payment_listpeerchannels_balance_sum(buf, toks, silver, &sum));
+	assert(amount_msat_eq(sum, AMOUNT_MSAT(60 + 80)));
+
+	chainparams = saved;
+	assert(payment_listpeerchannels_balance_sum(buf, toks, NULL, &sum));
+	assert(amount_msat_eq(sum, AMOUNT_MSAT(10)));
+
+	buf = "{}";
+	toks = json_parse_simple(tmpctx, buf, strlen(buf));
+	assert(!payment_listpeerchannels_balance_sum(buf, toks, NULL, &sum));
+	buf = "{\"channels\":[{\"spendable_msat\":18446744073709551615},"
+	      "{\"spendable_msat\":1}]}";
+	toks = json_parse_simple(tmpctx, buf, strlen(buf));
+	assert(!payment_listpeerchannels_balance_sum(buf, toks, NULL, &sum));
+}
+
 /* A -> B -> C -> D -> E
  *
  * Each node has two channels with the next, one has worse characteristics.
@@ -397,6 +455,7 @@ int main(int argc, char *argv[])
 
 	common_setup(argv[0]);
 	chainparams = chainparams_for_network("regtest");
+	test_payment_balance();
 	hints = channel_hint_set_new(tmpctx);
 
 	mods = tal_arrz(tmpctx, struct payment_modifier *, 1);

@@ -84,6 +84,28 @@ def test_pay(node_factory):
     assert apys_1[0]['routed_in_msat'] == apys_2[0]['routed_out_msat']
 
 
+def test_pay_hint_rpc_failure(node_factory):
+    """Reload all channels before routing if the initial hints lookup fails."""
+    l1, l2 = node_factory.line_graph(2, opts={'xpay-handle-pay': False})
+    l1.rpc.plugin_start(os.path.join(os.getcwd(), 'tests/plugins/fail_pay_lookups.py'))
+
+    # With no hints, directpay must check the full list, even for a peer.
+    small = l2.rpc.invoice(123000, 'small', 'small')
+    l1.rpc.call('fail_pay_lookups', {'count': 1})
+    assert l1.rpc.pay(small['bolt11'])['status'] == 'complete'
+    assert l1.rpc.call('pay_lookups')['lookups'] == [{}, {}]
+
+    # If directpay's lookup also fails, the reload must still enforce preflight.
+    big = l2.rpc.invoice(2 * FUNDAMOUNT * 1000, 'big', 'big')
+    l1.rpc.call('fail_pay_lookups', {'count': 2})
+    with pytest.raises(RpcError, match='Insufficient funds') as err:
+        l1.rpc.pay(big['bolt11'])
+    assert err.value.error['code'] == 215
+    assert only_one(err.value.error['attempts'])['partid'] == 0
+    assert l1.rpc.call('pay_lookups')['lookups'] == [{}, {}, {}]
+    assert l1.rpc.listsendpays(payment_hash=big['payment_hash'])['payments'] == []
+
+
 def test_pay_invstring(node_factory):
     l1, l2 = node_factory.line_graph(2, opts={'allow-deprecated-apis': True})
 
@@ -4867,7 +4889,8 @@ def test_fetchinvoice_autoconnect(node_factory, bitcoind):
     # pay words the failure its own way.)
     nopay = 'pay attempt failed: "Failed: There is no connection between source and destination at all"'
     if TEST_NETWORK in SEQUENTIA_NETWORKS:
-        nopay = 'pay attempt failed: "Ran out of routes to try after 1 attempt: see `paystatus`"'
+        nopay = ('pay attempt failed: "Insufficient funds to perform the payment in asset '
+                 f'{bitcoind.POLICY_ASSET}: available at most 0msat < payment=2msat"')
     with pytest.raises(RpcError, match=nopay):
         l3.rpc.call('sendinvoice', {'invreq': invreq['bolt12'], 'label': 'payme!'})
 
