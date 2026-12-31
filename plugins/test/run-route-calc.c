@@ -385,6 +385,40 @@ static void test_payment_quiesced_and_prune(struct channel_hint_set *hints,
 	tal_free(ctx);
 }
 
+static void test_payment_balance(void)
+{
+	const u8 gold[33] = { 1, 2 }, silver[33] = { 1, 3 };
+	const char *buf;
+	const jsmntok_t *toks;
+	const u8 *policy = chainparams->fee_asset_tag;
+
+	buf = tal_fmt(tmpctx,
+		      "{\"channels\":["
+		      "{\"spendable_msat\":10},"
+		      "{\"channel_asset\":\"%s\",\"spendable_msat\":20},"
+		      "{\"channel_asset\":\"bad\",\"spendable_msat\":1000},"
+		      "{\"channel_asset\":\"%s\",\"spendable_msat\":40,"
+		      " \"seq_lanes\":[{\"asset\":\"%s\",\"to_us_msat\":50},"
+		      "              {\"asset\":\"%s\",\"to_us_msat\":60}]},"
+		      "{\"channel_asset\":\"%s\"}]}",
+		      fmt_asset_id(tmpctx, policy), fmt_asset_id(tmpctx, gold),
+		      fmt_asset_id(tmpctx, gold), fmt_asset_id(tmpctx, silver),
+		      fmt_asset_id(tmpctx, gold));
+	toks = json_parse_simple(tmpctx, buf, strlen(buf));
+	assert(toks);
+	/* Legacy untagged and explicitly tagged policy channels add up. */
+	assert(amount_msat_eq(payment_listpeerchannels_balance_sum(buf, toks, policy),
+			      AMOUNT_MSAT(30)));
+	/* Never count the primary balance twice or lend it to another lane. */
+	assert(amount_msat_eq(payment_listpeerchannels_balance_sum(buf, toks, gold),
+			      AMOUNT_MSAT(40)));
+	assert(amount_msat_eq(payment_listpeerchannels_balance_sum(buf, toks, silver),
+			      AMOUNT_MSAT(60)));
+
+	assert(amount_msat_eq(payment_listpeerchannels_balance_sum(buf, toks, NULL),
+			      AMOUNT_MSAT(10)));
+}
+
 /* A -> B -> C -> D -> E
  *
  * Each node has two channels with the next, one has worse characteristics.
@@ -396,6 +430,8 @@ int main(int argc, char *argv[])
 	struct channel_hint_set *hints;
 
 	common_setup(argv[0]);
+	chainparams = chainparams_for_network("sequentia-regtest");
+	test_payment_balance();
 	chainparams = chainparams_for_network("regtest");
 	hints = channel_hint_set_new(tmpctx);
 
