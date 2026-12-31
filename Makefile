@@ -302,7 +302,7 @@ unexport CFLAGS
 # We can get configurator to run a different compile cmd to cross-configure.
 CONFIGURATOR_CC := $(CC)
 
-LDFLAGS += $(PIE_LDFLAGS) $(CSANFLAGS) $(COPTFLAGS)
+LDFLAGS += $(PIE_LDFLAGS) $(CSANFLAGS) $(filter-out -ffunction-sections,$(COPTFLAGS))
 
 ifeq ($(STATIC),1)
 # For MacOS, Jacob Rapoport <jacob@rumblemonkey.com> changed this to:
