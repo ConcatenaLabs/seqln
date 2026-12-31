@@ -65,7 +65,7 @@
 //! two commitment requests, in `crate::payments`.
 
 use crate::kernel::{ElementsTx, Kernel, Network, TxOutput};
-use crate::payments::{AssetKey, Ledger, Offered, PayTrack, SideTrack, MAX_HTLCS_PER_SIDE};
+use crate::payments::{minus, AssetKey, Ledger, Offered, PayTrack, SideTrack, MAX_HTLCS_PER_SIDE, MAX_OFFERED};
 use crate::taproot;
 use bitcoin::hashes::{hash160, ripemd160, sha256, Hash};
 
@@ -912,10 +912,12 @@ pub const CHSTORE_MAGIC: [u8; 4] = *b"SQCH";
 /// bit 0 = local applied, bit 1 = remote applied). Version 20 adds, after
 /// that, whether this device verified the channel's multi-asset funding
 /// transaction (`lanes_funding_checked`, 1 byte).
-/// Versions 1 to 19 still import (the fields they lack unknown); each channel of a store older
-/// than version 6, written by a device that validated nothing, predates
-/// validation.
-pub const CHSTORE_VERSION: u8 = 20;
+/// Version 21 appends local and remote mirror credits to each channel and
+/// lane's payment tracking (two lists, each count(2) then amount_msat(8),
+/// hash(32) and cltv(4) per entry). Versions 1 to 20 still import, with
+/// credits inferred from unmatched offers. Channels from before version 6
+/// predate validation.
+pub const CHSTORE_VERSION: u8 = 21;
 
 /// The first store version a validating device wrote.
 pub const CHSTORE_FIRST_VALIDATING: u8 = 6;
@@ -960,6 +962,15 @@ fn push_opt_split(out: &mut Vec<u8>, v: Option<(u64, Split)>) {
     }
 }
 
+fn push_offered(out: &mut Vec<u8>, offered: &[Offered]) {
+    out.extend_from_slice(&(offered.len() as u16).to_le_bytes());
+    for h in offered {
+        out.extend_from_slice(&h.amount_msat.to_le_bytes());
+        out.extend_from_slice(&h.hash);
+        out.extend_from_slice(&h.cltv.to_le_bytes());
+    }
+}
+
 fn push_side(out: &mut Vec<u8>, side: &Option<SideTrack>) {
     match side {
         None => out.push(0),
@@ -968,18 +979,13 @@ fn push_side(out: &mut Vec<u8>, side: &Option<SideTrack>) {
             for x in [t.n, t.value, t.lost] {
                 out.extend_from_slice(&x.to_le_bytes());
             }
-            out.extend_from_slice(&(t.offered.len() as u16).to_le_bytes());
-            for h in &t.offered {
-                out.extend_from_slice(&h.amount_msat.to_le_bytes());
-                out.extend_from_slice(&h.hash);
-                out.extend_from_slice(&h.cltv.to_le_bytes());
-            }
+            push_offered(out, &t.offered);
         }
     }
 }
 
-/// flag(1) [asset(33)], local side, remote side, charged_lost(8).
-fn push_pay(out: &mut Vec<u8>, p: &PayTrack) {
+/// flag(1) [asset(33)], local side, remote side, charged_lost(8), then both credit lists.
+fn push_pay(out: &mut Vec<u8>, p: &PayTrack, version: u8) {
     match &p.asset {
         None => out.push(0),
         Some(a) => {
@@ -990,6 +996,10 @@ fn push_pay(out: &mut Vec<u8>, p: &PayTrack) {
     push_side(out, &p.local);
     push_side(out, &p.remote);
     out.extend_from_slice(&p.charged_lost.to_le_bytes());
+    if version >= 21 {
+        push_offered(out, &p.credit_for_local);
+        push_offered(out, &p.credit_for_remote);
+    }
 }
 
 /// approvals: count(2) then hash(32) at(8); charges: count(2) then
@@ -1044,9 +1054,20 @@ fn push_opt_signed(out: &mut Vec<u8>, v: Option<(u64, [u8; 32])>) {
 /// Encode the whole store (deterministically; no MAC — the dispatcher owns
 /// keying and appends it).
 pub fn encode_channel_store(store: &ChannelStore) -> Vec<u8> {
+    encode_store(store, CHSTORE_VERSION)
+}
+
+/// Build legacy test fixtures without computing offsets into variable-length
+/// payment records for the main channel and every lane.
+#[cfg(test)]
+pub(crate) fn encode_channel_store_v20(store: &ChannelStore) -> Vec<u8> {
+    encode_store(store, 20)
+}
+
+fn encode_store(store: &ChannelStore, version: u8) -> Vec<u8> {
     let mut out = Vec::with_capacity(4 + 1 + 4 + store.len() * (CHSTORE_ENTRY_LEN + 24));
     out.extend_from_slice(&CHSTORE_MAGIC);
-    out.push(CHSTORE_VERSION);
+    out.push(version);
     out.extend_from_slice(&(store.len() as u32).to_le_bytes());
     for ((node_id, dbid), st) in store.entries_sorted() {
         out.extend_from_slice(node_id);
@@ -1075,7 +1096,7 @@ pub fn encode_channel_store(store: &ChannelStore) -> Vec<u8> {
             out.extend_from_slice(&n.to_le_bytes());
             out.extend_from_slice(txid);
         }
-        push_pay(&mut out, &st.pay);
+        push_pay(&mut out, &st.pay, version);
         match st.local_shutdown_wallet_index {
             None => out.push(0),
             Some(i) => {
@@ -1109,7 +1130,7 @@ pub fn encode_channel_store(store: &ChannelStore) -> Vec<u8> {
                     out.extend_from_slice(&n.to_le_bytes());
                 }
             }
-            push_pay(&mut out, &l.pay);
+            push_pay(&mut out, &l.pay, version);
         }
         out.push(st.option_sym_clock as u8);
         match st.clock_issuer {
@@ -1173,6 +1194,30 @@ pub fn encode_channel_store(store: &ChannelStore) -> Vec<u8> {
         out.extend_from_slice(t);
     }
     out
+}
+
+#[test]
+fn stored_mirror_credits_are_sorted_and_bounded() {
+    let x = Offered { amount_msat: 10_000, hash: [1; 32], cltv: 100 };
+    let y = Offered { hash: [2; 32], ..x };
+    let mut pay = PayTrack::default();
+    pay.credit_for_local = vec![y, x, x];
+    pay.credit_for_remote = vec![y];
+    let mut bytes = Vec::new();
+    push_pay(&mut bytes, &pay, CHSTORE_VERSION);
+    let decoded = StoreReader { b: &bytes, o: 0 }.pay(CHSTORE_VERSION).unwrap();
+    assert_eq!(decoded.credit_for_local, [x, x, y]);
+    assert_eq!(decoded.credit_for_remote, [y]);
+
+    for local in [true, false] {
+        let mut pay = PayTrack::default();
+        let credit = if local { &mut pay.credit_for_local } else { &mut pay.credit_for_remote };
+        credit.resize(MAX_OFFERED + 1, x);
+        bytes.clear();
+        push_pay(&mut bytes, &pay, CHSTORE_VERSION);
+        let err = StoreReader { b: &bytes, o: 0 }.pay(CHSTORE_VERSION).unwrap_err();
+        assert!(err.contains("offered HTLCs"), "{err}");
+    }
 }
 
 /// A cursor over a store payload; every read is bounds-checked.
@@ -1244,28 +1289,33 @@ impl<'a> StoreReader<'a> {
     fn u16(&mut self) -> Result<u16, String> {
         Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
     }
+    fn offered(&mut self) -> Result<Vec<Offered>, String> {
+        let count = self.u16()? as usize;
+        if count > MAX_OFFERED {
+            return Err(format!("{count} offered HTLCs in a channel-store entry"));
+        }
+        let mut offered = Vec::with_capacity(count);
+        for _ in 0..count {
+            let amount_msat = self.u64()?;
+            let hash: [u8; 32] = self.take(32)?.try_into().unwrap();
+            let cltv = u32::from_le_bytes(self.take(4)?.try_into().unwrap());
+            offered.push(Offered { amount_msat, hash, cltv });
+        }
+        offered.sort();
+        Ok(offered)
+    }
     fn side(&mut self) -> Result<Option<SideTrack>, String> {
         match self.u8()? {
             0 => Ok(None),
             1 => {
                 let (n, value, lost) = (self.u64()?, self.u64()?, self.u64()?);
-                let count = self.u16()? as usize;
-                if count > crate::payments::MAX_OFFERED {
-                    return Err(format!("{count} offered HTLCs in a channel-store entry"));
-                }
-                let mut offered = Vec::with_capacity(count);
-                for _ in 0..count {
-                    let amount_msat = self.u64()?;
-                    let hash: [u8; 32] = self.take(32)?.try_into().unwrap();
-                    let cltv = u32::from_le_bytes(self.take(4)?.try_into().unwrap());
-                    offered.push(Offered { amount_msat, hash, cltv });
-                }
+                let offered = self.offered()?;
                 Ok(Some(SideTrack { n, value, offered, lost }))
             }
             v => Err(format!("bad side flag {v} in channel-store blob")),
         }
     }
-    fn pay(&mut self) -> Result<PayTrack, String> {
+    fn pay(&mut self, version: u8) -> Result<PayTrack, String> {
         let asset = match self.u8()? {
             0 => None,
             1 => Some(AssetKey::decode(self.take(33)?)?),
@@ -1274,7 +1324,16 @@ impl<'a> StoreReader<'a> {
         let local = self.side()?;
         let remote = self.side()?;
         let charged_lost = self.u64()?;
-        Ok(PayTrack { asset, local, remote, charged_lost })
+        let (credit_for_local, credit_for_remote) = if version >= 21 {
+            (self.offered()?, self.offered()?)
+        } else {
+            // Older stores only recorded the two snapshots. Allow one
+            // mirror for each copy currently present on just one side.
+            let ours = local.as_ref().map_or(&[][..], |t| &t.offered);
+            let theirs = remote.as_ref().map_or(&[][..], |t| &t.offered);
+            (minus(theirs, ours), minus(ours, theirs))
+        };
+        Ok(PayTrack { asset, local, remote, charged_lost, credit_for_local, credit_for_remote })
     }
     fn ledger(&mut self) -> Result<Ledger, String> {
         use crate::payments::{Approval, Spend, MAX_APPROVALS, MAX_SPENDS};
@@ -1405,7 +1464,7 @@ pub fn decode_channel_store(bytes: &[u8]) -> Result<DecodedStore, String> {
             st.drop_revoked();
         }
         if version >= 5 {
-            st.pay = r.pay()?;
+            st.pay = r.pay(version)?;
         }
         if version >= 6 {
             st.local_shutdown_wallet_index = match r.u8()? {
@@ -1476,7 +1535,7 @@ pub fn decode_channel_store(bytes: &[u8]) -> Result<DecodedStore, String> {
                     1 => Some(u32::from_le_bytes(r.take(4)?.try_into().unwrap())),
                     v => return Err(format!("bad lane outnum flag {v} in channel-store blob")),
                 };
-                let pay = r.pay()?;
+                let pay = r.pay(version)?;
                 st.lanes.push(Lane { asset, sats, outnum, pay });
             }
         }

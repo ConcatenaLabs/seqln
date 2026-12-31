@@ -631,6 +631,10 @@ pub struct PayTrack {
     pub remote: Option<SideTrack>,
     /// The larger of the two sides' `lost`, as already charged.
     pub charged_lost: u64,
+    /// Sorted, single-use mirrors for our commitment, granted by the peer's.
+    pub credit_for_local: Vec<Offered>,
+    /// Sorted, single-use mirrors for the peer's commitment, granted by ours.
+    pub credit_for_remote: Vec<Offered>,
 }
 
 /// At most this many offered HTLCs are kept per side (BOLT 2 caps a side at
@@ -644,28 +648,45 @@ pub const MAX_OFFERED: usize = 966;
 /// before anything it lists counts for rounding.
 pub const MAX_HTLCS_PER_SIDE: usize = 483;
 
-/// Count of `x` in a sorted multiset.
-fn count(set: &[Offered], x: &Offered) -> usize {
-    set.iter().filter(|y| *y == x).count()
-}
-
-/// The elements of `a` beyond the multiplicity `b` gives them.
-fn minus(a: &[Offered], b: &[Offered]) -> Vec<Offered> {
-    let mut out = Vec::new();
-    let mut seen: Vec<Offered> = Vec::new();
-    for x in a {
-        seen.push(*x);
-        if count(&seen, x) > count(b, x) {
-            out.push(*x);
+/// Match ascending queries against a sorted multiset, consuming one copy
+/// per match. Smaller entries can no longer match any subsequent query.
+fn take_match(set: &mut &[Offered], x: &Offered) -> bool {
+    while let Some((head, tail)) = set.split_first() {
+        if head > x {
+            break;
+        }
+        *set = tail;
+        if head == x {
+            return true;
         }
     }
-    out
+    false
 }
 
-/// Each element at the larger of its two multiplicities.
-fn max_union(a: &[Offered], b: &[Offered]) -> Vec<Offered> {
-    let mut out = a.to_vec();
-    out.extend(minus(b, a));
+/// Sorted multiset difference, keeping only excess copies from `a`.
+pub(crate) fn minus(a: &[Offered], mut b: &[Offered]) -> Vec<Offered> {
+    a.iter().copied().filter(|x| !take_match(&mut b, x)).collect()
+}
+
+/// Sorted multiset intersection, keeping the smaller multiplicity.
+fn intersect(a: &[Offered], mut b: &[Offered]) -> Vec<Offered> {
+    a.iter().copied().filter(|x| take_match(&mut b, x)).collect()
+}
+
+/// Sum multiplicities up to the credit bound. Dropping a credit can only
+/// cause an extra charge when the other side eventually mirrors the offer.
+fn merge_sorted(mut a: &[Offered], mut b: &[Offered]) -> Vec<Offered> {
+    let len = (a.len() + b.len()).min(MAX_OFFERED);
+    let mut out = Vec::with_capacity(len);
+    while out.len() < len {
+        if b.is_empty() || (!a.is_empty() && a[0] <= b[0]) {
+            out.push(a[0]);
+            a = &a[1..];
+        } else {
+            out.push(b[0]);
+            b = &b[1..];
+        }
+    }
     out
 }
 
@@ -821,15 +842,6 @@ impl PayTrack {
         offered.sort();
         offered.truncate(MAX_OFFERED);
         let (this, other) = if local { (&self.local, &self.remote) } else { (&self.remote, &self.local) };
-        let baseline = self.local.is_none() && self.remote.is_none();
-        let known = max_union(
-            this.as_ref().map_or(&[][..], |t| &t.offered),
-            other.as_ref().map_or(&[][..], |t| &t.offered),
-        );
-        let new_offered = if baseline { Vec::new() } else { minus(&offered, &known) };
-        let new_msat = new_offered.iter().fold(0u64, |t, h| t.saturating_add(h.amount_msat));
-        let mut track = self.clone();
-        track.asset = Some(asset);
         if let Some(t) = this {
             if n < t.n {
                 return Err(format!(
@@ -841,6 +853,29 @@ impl PayTrack {
                 ));
             }
         }
+        let mut track = self.clone();
+        track.asset = Some(asset);
+        let (my_credit, other_credit) = if local {
+            (&mut track.credit_for_local, &mut track.credit_for_remote)
+        } else {
+            (&mut track.credit_for_remote, &mut track.credit_for_local)
+        };
+        // A pinned commitment must never serve as reusable proof of payment.
+        // Each baseline or charged copy grants at most one mirror on the
+        // opposite side. A mirror itself grants no credit in return.
+        let new_offered = if this.is_none() && other.is_none() {
+            my_credit.clear();
+            *other_credit = offered.clone();
+            Vec::new()
+        } else {
+            let added = minus(&offered, this.as_ref().map_or(&[][..], |t| &t.offered));
+            let mirrored = intersect(&added, my_credit);
+            *my_credit = minus(my_credit, &mirrored);
+            let new_offered = minus(&added, &mirrored);
+            *other_credit = merge_sorted(other_credit, &new_offered);
+            new_offered
+        };
+        let new_msat = new_offered.iter().fold(0u64, |t, h| t.saturating_add(h.amount_msat));
         let (lost, balance) = match this {
             None => (0, None),
             Some(t) => {
@@ -1038,6 +1073,97 @@ mod tests {
         limits.default = DefaultLimit::Reference(DEFAULT_LIMIT_REFERENCE);
         limits.rates.insert(unrated, 0);
         assert_eq!(limits.limit_atoms(&unrated), Some(UNRATED_LIMIT_ATOMS));
+    }
+
+    #[test]
+    fn pinned_commitment_cannot_exempt_a_reoffer() {
+        let a = AssetKey::Btc;
+        let o = h(1, 10_000);
+        for first in [false, true] {
+            let t = PayTrack::default().plan(first, 0, a, 100, vec![], 0).unwrap().track;
+            let t = t.plan(!first, 0, a, 100, vec![], 0).unwrap().track;
+            let offer = t.plan(first, 1, a, 100, vec![o], 1).unwrap();
+            assert_eq!(offer.charge_msat, 10_000);
+            let mirror = offer.track.plan(!first, 1, a, 100, vec![o], 1).unwrap();
+            assert_eq!(mirror.charge_msat, 0);
+            let settle = mirror.track.plan(first, 2, a, 90, vec![], 0).unwrap();
+            assert_eq!(settle.charge_msat, 0);
+            let again = settle.track.plan(first, 3, a, 90, vec![o], 1).unwrap();
+            assert_eq!(again.charge_msat, 10_000);
+            assert_eq!(again.new_offered, [o]);
+            let settled = settle.track.plan(!first, 2, a, 90, vec![], 0).unwrap();
+            assert_eq!(settled.charge_msat, 0);
+        }
+    }
+
+    #[test]
+    fn baseline_grants_one_mirror_and_only_for_an_exact_match() {
+        let a = AssetKey::Btc;
+        let o = h(1, 10_000);
+        let baseline = PayTrack::default().plan(false, 0, a, 100, vec![o], 1).unwrap();
+        assert_eq!(baseline.charge_msat, 0);
+        let t = baseline.track;
+        assert_eq!(t.credit_for_local, [o]);
+        assert!(t.credit_for_remote.is_empty());
+        let mirror = t.plan(true, 0, a, 100, vec![o], 1).unwrap();
+        assert_eq!(mirror.charge_msat, 0);
+        assert!(mirror.track.credit_for_local.is_empty());
+        assert!(mirror.track.credit_for_remote.is_empty());
+        let settled = mirror.track.plan(false, 1, a, 90, vec![], 0).unwrap();
+        assert_eq!(settled.track.plan(false, 2, a, 90, vec![o], 1).unwrap().charge_msat, 10_000);
+
+        // A first commitment can also include additions of its own.
+        for extra in [h(2, 10_000), h(1, 10_001), Offered { cltv: 101, ..o }] {
+            let p = t.plan(true, 0, a, 100, vec![extra, o], 2).unwrap();
+            assert_eq!(p.new_offered, [extra]);
+            assert_eq!(p.charge_msat, extra.amount_msat);
+            assert!(p.track.credit_for_local.is_empty());
+            assert_eq!(p.track.credit_for_remote, [extra]);
+        }
+    }
+
+    #[test]
+    fn duplicate_mirrors_consume_one_credit_each_and_resends_consume_none() {
+        let a = AssetKey::Btc;
+        let o = h(1, 10_000);
+        let t = PayTrack::default().plan(false, 0, a, 100, vec![], 0).unwrap().track;
+        let p = t.plan(false, 1, a, 100, vec![o, o], 2).unwrap();
+        assert_eq!(p.charge_msat, 20_000);
+        assert_eq!(p.track.credit_for_local, [o, o]);
+        let p = p.track.plan(true, 1, a, 100, vec![o], 1).unwrap();
+        assert_eq!(p.charge_msat, 0);
+        assert_eq!(p.track.credit_for_local, [o]);
+        for (local, offered) in [(true, vec![o]), (false, vec![o, o])] {
+            let retry = p.track.plan(local, 1, a, 100, offered.clone(), offered.len()).unwrap();
+            assert_eq!(retry.charge_msat, 0);
+            assert_eq!(retry.track, p.track);
+        }
+        let p = p.track.plan(true, 2, a, 100, vec![o, o], 2).unwrap();
+        assert_eq!(p.charge_msat, 0);
+        assert!(p.track.credit_for_local.is_empty());
+        assert!(p.track.credit_for_remote.is_empty());
+    }
+
+    #[test]
+    fn unmirrored_reoffers_accumulate_only_bounded_opposite_credit() {
+        let a = AssetKey::Btc;
+        let o = h(1, 10_000);
+        let extra = h(2, 10_000);
+        let t = PayTrack::default().plan(false, 0, a, 100, vec![], 0).unwrap().track;
+        let mut t = t.plan(false, 1, a, 100, vec![o], 1).unwrap().track;
+        t = t.plan(false, 2, a, 90, vec![], 0).unwrap().track;
+        let p = t.plan(false, 3, a, 90, vec![o], 1).unwrap();
+        assert_eq!(p.charge_msat, 10_000);
+        assert_eq!(p.track.credit_for_local, [o, o]);
+        let mut t = p.track;
+        t.credit_for_local.resize(MAX_OFFERED, o);
+        let p = t.plan(false, 4, a, 90, vec![o, extra], 2).unwrap();
+        assert_eq!(p.charge_msat, 10_000);
+        assert_eq!(p.track.credit_for_local, vec![o; MAX_OFFERED]);
+        // The extra credit did not fit. Its mirror is charged in full.
+        let p = p.track.plan(true, 1, a, 90, vec![extra], 1).unwrap();
+        assert_eq!(p.new_offered, [extra]);
+        assert_eq!(p.charge_msat, 10_000);
     }
 
     #[test]
