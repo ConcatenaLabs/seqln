@@ -1041,7 +1041,10 @@ def install_python_uv_legacy(cloned_plugin: InstInfo):
     (Path(cloned_plugin.source_loc) / 'requirements.txt').\
         symlink_to(source / 'requirements.txt')
 
-    venv = run(['uv', 'venv'], cwd=str(cloned_plugin.source_loc),
+    # Legacy plugins declare no Python version. Default to the interpreter
+    # running reckless, as the pip installer does, even if uv manages newer ones.
+    python = os.environ.get('UV_PYTHON', sys.executable)
+    venv = run(['uv', 'venv', '--python', python], cwd=str(cloned_plugin.source_loc),
                stdout=PIPE, stderr=PIPE, text=True, check=False)
     if venv.returncode != 0:
         for line in venv.stderr.splitlines():
@@ -1052,11 +1055,10 @@ def install_python_uv_legacy(cloned_plugin: InstInfo):
         log.debug(line)
     for line in venv.stderr.splitlines():
         log.debug(line)
-    # Running this as a shell allows overriding any active virtual environment
-    # which would make uv skip installing packages already present in the
-    # current env.
-    call = ['. .venv/bin/activate; uv pip install -r requirements.txt']
-    uv = run(call, shell=True, cwd=str(cloned_plugin.source_loc),
+    # Target the plugin environment even if UV_PYTHON or VIRTUAL_ENV is set.
+    call = ['uv', 'pip', 'install', '--python', str(cloned_plugin.venv / 'bin/python'),
+            '-r', 'requirements.txt']
+    uv = run(call, cwd=str(cloned_plugin.source_loc),
              stdout=PIPE, stderr=PIPE, text=True, check=False)
     if uv.returncode != 0:
         for line in uv.stderr.splitlines():
