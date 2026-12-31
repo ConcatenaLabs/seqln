@@ -2959,12 +2959,32 @@ static struct command_result *age_done(struct command *timer_cmd,
 	return timer_complete(timer_cmd);
 }
 
+static struct command_result *age_error(struct command *timer_cmd,
+					const char *method,
+					const char *buf,
+					const jsmntok_t *result,
+					void *unused)
+{
+	const char *err;
+	s64 errcode;
+
+	err = json_scan(tmpctx, buf, result, "{code:%}",
+			JSON_SCAN(json_to_s64, &errcode));
+	/* Askrene may have exited before us during shutdown. */
+	if (!err && errcode == JSONRPC2_METHOD_NOT_FOUND) {
+		plugin_log(timer_cmd->plugin, LOG_DBG,
+			   "askrene-age unavailable, stopping aging timer");
+		return timer_complete(timer_cmd);
+	}
+	return plugin_broken_cb(timer_cmd, method, buf, result, unused);
+}
+
 static struct command_result *age_layer(struct command *timer_cmd, void *unused)
 {
 	struct out_req *req;
 	req = jsonrpc_request_start(timer_cmd, "askrene-age",
 				    age_done,
-				    plugin_broken_cb,
+				    age_error,
 				    NULL);
 	json_add_string(req->js, "layer", "xpay");
 	json_add_u64(req->js, "cutoff", clock_time().ts.tv_sec - 3600);
