@@ -69,6 +69,7 @@ struct hsmd_client *hsmd_client_new_main(const tal_t *ctx, u64 capabilities,
 	struct hsmd_client *c = tal(ctx, struct hsmd_client);
 	c->dbid = 0;
 	c->capabilities = capabilities;
+	c->chainparams = chainparams;
 	c->extra = extra;
 	return c;
 }
@@ -83,6 +84,7 @@ struct hsmd_client *hsmd_client_new_peer(const tal_t *ctx, u64 capabilities,
 	struct hsmd_client *c = tal(ctx, struct hsmd_client);
 	c->dbid = dbid;
 	c->capabilities = capabilities;
+	c->chainparams = chainparams;
 	c->id = *peer_id;
 	c->extra = extra;
 	return c;
@@ -2482,9 +2484,6 @@ static u8 *tcov_sign(struct hsmd_client *c, const u8 *msg_in,
 	if (!merkle_root && tal_bytelen(leaf) == 0)
 		return hsmd_status_bad_request_fmt(c, msg_in, "empty leaf");
 
-	/* The daemon's chainparams: hsmd_client_new_main()/_peer() leave
-	 * c->chainparams unset, and the taproot signature hash reads the
-	 * genesis hash from it. */
 	tx->chainparams = chainparams;
 	if (!tap_sighash(tx, input_num, merkle_root ? NULL : leaf,
 			 TAP_SIGHASH_DEFAULT, &sighash))

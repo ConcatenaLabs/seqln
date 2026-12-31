@@ -560,6 +560,7 @@ static struct io_plan *init_hsm(struct io_conn *conn,
 	/* Once we have read the init message we know which params the master
 	 * will use */
 	c->chainparams = chainparams;
+	c->hsmd_client->chainparams = chainparams;
 	maybe_create_new_hsm(hsm_passphrase);
 	load_hsm(hsm_passphrase);
 
