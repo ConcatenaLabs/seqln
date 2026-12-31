@@ -699,14 +699,13 @@ pub struct Plan {
     pub new_offered: Vec<Offered>,
     pub charge_msat: u64,
     pub track: PayTrack,
-    /// The balance check of this commitment against the latest one on its
-    /// side: `None` only with no earlier one to hold it to (the first the
-    /// device sees on that side), else what it is held to.
+    /// The balance check against the latest commitment on this side, or
+    /// the other side if this is our first. Only the channel baseline has none.
     pub balance: Option<BalanceCheck>,
 }
 
 /// What a commitment leaves this side, against what the device tracks for
-/// it: the value the latest commitment on the same side left it, less the
+/// it: the value the reference commitment left it, less the
 /// HTLCs it offered that the new one no longer carries (settled to the peer
 /// at most). A commitment that leaves less moves this side's value with no
 /// payment it approved to account for it.
@@ -868,6 +867,11 @@ impl PayTrack {
             *other_credit = offered.clone();
             Vec::new()
         } else {
+            if let (None, Some(o)) = (this, other) {
+                // A delayed first commitment cannot mirror an offer the
+                // other side has already removed.
+                *my_credit = intersect(my_credit, &o.offered);
+            }
             let added = minus(&offered, this.as_ref().map_or(&[][..], |t| &t.offered));
             let mirrored = intersect(&added, my_credit);
             *my_credit = minus(my_credit, &mirrored);
@@ -876,17 +880,30 @@ impl PayTrack {
             new_offered
         };
         let new_msat = new_offered.iter().fold(0u64, |t, h| t.saturating_add(h.amount_msat));
-        let (lost, balance) = match this {
+        let (lost, balance) = match this.as_ref().or(other.as_ref()) {
             None => (0, None),
             Some(t) => {
-                let removed = minus(&t.offered, &offered);
-                let removed_atoms = removed.iter().fold(0u64, |s, h| s.saturating_add(h.amount_msat / 1000));
+                let drop = t.value.saturating_sub(value);
+                let removed = if this.is_some() {
+                    minus(&t.offered, &offered)
+                } else {
+                    // The remaining live credits may have settled before
+                    // this side's first commitment (RCVD_REMOVE_COMMIT).
+                    std::mem::take(my_credit)
+                };
                 // Rounding each amount down to whole atoms moves a value by
                 // at most an atom per HTLC the two commitments carry, and an
                 // atom for each side's main output.
                 let listed = listed.min(2 * MAX_HTLCS_PER_SIDE) as u64;
                 let tolerance = 2 + listed + t.offered.len() as u64 + removed.len() as u64;
-                let gap = t.value.saturating_sub(value).saturating_sub(removed_atoms);
+                let removed_atoms = if this.is_none() && drop <= tolerance {
+                    // Rounding alone does not consume pending mirrors.
+                    *my_credit = removed;
+                    0
+                } else {
+                    removed.iter().fold(0u64, |s, h| s.saturating_add(h.amount_msat / 1000))
+                };
+                let gap = drop.saturating_sub(removed_atoms);
                 (
                     t.lost.saturating_add(gap),
                     Some(BalanceCheck {
@@ -1120,6 +1137,45 @@ mod tests {
             assert!(p.track.credit_for_local.is_empty());
             assert_eq!(p.track.credit_for_remote, [extra]);
         }
+    }
+
+    #[test]
+    fn delayed_first_commitment_cannot_mirror_a_settled_offer() {
+        let a = AssetKey::Btc;
+        let o = h(1, 10_000);
+        let t = PayTrack::default().plan(false, 0, a, 100, vec![], 0).unwrap().track;
+        let offer = t.plan(false, 1, a, 100, vec![o], 1).unwrap();
+        assert_eq!(offer.charge_msat, 10_000);
+        let settle = offer.track.plan(false, 2, a, 90, vec![], 0).unwrap();
+        assert_eq!(settle.charge_msat, 0);
+        let delayed = settle.track.plan(true, 1, a, 90, vec![o], 1).unwrap();
+        assert_eq!(delayed.new_offered, [o]);
+        assert_eq!(delayed.charge_msat, 10_000);
+        assert!(delayed.track.credit_for_local.is_empty());
+        assert_eq!(delayed.track.credit_for_remote, [o]);
+    }
+
+    #[test]
+    fn delayed_first_commitment_is_held_to_the_other_balance() {
+        let a = AssetKey::Btc;
+        let t = PayTrack::default().plan(true, 0, a, 999_000, vec![], 0).unwrap().track;
+        let drain = t.plan(false, 0, a, 0, vec![], 0).unwrap();
+        let b = drain.balance.unwrap();
+        assert_eq!((b.prev_value, b.gap, b.short), (999_000, 999_000, 998_998));
+        assert!(b.refusal().is_some());
+    }
+
+    #[test]
+    fn delayed_first_commitment_recovers_rcvd_remove_commit() {
+        let a = AssetKey::Btc;
+        let o = h(1, 10_000);
+        let t = PayTrack::default().plan(false, 0, a, 100, vec![], 0).unwrap().track;
+        let t = t.plan(false, 1, a, 100, vec![o], 1).unwrap().track;
+        assert_eq!(t.credit_for_local, [o]);
+        let settled = t.plan(true, 1, a, 90, vec![], 0).unwrap();
+        let b = settled.balance.unwrap();
+        assert_eq!((b.removed_atoms, b.short, settled.charge_msat), (10, 0, 0));
+        assert!(settled.track.credit_for_local.is_empty());
     }
 
     #[test]

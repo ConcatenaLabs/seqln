@@ -7653,8 +7653,12 @@ mod close_and_revocation_tests {
         let c = |o: u64, p: u64, f: u64| close(FUNDING_TXID, &[(ours.clone(), o), (peer.clone(), p), (Vec::new(), f)]);
         assert!(sign_close(&mut s, &c(1, 999_499, 500)).unwrap_err().contains("below its balance 700000"));
         assert_eq!(sign_close(&mut s, &c(700_000, 299_500, 500)), Ok(()));
-        // A commitment of ours giving us less does not lower the figure.
-        assert!(matches!(validate(&mut s, 0, 650_000, 349_000, 1_000), Outcome::Reply(_)));
+        // Our first commitment cannot give away 50,000 atoms without an HTLC.
+        let r = validate(&mut s, 0, 650_000, 349_000, 1_000);
+        assert!(matches!(&r, Outcome::Reject(reason) if reason.contains("49998 fewer than it tracks: 700000 by commitment 0")),
+                "{}", verdict(&r));
+        // A rounding difference is allowed, but the higher balance still stands.
+        assert!(matches!(validate(&mut s, 0, 699_999, 299_001, 1_000), Outcome::Reply(_)));
         assert!(sign_close(&mut s, &c(650_000, 349_500, 500)).unwrap_err().contains("below its balance 700000"));
         // An older commitment is not signed: it would leave this side
         // nothing, with no later commitment to hold it to.
@@ -8078,6 +8082,14 @@ mod close_and_revocation_tests {
         assert!(matches!(sign_remote_with(&mut s, 2, 699_010, 299_990, 1_000, &[]), Outcome::Reply(_)));
         assert_eq!(spent(&s), 10_000);
 
+        // A v20 snapshot cannot prove the pinned local offer is still owed a mirror.
+        let v20 = policy::encode_channel_store_v20(&s.store);
+        let (back, _, _) = policy::decode_channel_store(&v20).unwrap();
+        let pay = &back[0].1.pay;
+        assert_eq!(pay.local.as_ref().unwrap().offered.len(), 1);
+        assert!(pay.remote.as_ref().unwrap().offered.is_empty());
+        assert!(pay.credit_for_remote.is_empty());
+
         // Only the peer's commitment advances. The original approval still
         // exists, but the next identical offer needs another 10,000 msat.
         let before = s.export_channels();
@@ -8121,20 +8133,25 @@ mod close_and_revocation_tests {
         t.set_now(s.now);
         t.set_limits(s.limits.clone());
         assert_eq!(t.import_channels(&v20), Ok(1));
-        assert_eq!(st(&t).pay, st(&s).pay);
+        // Only the missing local copy of x can be inferred. The peer
+        // already has a commitment, so y may have settled there.
+        let mut expected = st(&s).pay.clone();
+        expected.credit_for_remote.clear();
+        assert_eq!(st(&t).pay, expected);
         let v21 = t.export_channels();
         assert_eq!(v21[4], 21);
         let mut u = signer(Policy::Enforce);
         u.set_now(s.now);
         u.set_limits(s.limits.clone());
         assert_eq!(u.import_channels(&v21), Ok(1));
-        assert_eq!(st(&u).pay, st(&s).pay);
+        assert_eq!(st(&u).pay, expected);
 
-        // Each side can still mirror the missing copy at the limit.
+        // We can mirror x at the limit. The peer's addition of y is charged.
         let r = validate_with(&mut u, 2, 299_970, 699_000, 1_000, &[x, x, y]);
         assert!(matches!(r, Outcome::Reply(_)), "{}", verdict(&r));
         let r = sign_remote_with(&mut u, 2, 699_000, 299_970, 1_000, &[x, x, y]);
-        assert!(matches!(r, Outcome::Reply(_)), "{}", verdict(&r));
+        assert!(matches!(&r, Outcome::Reject(reason) if reason.contains("paying 10000 more msat of asset")
+            && reason.contains("would pass its limit of 30000 msat")), "{}", verdict(&r));
         assert_eq!(spent(&u), 30_000);
         assert!(st(&u).pay.credit_for_local.is_empty());
         assert!(st(&u).pay.credit_for_remote.is_empty());
@@ -14246,11 +14263,17 @@ mod sym_tests {
         assert_eq!((st(&s).lanes[1].asset, st(&s).lanes[1].sats, st(&s).lanes[1].outnum), (third, 250_000, Some(4)));
         // Replaying with swapped lane order is refused.
         let _ = check_refused(&mut s, req(check_lanes_funding_msg(None, &tx3, &txid3, 2, &[4, 0])));
-        // Persistence across restart and setup_channel replay.
+        // Distinct v21 mirror credits in both further lanes survive restart.
+        let x = crate::payments::Offered { amount_msat: 10_000, hash: [1; 32], cltv: 100 };
+        let y = crate::payments::Offered { hash: [2; 32], ..x };
+        let lanes = &mut s.store.get_mut(&PEER, DBID).unwrap().lanes;
+        lanes[0].pay.credit_for_local = vec![x, x];
+        lanes[1].pay.credit_for_remote = vec![y];
         let blob = s.export_channels();
+        assert_eq!(blob[4], 21);
         let mut r = restart(&blob, 2_000);
         assert!(st(&r).lanes_funding_checked);
-        assert_eq!(st(&r).lanes.len(), 2);
+        assert_eq!(st(&r).lanes, st(&s).lanes);
         assert!(matches!(
             r.handle(&req(setup_msg_for(&r, true, &txid3, 2, &lanes_type(), None))),
             Outcome::Reply(_)

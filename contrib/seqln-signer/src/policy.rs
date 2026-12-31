@@ -1327,11 +1327,13 @@ impl<'a> StoreReader<'a> {
         let (credit_for_local, credit_for_remote) = if version >= 21 {
             (self.offered()?, self.offered()?)
         } else {
-            // Older stores only recorded the two snapshots. Allow one
-            // mirror for each copy currently present on just one side.
+            // A local-only offer may already have settled on the remote
+            // side. Grant it a mirror only if that side has no history.
             let ours = local.as_ref().map_or(&[][..], |t| &t.offered);
             let theirs = remote.as_ref().map_or(&[][..], |t| &t.offered);
-            (minus(theirs, ours), minus(ours, theirs))
+            let credit_for_local = minus(theirs, ours);
+            let credit_for_remote = if remote.is_none() { minus(ours, theirs) } else { Vec::new() };
+            (credit_for_local, credit_for_remote)
         };
         Ok(PayTrack { asset, local, remote, charged_lost, credit_for_local, credit_for_remote })
     }
