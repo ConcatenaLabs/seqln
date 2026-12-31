@@ -42,6 +42,7 @@
 #include <hsmd/permissions.h>
 #include <hsmd/signer_frame.h>
 #include <hsmd/signer_noise.h>
+#include <limits.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -986,15 +987,32 @@ static void remember_priming(bool is_main, const struct node_id *id, u64 dbid,
  * RST): after it, we drop the stale device and await a reconnect rather than
  * freezing.  Generous by default (covers a phone waking + the user approving a
  * sign); env-overridable, mainly so tests can shorten it. */
+#define DEFAULT_OP_TIMEOUT_MS 120000
+#define MIN_OP_TIMEOUT_MS 5000
+static int base_op_timeout_ms;
+
 static int op_timeout_ms(void)
 {
 	const char *e = getenv("SEQLN_SIGNER_OP_TIMEOUT_MS");
-	if (e && e[0]) {
-		int v = atoi(e);
-		if (v > 0)
-			return v;
+	char *end;
+	long v;
+
+	if (!e || !e[0])
+		return DEFAULT_OP_TIMEOUT_MS;
+
+	errno = 0;
+	v = strtol(e, &end, 10);
+	if (errno || *end || v <= 0 || v > INT_MAX) {
+		status_unusual("hsmd-proxy: invalid SEQLN_SIGNER_OP_TIMEOUT_MS,"
+			       " using %d ms", DEFAULT_OP_TIMEOUT_MS);
+		return DEFAULT_OP_TIMEOUT_MS;
 	}
-	return 120000;
+	if (v < MIN_OP_TIMEOUT_MS) {
+		status_unusual("hsmd-proxy: clamping SEQLN_SIGNER_OP_TIMEOUT_MS"
+			       " from %ld to %d ms", v, MIN_OP_TIMEOUT_MS);
+		return MIN_OP_TIMEOUT_MS;
+	}
+	return v;
 }
 
 /*~ Small env-int helper (returns dflt unless the env var parses to > 0). */
@@ -1096,7 +1114,7 @@ static bool replay_priming(const struct primed_req *p, const u8 *expect_reply,
 			   bool *refused)
 {
 	struct timemono deadline
-		= timemono_add(time_mono(), time_from_msec(op_timeout_ms()));
+		= timemono_add(time_mono(), time_from_msec(base_op_timeout_ms));
 	enum hsmd_wire reqt = fromwire_peektype(p->msg);
 	u8 *reply;
 
@@ -1357,6 +1375,8 @@ static void listen_remote_signer(const char *addr)
 	struct pubkey my_pub;
 	int lfd = -1, gai, one = 1;
 
+	base_op_timeout_ms = op_timeout_ms();
+
 	/* Load + validate the pinned keys BEFORE we touch the network, and keep
 	 * them (plus the listen fd) for the lifetime of the proxy so we can
 	 * re-accept a reconnecting device later. */
@@ -1472,6 +1492,7 @@ static u8 *listen_roundtrip(const tal_t *ctx, bool is_main,
 			    enum hsmd_wire reqt)
 {
 	unsigned int rejects = 0;
+	int timeout_ms = base_op_timeout_ms;
 
 	for (;;) {
 		struct timemono deadline;
@@ -1495,7 +1516,7 @@ static u8 *listen_roundtrip(const tal_t *ctx, bool is_main,
 		}
 
 		deadline = timemono_add(time_mono(),
-					time_from_msec(op_timeout_ms()));
+					time_from_msec(timeout_ms));
 
 		st = signer_noise_write_request_poll(signer_noise, is_main, id,
 						     dbid, capabilities, msg_in,
@@ -1527,6 +1548,7 @@ static u8 *listen_roundtrip(const tal_t *ctx, bool is_main,
 					      " reconnect (B6 fail-soft)",
 					      hsmd_wire_name(reqt), rejects,
 					      MAX_MASTER_REJECTS);
+				timeout_ms = base_op_timeout_ms;
 				reply = tal_free(reply);
 				signer_noise = tal_free(signer_noise);
 				continue;
@@ -1549,6 +1571,20 @@ static u8 *listen_roundtrip(const tal_t *ctx, bool is_main,
 			if (!accept_newcomer_once())
 				signer_noise = tal_free(signer_noise);
 			continue;
+		}
+
+		/* A slow signer may need longer even after reconnecting.
+		 * Only double below the default, so this cannot overflow. */
+		if (st == SIGNER_NOISE_TIMEOUT
+		    && timeout_ms < DEFAULT_OP_TIMEOUT_MS) {
+			int next_ms = timeout_ms * 2;
+
+			if (next_ms > DEFAULT_OP_TIMEOUT_MS)
+				next_ms = DEFAULT_OP_TIMEOUT_MS;
+			status_unusual("hsmd-proxy: extending %s retry timeout"
+				       " from %d to %d ms",
+				       hsmd_wire_name(reqt), timeout_ms, next_ms);
+			timeout_ms = next_ms;
 		}
 
 		/* DEVICE_DEAD or TIMEOUT: drop the stale channel (this also
