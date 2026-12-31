@@ -157,7 +157,7 @@ def store_as_version(device, version):
     blob = open(path, 'rb').read()
     payload, mac = blob[:-32], blob[-32:]
     assert hmac.compare_digest(store_mac(payload), mac)
-    assert payload[:4] == b'SQCH' and payload[4] in (6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20), payload[:5]
+    assert payload[:4] == b'SQCH' and payload[4] in (6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21), payload[:5]
     v = payload[4]
     count = struct.unpack('<I', payload[5:9])[0]
     o, entries = 9, []
@@ -203,6 +203,9 @@ def store_as_version(device, version):
         side()
         side()
         skip(8)
+        if v >= 21:
+            for _ in range(2):
+                skip(u16() * (8 + 32 + 4))
         if u8():                       # shutdown script's wallet index (6)
             skip(4)
         if v >= 8:                     # predates validation (8)
@@ -231,6 +234,9 @@ def store_as_version(device, version):
                 side()
                 side()
                 skip(8)
+                if v >= 21:
+                    for _ in range(2):
+                        skip(u16() * (8 + 32 + 4))
         if v >= 14:                    # the settle clock (14)
             skip(1)                    # option_sym_clock
             if u8():                   # its issuer

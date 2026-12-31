@@ -6912,7 +6912,7 @@ mod close_and_revocation_tests {
         assert!(s.store.record_close([0x99; 32]));
         assert!(!s.store.record_close([0x99; 32]));
         s.store.ledger.mark_charged_txid([0x77; 32]);
-        let v20 = policy::encode_channel_store(&s.store);
+        let v20 = policy::encode_channel_store_v20(&s.store);
         assert_eq!(v20[4], 20);
         // A version-19 payload: the same, without the entry's
         // lanes_funding_checked flag (1 byte before the ledger, close record
@@ -7653,8 +7653,12 @@ mod close_and_revocation_tests {
         let c = |o: u64, p: u64, f: u64| close(FUNDING_TXID, &[(ours.clone(), o), (peer.clone(), p), (Vec::new(), f)]);
         assert!(sign_close(&mut s, &c(1, 999_499, 500)).unwrap_err().contains("below its balance 700000"));
         assert_eq!(sign_close(&mut s, &c(700_000, 299_500, 500)), Ok(()));
-        // A commitment of ours giving us less does not lower the figure.
-        assert!(matches!(validate(&mut s, 0, 650_000, 349_000, 1_000), Outcome::Reply(_)));
+        // Our first commitment cannot give away 50,000 atoms without an HTLC.
+        let r = validate(&mut s, 0, 650_000, 349_000, 1_000);
+        assert!(matches!(&r, Outcome::Reject(reason) if reason.contains("49998 fewer than it tracks: 700000 by commitment 0")),
+                "{}", verdict(&r));
+        // A rounding difference is allowed, but the higher balance still stands.
+        assert!(matches!(validate(&mut s, 0, 699_999, 299_001, 1_000), Outcome::Reply(_)));
         assert!(sign_close(&mut s, &c(650_000, 349_500, 500)).unwrap_err().contains("below its balance 700000"));
         // An older commitment is not signed: it would leave this side
         // nothing, with no later commitment to hold it to.
@@ -8062,6 +8066,95 @@ mod close_and_revocation_tests {
         // Permissive mode (the kill-switch) signs it.
         s.set_policy(Policy::Permissive);
         assert!(matches!(sign_remote_with(&mut s, 4, 449_000, 499_000, 1_000, &[theirs, c]), Outcome::Reply(_)));
+    }
+
+    #[test]
+    fn pinned_local_htlc_cannot_exempt_a_remote_reoffer() {
+        // The peer pays the fee. Our entire allowance is one 10-atom HTLC.
+        let mut s = paying_signer(false, 10, 300_000, 699_000);
+        let o = htlc(0, 10_000, 0xA1);
+        // 5,000 msat to the recipient plus the 5,000 msat routing allowance.
+        assert!(preapprove_keysend(&mut s, 0xA1, 5_000, false));
+        assert!(matches!(sign_remote_with(&mut s, 1, 699_000, 299_990, 1_000, &[o]), Outcome::Reply(_)));
+        assert_eq!(spent(&s), 10_000);
+        assert!(matches!(validate_with(&mut s, 1, 299_990, 699_000, 1_000, &[o]), Outcome::Reply(_)));
+        assert_eq!(spent(&s), 10_000);
+        assert!(matches!(sign_remote_with(&mut s, 2, 699_010, 299_990, 1_000, &[]), Outcome::Reply(_)));
+        assert_eq!(spent(&s), 10_000);
+
+        // A v20 snapshot cannot prove the pinned local offer is still owed a mirror.
+        let v20 = policy::encode_channel_store_v20(&s.store);
+        let (back, _, _) = policy::decode_channel_store(&v20).unwrap();
+        let pay = &back[0].1.pay;
+        assert_eq!(pay.local.as_ref().unwrap().offered.len(), 1);
+        assert!(pay.remote.as_ref().unwrap().offered.is_empty());
+        assert!(pay.credit_for_remote.is_empty());
+
+        // Only the peer's commitment advances. The original approval still
+        // exists, but the next identical offer needs another 10,000 msat.
+        let before = s.export_channels();
+        // Reloading v21 must not recreate credit from the pinned snapshot.
+        let mut restarted = signer(Policy::Enforce);
+        restarted.set_now(s.now);
+        restarted.set_limits(s.limits.clone());
+        assert_eq!(restarted.import_channels(&before), Ok(1));
+        assert_eq!(st(&restarted).pay, st(&s).pay);
+        let mut s = restarted;
+        let r = sign_remote_with(&mut s, 3, 699_010, 299_980, 1_000, &[o]);
+        assert!(matches!(&r, Outcome::Reject(reason) if reason.contains("paying 10000 more msat of asset")
+            && reason.contains("would pass its limit of 10000 msat")), "{}", verdict(&r));
+        assert_eq!(s.export_channels(), before);
+
+        // The honest local settlement still succeeds at the limit.
+        assert!(matches!(validate_with(&mut s, 2, 299_990, 699_010, 1_000, &[]), Outcome::Reply(_)));
+        assert_eq!(spent(&s), 10_000);
+    }
+
+    #[test]
+    fn v20_unmatched_offers_mirror_once_after_upgrade() {
+        let mut s = paying_signer(false, 30, 300_000, 699_000);
+        let x = htlc(0, 10_000, 0xA1);
+        let y = htlc(0, 10_000, 0xB2);
+        for k in [0xA1, 0xB2] {
+            assert!(preapprove_keysend(&mut s, k, 10_000, false));
+        }
+        // Two copies of x on the peer's side. Our side mirrors one and
+        // adds y under a different hash, exhausting the allowance.
+        let r = sign_remote_with(&mut s, 1, 699_000, 299_980, 1_000, &[x, x]);
+        assert!(matches!(r, Outcome::Reply(_)), "{}", verdict(&r));
+        assert_eq!(spent(&s), 20_000);
+        let r = validate_with(&mut s, 1, 299_980, 699_000, 1_000, &[y, x]);
+        assert!(matches!(r, Outcome::Reply(_)), "{}", verdict(&r));
+        assert_eq!(spent(&s), 30_000);
+
+        let mut v20 = policy::encode_channel_store_v20(&s.store);
+        v20.extend_from_slice(&s.chstore_mac(&v20));
+        let mut t = signer(Policy::Enforce);
+        t.set_now(s.now);
+        t.set_limits(s.limits.clone());
+        assert_eq!(t.import_channels(&v20), Ok(1));
+        // Only the missing local copy of x can be inferred. The peer
+        // already has a commitment, so y may have settled there.
+        let mut expected = st(&s).pay.clone();
+        expected.credit_for_remote.clear();
+        assert_eq!(st(&t).pay, expected);
+        let v21 = t.export_channels();
+        assert_eq!(v21[4], 21);
+        let mut u = signer(Policy::Enforce);
+        u.set_now(s.now);
+        u.set_limits(s.limits.clone());
+        assert_eq!(u.import_channels(&v21), Ok(1));
+        assert_eq!(st(&u).pay, expected);
+
+        // We can mirror x at the limit. The peer's addition of y is charged.
+        let r = validate_with(&mut u, 2, 299_970, 699_000, 1_000, &[x, x, y]);
+        assert!(matches!(r, Outcome::Reply(_)), "{}", verdict(&r));
+        let r = sign_remote_with(&mut u, 2, 699_000, 299_970, 1_000, &[x, x, y]);
+        assert!(matches!(&r, Outcome::Reject(reason) if reason.contains("paying 10000 more msat of asset")
+            && reason.contains("would pass its limit of 30000 msat")), "{}", verdict(&r));
+        assert_eq!(spent(&u), 30_000);
+        assert!(st(&u).pay.credit_for_local.is_empty());
+        assert!(st(&u).pay.credit_for_remote.is_empty());
     }
 
     #[test]
@@ -8781,7 +8874,7 @@ mod close_and_revocation_tests {
         for n in 0..2 {
             assert!(matches!(validate(&mut s, n, 300_000, 699_000, 1_000), Outcome::Reply(_)));
         }
-        let v20 = policy::encode_channel_store(&s.store);
+        let v20 = policy::encode_channel_store_v20(&s.store);
         // Version 20 less its record of charged txids (none, two bytes) is
         // version 15 without it; less the entry's eighteen flags, its lane
         // count, its swap count and the close record, version 6.
@@ -13320,7 +13413,7 @@ mod sym_tests {
         // Build a valid MAC-authenticated v18 blob by stripping the 1-byte
         // swap count (0) and 1-byte lanes_funding_checked flag (1) from the
         // v20 payload.
-        let v20_payload = policy::encode_channel_store(&s.store);
+        let v20_payload = policy::encode_channel_store_v20(&s.store);
         assert_eq!(v20_payload[4], 20);
         let l = &s.store.ledger;
         let tail = (2 + 32 * l.charged_txids.len())
@@ -13697,9 +13790,9 @@ mod sym_tests {
         assert!(dec[0].1.closed);
         assert!(dec[0].1.swaps.is_empty());
 
-        // decode_channel_store rejects a crafted v20 blob with closed == 1 and swaps > 0.
+        // decode_channel_store rejects a crafted blob with closed == 1 and swaps > 0.
         let mut live_blob = policy::encode_channel_store(&s.store);
-        assert_eq!(live_blob[4], 20);
+        assert_eq!(live_blob[4], policy::CHSTORE_VERSION);
         // Locate the entry's swap count byte (1) right before the 1-swap payload +
         // lanes_funding_checked(1) + trailing sections.
         let l = &s.store.ledger;
@@ -14170,11 +14263,17 @@ mod sym_tests {
         assert_eq!((st(&s).lanes[1].asset, st(&s).lanes[1].sats, st(&s).lanes[1].outnum), (third, 250_000, Some(4)));
         // Replaying with swapped lane order is refused.
         let _ = check_refused(&mut s, req(check_lanes_funding_msg(None, &tx3, &txid3, 2, &[4, 0])));
-        // Persistence across restart and setup_channel replay.
+        // Distinct v21 mirror credits in both further lanes survive restart.
+        let x = crate::payments::Offered { amount_msat: 10_000, hash: [1; 32], cltv: 100 };
+        let y = crate::payments::Offered { hash: [2; 32], ..x };
+        let lanes = &mut s.store.get_mut(&PEER, DBID).unwrap().lanes;
+        lanes[0].pay.credit_for_local = vec![x, x];
+        lanes[1].pay.credit_for_remote = vec![y];
         let blob = s.export_channels();
+        assert_eq!(blob[4], 21);
         let mut r = restart(&blob, 2_000);
         assert!(st(&r).lanes_funding_checked);
-        assert_eq!(st(&r).lanes.len(), 2);
+        assert_eq!(st(&r).lanes, st(&s).lanes);
         assert!(matches!(
             r.handle(&req(setup_msg_for(&r, true, &txid3, 2, &lanes_type(), None))),
             Outcome::Reply(_)
@@ -14336,7 +14435,7 @@ mod sym_tests {
         assert!(matches!(p.handle(&req(lanes_msg(&p, 1, 2, 5, LANE, &next2))), Outcome::Reply(_)));
 
         // Legacy v19 store with pending swap approvals and 3 lanes upgrades
-        // cleanly to v20: pending swaps survive, swaps/states wait for
+        // cleanly: pending swaps survive, swaps/states wait for
         // CHECK_SYM_LANES_FUNDING, and then the swap completes.
         let mut s_v19 = signer();
         s_v19.set_now(1_000);
@@ -14355,7 +14454,7 @@ mod sym_tests {
         assert!(matches!(s_v19.handle(&req(lanes_msg_full(&s_v19, 0, 0, 0, &[(silv(), LANE), (third, 250_000)], &open3, None))), Outcome::Reply(_)));
         assert!(matches!(s_v19.handle(&req(lanes_msg_full(&s_v19, 1, 0, 1, &[(silv(), LANE), (third, 250_000)], &open3, None))), Outcome::Reply(_)));
         assert!(matches!(s_v19.handle(&req(swap_msg(&silv(), 100_000_000, &asset(), 50_000_000))), Outcome::Reply(r) if r[2] == 1));
-        let v20_p = policy::encode_channel_store(&s_v19.store);
+        let v20_p = policy::encode_channel_store_v20(&s_v19.store);
         let l = &s_v19.store.ledger;
         let tail = (2 + 32 * l.charged_txids.len())
             + (2 + 32 * s_v19.store.close_txids.len())
