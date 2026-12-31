@@ -2,10 +2,11 @@
 name: Mac OS pytest
 on:
   pull_request:
+  workflow_dispatch:
 jobs:
   smoke-test:
     name: Smoke Test macOS
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 120
     strategy:
       fail-fast: true
