@@ -249,6 +249,8 @@ struct payment {
 
 	/* Local modifications, from listpeerchannels */
 	struct gossmap_localmods *mods;
+	/* On the root, checked the full amount against all local channels. */
+	bool preflight_done;
 
 	/* Tree structure of payments and subpayments. */
 	struct payment *parent, **children;

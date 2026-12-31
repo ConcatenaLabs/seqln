@@ -54,7 +54,6 @@ def no_htlcs_anywhere(*nodes):
     for n in nodes:
         for c in n.rpc.listpeerchannels()['channels']:
             assert c['htlcs'] == [], c
-    assert nodes[0].rpc.listsendpays()['payments'] == []
 
 
 def test_mpp_in_one_asset(node_factory, bitcoind):
@@ -72,6 +71,9 @@ def test_mpp_in_one_asset(node_factory, bitcoind):
     res = l1.rpc.pay(inv)
     assert res['status'] == 'complete'
     assert res['parts'] >= 2
+    parts = l1.rpc.listsendpays(payment_hash=res['payment_hash'], status='complete')['payments']
+    assert len(parts) >= 2
+    assert sum(part['amount_sent_msat'] for part in parts) == amount
     assert len(chans_in(l1, l2, gold)) == 2
 
     def spent():
@@ -96,6 +98,26 @@ def test_mpp_in_one_asset(node_factory, bitcoind):
     assert only_one(l2.rpc.listinvoices('big')['invoices'])['status'] == 'unpaid'
 
 
+def test_lane_only_shortfall(node_factory, bitcoind):
+    """SILV exists only in a secondary lane. GOLD cannot cover its shortfall."""
+    from test_sym_lanes import lanes_pair, lanes
+
+    l1, l2, gold, silv, _ = lanes_pair(node_factory, bitcoind)
+    balances = lanes(l1, l2)
+    amount = balances[silv] + 1
+    assert balances[gold] > amount
+    inv = l2.rpc.call('invoice', {'amount_msat': amount, 'label': 'lane',
+                                 'description': 'lane', 'asset': silv})
+    with pytest.raises(RpcError, match='Insufficient funds') as err:
+        l1.rpc.pay(inv['bolt11'], retry_for=10)
+    assert err.value.error['code'] == 215
+    assert silv in err.value.error['message']
+    assert f"{balances[silv]}msat" in err.value.error['message']
+    assert only_one(err.value.error['attempts'])['partid'] == 0
+    assert l1.rpc.listsendpays(payment_hash=inv['payment_hash'])['payments'] == []
+    no_htlcs_anywhere(l1, l2)
+
+
 def test_keysend_in_asset(node_factory, bitcoind):
     """keysend pays in the asset named, over its channels; the payee's
     invoice names that asset; a node with channels in two assets must name
@@ -112,6 +134,7 @@ def test_keysend_in_asset(node_factory, bitcoind):
     # With channels in two assets, the caller names one.
     with pytest.raises(RpcError, match=r'several assets: name the one to pay in'):
         l1.rpc.keysend(l2.info['id'], 5000)
+    assert l1.rpc.listsendpays()['payments'] == []
     no_htlcs_anywhere(l1, l2, l3)
 
     # The SILV balance cannot cover a shortfall in GOLD for keysend either.
@@ -120,6 +143,7 @@ def test_keysend_in_asset(node_factory, bitcoind):
                                 'asset': gold})
     assert err.value.error['code'] == 215
     assert gold in err.value.error['message']
+    assert l1.rpc.listsendpays()['payments'] == []
     no_htlcs_anywhere(l1, l2, l3)
 
     before = {a: only_one(chans_in(l2, l1, a))['to_us_msat'] for a in (gold, silv)}

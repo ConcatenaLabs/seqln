@@ -97,6 +97,7 @@ struct payment *payment_new(tal_t *ctx, struct command *cmd,
 	p->cmd = cmd;
 	p->step = PAYMENT_STEP_INITIALIZED;
 	p->finished = false;
+	p->preflight_done = false;
 	p->start_time = clock_time();
 	p->result = NULL;
 	p->why = NULL;
@@ -1112,82 +1113,121 @@ static struct command_result *payment_getroute(struct payment *p)
 	return payment_continue(p);
 }
 
-static const jsmntok_t *listpeerchannels_find_asset(const char *buf,
-						    const jsmntok_t *chan,
-						    const u8 *asset);
+static bool listpeerchannels_primary_matches(const char *buf,
+					     const jsmntok_t *chan,
+					     const u8 *asset);
+static bool listpeerchannels_lane_matches(const char *buf,
+					  const jsmntok_t *lane,
+					  const u8 *asset);
+static bool listpeerchannels_holds(const char *buf, const jsmntok_t *chan,
+				   const u8 *asset);
 
-/* Sum only balances denominated in the payment's asset. */
-static struct amount_msat payment_listpeerchannels_balance_sum(
-	const char *buf, const jsmntok_t *toks, const u8 *asset)
+static bool add_channel_balance(const char *buf, const jsmntok_t *amount,
+				struct amount_msat *sum)
 {
-	const jsmntok_t *channels = json_get_member(buf, toks, "channels"), *channel;
-	struct amount_msat sum = AMOUNT_MSAT(0);
-	size_t i;
+	struct amount_msat balance;
 
-	json_for_each_arr(i, channel, channels) {
-		const jsmntok_t *match, *amount;
-		struct amount_msat spendable;
-
-		match = listpeerchannels_find_asset(buf, channel, asset);
-		if (!match)
-			continue;
-
-		/* spendable_msat belongs to the primary asset alone. For a
-		 * secondary lane we only have its balance as an upper bound. */
-		amount = json_get_member(buf, match, match == channel
-					 ? "spendable_msat" : "to_us_msat");
-		if (!amount || !json_to_msat(buf, amount, &spendable))
-			continue;
-
-		/* An overflowing sum covers any representable payment. */
-		if (!amount_msat_accumulate(&sum, spendable))
-			return AMOUNT_MSAT(UINT64_MAX);
-	}
-	return sum;
+	if (!amount || !json_to_msat(buf, amount, &balance))
+		return true;
+	return amount_msat_accumulate(sum, balance);
 }
 
-/* Both the local channel hints modifier and the getroute fallback have
- * the complete list of channels. Check the root before routing or splitting,
- * even if local mods have already been loaded. */
+/* json_add_sym_lanes reports to_us_msat, but no per-lane spendable_msat.
+ * The resulting sum is an upper bound on what we can send. */
+static bool payment_listpeerchannels_balance_sum(const char *buf,
+						 const jsmntok_t *toks,
+						 const u8 *asset,
+						 struct amount_msat *sum)
+{
+	const jsmntok_t *channels = json_get_member(buf, toks, "channels"), *channel;
+	size_t i;
+
+	*sum = AMOUNT_MSAT(0);
+	if (!channels || channels->type != JSMN_ARRAY)
+		return false;
+	json_for_each_arr(i, channel, channels) {
+		const jsmntok_t *lanes, *lane, *amount;
+		bool primary = listpeerchannels_primary_matches(buf, channel, asset);
+		size_t j;
+
+		if (primary) {
+			amount = json_get_member(buf, channel, "spendable_msat");
+			if (!add_channel_balance(buf, amount, sum))
+				return false;
+		}
+
+		lanes = json_get_member(buf, channel, "seq_lanes");
+		if (!asset || !lanes || lanes->type != JSMN_ARRAY)
+			continue;
+		json_for_each_arr(j, lane, lanes) {
+			const jsmntok_t *number;
+			u32 index;
+
+			if (!listpeerchannels_lane_matches(buf, lane, asset))
+				continue;
+			/* Lane 0 repeats the primary. Its id can still be
+			 * usable when channel_asset is malformed. */
+			number = json_get_member(buf, lane, "lane");
+			if (number && json_to_u32(buf, number, &index) && index == 0) {
+				if (primary)
+					continue;
+				amount = json_get_member(buf, channel, "spendable_msat");
+				primary = true;
+			} else
+				amount = json_get_member(buf, lane, "to_us_msat");
+			if (!add_channel_balance(buf, amount, sum))
+				return false;
+		}
+	}
+	return true;
+}
+
+/* Only a complete, unfiltered list can establish affordability. */
 static struct command_result *payment_load_localmods(struct payment *p,
 						     const char *buffer,
 						     const jsmntok_t *toks)
 {
-	const u8 *asset = p->asset ? p->asset : chainparams->fee_asset_tag;
-	struct amount_msat maxrequired, spendable;
+	struct payment *root = payment_root(p);
+	const u8 *asset = root->asset ? root->asset : chainparams->fee_asset_tag;
+	struct amount_msat maxrequired, balance;
 
-	if (!p->mods)
-		p->mods = gossmods_from_listpeerchannels(
-		    p, p->local_id, buffer, toks, true, gossmod_add_localchan, NULL);
-
-	if (p->parent || p->step != PAYMENT_STEP_INITIALIZED)
+	if (root->preflight_done) {
+		p->mods = root->mods;
 		return NULL;
+	}
 
-	spendable = payment_listpeerchannels_balance_sum(buffer, toks, asset);
-	if (amount_msat_greater(p->our_amount, spendable))
+	if (!payment_listpeerchannels_balance_sum(buffer, toks, asset, &balance))
+		return payment_abort(p, PAY_UNSPECIFIED_ERROR,
+				     "Cannot sum balances from listpeerchannels");
+	if (amount_msat_greater(root->our_amount, balance))
 		return payment_abort(p, PAY_INSUFFICIENT_FUNDS,
 				     "Insufficient funds to perform the payment%s: "
-				     "spendable=%s < payment=%s",
+				     "available at most %s < payment=%s",
 				     asset ? tal_fmt(tmpctx, " in asset %s",
 						     fmt_asset_id(tmpctx, asset)) : "",
-				     fmt_amount_msat(tmpctx, spendable),
-				     fmt_amount_msat(tmpctx, p->our_amount));
+				     fmt_amount_msat(tmpctx, balance),
+				     fmt_amount_msat(tmpctx, root->our_amount));
 
 	/* The payment may still succeed without using the full fee budget. */
-	if (!amount_msat_add(&maxrequired, p->our_amount, p->constraints.fee_budget)
-	    || amount_msat_greater(maxrequired, spendable)) {
+	if (!amount_msat_add(&maxrequired, root->our_amount, root->constraints.fee_budget)
+	    || amount_msat_greater(maxrequired, balance)) {
 		char *msg = tal_fmt(
 		    tmpctx,
 		    "We do not have sufficient funds to pay for the specified "
-		    "fee budget: spendable=%s < payment=%s + budget=%s. This "
+		    "fee budget: available at most %s < payment=%s + budget=%s. This "
 		    "may cause a failed payment, but we'll try anyway.",
-		    fmt_amount_msat(tmpctx, spendable),
-		    fmt_amount_msat(tmpctx, p->our_amount),
-		    fmt_amount_msat(tmpctx, p->constraints.fee_budget));
+		    fmt_amount_msat(tmpctx, balance),
+		    fmt_amount_msat(tmpctx, root->our_amount),
+		    fmt_amount_msat(tmpctx, root->constraints.fee_budget));
 
 		plugin_notify_message(payment_cmd(p), LOG_INFORM, "%s", msg);
 	}
 
+	if (!root->mods)
+		root->mods = gossmods_from_listpeerchannels(
+		    root, root->local_id, buffer, toks, true, gossmod_add_localchan, NULL);
+	p->mods = root->mods;
+	root->preflight_done = true;
 	return NULL;
 }
 
@@ -1208,11 +1248,13 @@ payment_listpeerchannels_success(struct command *cmd,
 static struct command_result *payment_getlocalmods(struct payment *p)
 {
 	struct out_req *req;
+	struct payment *root = payment_root(p);
 
-	/* The hints modifier already checked the full payment. Children
-	 * and route retries reuse its mods. */
-	if (p->mods)
+	/* Children and route retries share the root's checked channel list. */
+	if (root->preflight_done) {
+		p->mods = root->mods;
 		return payment_getroute(p);
+	}
 
 	req = jsonrpc_request_start(payment_cmd(p), "listpeerchannels",
 				    &payment_listpeerchannels_success,
@@ -3115,6 +3157,15 @@ local_channel_hints_listpeerchannels(struct command *cmd,
 	return payment_continue(p);
 }
 
+/* Hints are optional. Direct pay or getroute will retry the full list. */
+static struct command_result *
+local_channel_hints_failed(struct command *cmd, const char *method,
+			   const char *buffer, const jsmntok_t *toks,
+			   struct payment *p)
+{
+	return payment_continue(p);
+}
+
 static struct command_result *local_channel_hints_cb(void *d UNUSED, struct payment *p)
 {
 	struct out_req *req;
@@ -3126,7 +3177,7 @@ static struct command_result *local_channel_hints_cb(void *d UNUSED, struct paym
 
 	req = jsonrpc_request_start(payment_cmd(p), "listpeerchannels",
 				    local_channel_hints_listpeerchannels,
-				    payment_rpc_failure, p);
+				    local_channel_hints_failed, p);
 	return send_outreq(req);
 }
 
@@ -4491,10 +4542,25 @@ static struct command_result *direct_pay_listpeerchannels(struct command *cmd,
 							  const jsmntok_t *toks,
 							  struct payment *p)
 {
-	struct listpeers_channel **channels = json_to_listpeers_channels(tmpctx, buffer, toks);
+	struct listpeers_channel **channels;
 	struct direct_pay_data *d = payment_mod_directpay_get_data(p);
 	const jsmntok_t *chantoks = json_get_member(buffer, toks, "channels");
+	struct command_result *err;
 
+	if (!chantoks || chantoks->type != JSMN_ARRAY) {
+		/* If both optional lookups failed, load the full map
+		 * before route hints test reachability. */
+		if (payment_root(p)->preflight_done)
+			return payment_continue(p);
+		return send_outreq(jsonrpc_request_start(
+			cmd, "listpeerchannels", local_channel_hints_listpeerchannels,
+			payment_rpc_failure, p));
+	}
+	err = payment_load_localmods(p, buffer, toks);
+	if (err)
+		return err;
+
+	channels = json_to_listpeers_channels(tmpctx, buffer, toks);
 	for (size_t i=0; i<tal_count(channels); i++) {
 		struct listpeers_channel *chan = channels[i];
 
@@ -4505,7 +4571,7 @@ static struct command_result *direct_pay_listpeerchannels(struct command *cmd,
 		 * payment's would carry it out of its asset. */
 		if (payment_root(p)->asset) {
 			const jsmntok_t *ct = chantok_of(buffer, chantoks, chan);
-			if (!ct || !listpeerchannels_find_asset(
+			if (!ct || !listpeerchannels_holds(
 					   buffer, ct, payment_root(p)->asset))
 				continue;
 		}
@@ -4538,7 +4604,6 @@ static struct command_result *direct_pay_cb(struct direct_pay_data *d, struct pa
 {
 	struct out_req *req;
 
-/* Look up the direct channel only on root. */
 	if (p->step != PAYMENT_STEP_INITIALIZED)
 		return payment_continue(p);
 
@@ -4546,7 +4611,9 @@ static struct command_result *direct_pay_cb(struct direct_pay_data *d, struct pa
 				    direct_pay_listpeerchannels,
 				    direct_pay_listpeerchannels,
 				    p);
-	json_add_node_id(req->js, "id", p->route_destination);
+	/* After a failed hints lookup we still need the complete list. */
+	if (payment_root(p)->preflight_done)
+		json_add_node_id(req->js, "id", p->route_destination);
 	return send_outreq(req);
 }
 
@@ -4933,34 +5000,43 @@ static bool listpeerchannels_asset(const char *buf, const jsmntok_t *chan,
 	return true;
 }
 
-/* Return the channel for its primary asset, or the matching secondary lane. */
-static const jsmntok_t *listpeerchannels_find_asset(const char *buf,
-						    const jsmntok_t *chan,
-						    const u8 *asset)
+static bool listpeerchannels_primary_matches(const char *buf,
+					     const jsmntok_t *chan,
+					     const u8 *asset)
 {
-	const jsmntok_t *lanes, *t;
 	u8 tag[33];
+
+	if (!asset)
+		return !json_get_member(buf, chan, "channel_asset");
+	return listpeerchannels_asset(buf, chan, tag) && memeq(tag, 33, asset, 33);
+}
+
+static bool listpeerchannels_lane_matches(const char *buf,
+					  const jsmntok_t *lane,
+					  const u8 *asset)
+{
+	u8 tag[33];
+
+	return listpeerchannels_asset_tag(buf, json_get_member(buf, lane, "asset"), tag)
+		&& memeq(tag, 33, asset, 33);
+}
+
+static bool listpeerchannels_holds(const char *buf, const jsmntok_t *chan,
+				   const u8 *asset)
+{
+	const jsmntok_t *lanes, *lane;
 	size_t i;
 
-	/* Bitcoin channels are untagged. */
-	if (!asset)
-		return json_get_member(buf, chan, "channel_asset") ? NULL : chan;
-	if (!listpeerchannels_asset(buf, chan, tag))
-		return NULL;
-	if (memeq(tag, 33, asset, 33))
-		return chan;
-
+	if (listpeerchannels_primary_matches(buf, chan, asset))
+		return true;
 	lanes = json_get_member(buf, chan, "seq_lanes");
-	if (!lanes || lanes->type != JSMN_ARRAY)
-		return NULL;
-	json_for_each_arr(i, t, lanes) {
-		const jsmntok_t *a = json_get_member(buf, t, "asset");
-
-		if (listpeerchannels_asset_tag(buf, a, tag)
-		    && memeq(tag, 33, asset, 33))
-			return t;
+	if (!asset || !lanes || lanes->type != JSMN_ARRAY)
+		return false;
+	json_for_each_arr(i, lane, lanes) {
+		if (listpeerchannels_lane_matches(buf, lane, asset))
+			return true;
 	}
-	return NULL;
+	return false;
 }
 
 static void point_lock_add_scid(struct short_channel_id **scids,
@@ -5069,17 +5145,17 @@ const char *payment_asset_unsendable(const tal_t *ctx, struct command *cmd,
 		const jsmntok_t *cid = json_get_member(buf, t, "channel_id");
 		u8 tag[33];
 
-		if (!listpeerchannels_asset(buf, t, tag))
-			continue;
 		/* An open channel in the asset can carry the payment, now or
 		 * once its peer reconnects or its balance settles: the
 		 * payment's own attempts handle those.  SEQUENTIA: in any of
 		 * its lanes (common/sym_lanes.h). */
-		if (listpeerchannels_find_asset(buf, t, asset)
+		if (listpeerchannels_holds(buf, t, asset)
 		    && state
 		    && (json_tok_streq(buf, state, "CHANNELD_NORMAL")
 			|| json_tok_streq(buf, state, "CHANNELD_AWAITING_SPLICE")))
 			return NULL;
+		if (!listpeerchannels_asset(buf, t, tag))
+			continue;
 		/* A channel still being opened has neither id yet. */
 		tal_append_fmt(&looked, "%s%s in %s (%s)",
 			       looked[0] ? "; " : "",
