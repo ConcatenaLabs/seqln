@@ -2970,10 +2970,11 @@ static struct command_result *age_error(struct command *timer_cmd,
 
 	err = json_scan(tmpctx, buf, result, "{code:%}",
 			JSON_SCAN(json_to_s64, &errcode));
-	/* Askrene may have exited before us during shutdown. */
+	/* Askrene may be gone: we're shutting down, or it's being restarted. */
 	if (!err && errcode == JSONRPC2_METHOD_NOT_FOUND) {
 		plugin_log(timer_cmd->plugin, LOG_DBG,
-			   "askrene-age unavailable, stopping aging timer");
+			   "askrene-age unavailable, will retry");
+		start_aging_timer(timer_cmd->plugin);
 		return timer_complete(timer_cmd);
 	}
 	return plugin_broken_cb(timer_cmd, method, buf, result, unused);
