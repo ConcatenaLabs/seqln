@@ -1432,24 +1432,38 @@ impl Signer {
         let mut assets = self
             .store
             .iter()
-            .filter(|(_, st)| !st.closed)
+            .filter(|(_, st)| {
+                !st.closed && !st.predates_validation && !st.close_signed && st.broadcast_from.is_none()
+            })
             .flat_map(|(_, st)| {
-                st.pay.asset.into_iter().chain(st.lanes.iter().filter_map(|l| explicit_asset(&l.asset)))
+                let lanes = if st.lanes_funding_checked { st.lanes.as_slice() } else { &[] };
+                st.pay.asset.into_iter().chain(lanes.iter().filter_map(|l| explicit_asset(&l.asset)))
             })
             .peekable();
+        let fee = payments::fee_allowance_msat(amount);
+        let need = u128::from(amount) + u128::from(fee);
         if assets.peek().is_none() {
-            return self.payment_fits(Some(amount), None);
+            // payment_fits would reconsider the channels filtered out above.
+            if let Some(limit) = self.limits.unnamed_limit_atoms().map(|a| a.saturating_mul(1000)) {
+                if need > u128::from(limit) {
+                    return Err(format!(
+                        "a keysend of {amount} msat (with {fee} of fee allowance) is over the limit of \
+                         {limit} msat per {} s",
+                        self.limits.period_secs
+                    ));
+                }
+            }
+            return Ok(());
         }
-        let need = amount.saturating_add(payments::fee_allowance_msat(amount));
         if assets.any(|asset| {
-            self.store.ledger.remaining_msat(&self.limits, &asset, self.now).map_or(true, |left| need <= left)
+            self.store.ledger.remaining_msat(&self.limits, &asset, self.now)
+                .map_or(true, |left| need <= u128::from(left))
         }) {
             return Ok(());
         }
         Err(format!(
-            "a keysend of {amount} msat (with {} of fee allowance) exceeds the remaining \
-             allowance of every channel asset",
-            need - amount
+            "a keysend of {amount} msat (with {fee} of fee allowance) exceeds the remaining \
+             allowance of every channel asset"
         ))
     }
 
@@ -13222,6 +13236,51 @@ mod sym_tests {
             Outcome::Reply(_) => panic!("signed"),
             _ => panic!("not refused"),
         }
+    }
+
+    #[test]
+    fn keysend_ignores_unverified_lanes() {
+        let mut s = signer();
+        track_lanes(&mut s);
+        s.limits.default = payments::DefaultLimit::Atoms(10);
+        s.limits.per_asset.insert(explicit_asset(&silv()).unwrap(), None);
+        assert!(s.keysend_fits(500_000).is_ok());
+        s.store.get_mut(&PEER, DBID).unwrap().lanes_funding_checked = false;
+        assert!(s.keysend_fits(500_000).is_err());
+        s.limits.per_asset.insert(explicit_asset(&asset()).unwrap(), None);
+        assert!(s.keysend_fits(500_000).is_ok());
+    }
+
+    #[test]
+    fn keysend_ignores_channels_that_predate_validation_or_are_closing() {
+        let mut s = signer();
+        track_lanes(&mut s);
+        s.limits.default = payments::DefaultLimit::Atoms(10);
+        s.limits.per_asset.insert(explicit_asset(&asset()).unwrap(), None);
+        assert!(s.keysend_fits(500_000).is_ok());
+
+        let open = st(&s).clone();
+        for channel in [
+            ChannelState { predates_validation: true, ..open.clone() },
+            ChannelState { close_signed: true, ..open.clone() },
+            ChannelState { broadcast_from: Some(1), ..open },
+        ] {
+            s.store.insert(PEER, DBID, channel);
+            assert!(s.keysend_fits(500_000).is_err());
+        }
+    }
+
+    #[test]
+    fn keysend_includes_fees_at_a_saturated_limit() {
+        let mut s = signer();
+        s.limits.default = payments::DefaultLimit::Atoms(u64::MAX);
+        let fee = payments::fee_allowance_msat(u64::MAX);
+        let expected = format!("(with {fee} of fee allowance)");
+        assert!(s.keysend_fits(u64::MAX).unwrap_err().contains(&expected));
+        track_lanes(&mut s);
+        let err = s.keysend_fits(u64::MAX).unwrap_err();
+        assert!(err.contains(&expected), "{err}");
+        assert!(err.contains("every channel asset"), "{err}");
     }
 
     #[test]
