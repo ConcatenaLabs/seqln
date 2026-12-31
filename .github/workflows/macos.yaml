@@ -1,7 +1,12 @@
 ---
 name: Mac OS pytest
 on:
+  push:
+    tags:
+      - 'v*'
   pull_request:
+    paths:
+      - '.github/workflows/macos.yaml'
   workflow_dispatch:
 jobs:
   smoke-test:
