@@ -9,6 +9,7 @@ with TEST_NETWORK=sequentia-regtest (README.md, "Testing").
 """
 from decimal import Decimal
 from fixtures import *  # noqa: F401,F403
+from mempool import wait_mempool_spender
 from utils import TEST_NETWORK, only_one, sync_blockheight, wait_for
 
 import pytest
@@ -89,15 +90,8 @@ def test_own_delayed_sweep_waits_for_its_delay(node_factory, bitcoind):
         wait_for(lambda: any(s[0] >= last for s in sweep_feerates(l1, start)))
     l1.daemon.rpcproxy.mock_rpc('sendrawtransaction', None)
 
-    def spender():
-        for txid in bitcoind.rpc.getrawmempool():
-            d = bitcoind.rpc.getrawtransaction(txid, True)
-            if any(v.get('txid') == commit_txid for v in d['vin']):
-                return d
-        return None
     bitcoind.generate_block(1, advance_parent=False)
-    wait_for(lambda: spender() is not None)
-    sweep = spender()
+    sweep = wait_mempool_spender(bitcoind, commit_txid)
     fee = only_one([o for o in sweep['vout'] if o['scriptPubKey']['type'] == 'fee'])
     fee_atoms = int(Decimal(fee['value']) * PAR)
     bitcoind.generate_block(1, wait_for_mempool=sweep['txid'], advance_parent=False)

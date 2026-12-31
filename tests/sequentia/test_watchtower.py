@@ -12,6 +12,7 @@ Run with TEST_NETWORK=sequentia-regtest (README.md, "Testing").
 """
 from decimal import Decimal
 from fixtures import *  # noqa: F401,F403
+from mempool import decoded_transactions
 from pyln.testing.utils import TIMEOUT
 from utils import TEST_NETWORK, only_one, wait_for
 
@@ -168,15 +169,24 @@ def fee_atoms(dec, asset):
     return int(Decimal(fee['value']) * PAR)
 
 
-def spenders(bitcoind, txids, txid):
+def spenders(bitcoind, txids, txid, *, confirmed=False):
     """{vout: (spending tx decoded, input index)} for the outputs of `txid`
     spent by the transactions `txids`."""
     found = {}
-    for t in txids:
-        dec = bitcoind.rpc.getrawtransaction(t, True)
+    for dec in decoded_transactions(bitcoind, txids, confirmed=confirmed):
         for i, vin in enumerate(dec['vin']):
             if vin.get('txid') == txid:
                 found[vin['vout']] = (dec, i)
+    return found
+
+
+def punished(bitcoind, txids, targets, *, confirmed=False):
+    found = {}
+    for dec in decoded_transactions(bitcoind, txids, confirmed=confirmed):
+        for i, vin in enumerate(dec['vin']):
+            key = (vin.get('txid'), vin.get('vout'))
+            if key in targets:
+                found[key] = (dec, i)
     return found
 
 
@@ -278,7 +288,7 @@ def breach(node_factory, bitcoind, executor, directory, rate, victim_offers,
     finally:
         tower.stop()
 
-    mined = spenders(bitcoind, bitcoind.rpc.getblock(block)['tx'], revoked_txid)
+    mined = spenders(bitcoind, bitcoind.rpc.getblock(block)['tx'], revoked_txid, confirmed=True)
     assert set(mined) == set(targets), (mined.keys(), targets)
     for n, (j, i) in mined.items():
         sweep = j['vout'][i]
@@ -567,25 +577,12 @@ def test_watchtower_punishes_second_stage_in_delisted_asset(node_factory, bitcoi
     values = {(revoked_txid, n): outs[n]['value'] for n in outs}
     values[(stage2_txid, 0)] = stage2['vout'][0]['value']
 
-    def punished(txids):
-        found = {}
-        for t in txids:
-            try:
-                dec = bitcoind.rpc.getrawtransaction(t, True)
-            except Exception:
-                continue        # replaced since the mempool was listed
-            for i, vin in enumerate(dec.get('vin', [])):
-                key = (vin.get('txid'), vin.get('vout'))
-                if key in targets:
-                    found[key] = (dec, i)
-        return found
-
     tower = Speculad(l2, bitcoind, wallet, directory)
     tower.start()
     try:
         deadline = time.time() + TIMEOUT
         while True:
-            pending = punished(bitcoind.rpc.getrawmempool())
+            pending = punished(bitcoind, bitcoind.rpc.getrawmempool(), targets)
             if set(targets) <= set(pending) or time.time() > deadline:
                 break
             time.sleep(1)
@@ -596,7 +593,7 @@ def test_watchtower_punishes_second_stage_in_delisted_asset(node_factory, bitcoi
     finally:
         tower.stop()
 
-    mined = punished(bitcoind.rpc.getblock(block)['tx'])
+    mined = punished(bitcoind, bitcoind.rpc.getblock(block)['tx'], targets, confirmed=True)
     assert set(mined) == set(targets), (mined.keys(), targets)
     for key, (j, i) in mined.items():
         sweep = j['vout'][i]
@@ -695,17 +692,17 @@ def test_watchtower_simultaneous_breach_single_fee_coin(node_factory, bitcoind,
         deadline = time.time() + TIMEOUT
         while True:
             mempool = bitcoind.rpc.getrawmempool()
-            if all(set(targets) <= set(spenders(bitcoind, mempool, rtxid))
+            pending_by_tx = {t: spenders(bitcoind, mempool, t) for t in targets_by_tx}
+            if all(set(targets) <= set(pending_by_tx[rtxid])
                    for rtxid, targets in targets_by_tx.items()):
                 break
             if time.time() > deadline:
                 break
             time.sleep(1)
         print(tower.output())
-        mempool = bitcoind.rpc.getrawmempool()
         pending_txs = {}
         for rtxid, targets in targets_by_tx.items():
-            pending = spenders(bitcoind, mempool, rtxid)
+            pending = pending_by_tx[rtxid]
             assert set(targets) <= set(pending), (rtxid, targets, pending)
             for j, _ in pending.values():
                 pending_txs[j['txid']] = j
@@ -734,7 +731,7 @@ def test_watchtower_simultaneous_breach_single_fee_coin(node_factory, bitcoind,
     for dec in revoked_list:
         rtxid = dec['txid']
         outs = {o['n']: o for o in dec['vout']}
-        mined = spenders(bitcoind, block_txs, rtxid)
+        mined = spenders(bitcoind, block_txs, rtxid, confirmed=True)
         assert set(mined) == set(targets_by_tx[rtxid]), (rtxid, mined.keys())
         for n, (j, i) in mined.items():
             sweep = j['vout'][i]

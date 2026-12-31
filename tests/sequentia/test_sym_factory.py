@@ -11,6 +11,7 @@ Run with TEST_NETWORK=sequentia-regtest (README.md, "Testing").
 """
 from decimal import Decimal
 from fixtures import *  # noqa: F401,F403
+from mempool import wait_mempool_spender
 from utils import TEST_NETWORK, only_one, wait_for
 
 import json
@@ -275,14 +276,7 @@ def test_factory_split_reorged(node_factory, bitcoind):
     # The split goes into a block anchored to a parent block about to go.
     orphan = bitcoind.mine_parent(1)[0]
     m0.rpc.close(hub.info['id'])
-    wait_for(lambda: len(bitcoind.rpc.getrawmempool()) >= 1)
-    split_txid = None
-    for t in bitcoind.rpc.getrawmempool():
-        d = bitcoind.rpc.getrawtransaction(t, 1)
-        if any(v.get('txid') == f['factory_txid'] and v.get('vout') == f['factory_outnum']
-               for v in d['vin']):
-            split_txid = t
-    assert split_txid
+    split_txid = wait_mempool_spender(bitcoind, f['factory_txid'], f['factory_outnum'])['txid']
     base = bitcoind.rpc.getblockcount()
     gone = bitcoind.generate_block(1, advance_parent=False)
     for n in (hub, m1):
