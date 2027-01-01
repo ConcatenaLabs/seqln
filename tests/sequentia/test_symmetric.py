@@ -62,7 +62,14 @@ def pay(src, dst, msat, asset):
     inv = dst.rpc.call('invoice', {'amount_msat': msat, 'label': 'l%d' % pay.n,
                                    'description': 'sym', 'asset': asset})
     pay.n += 1
-    return src.rpc.pay(inv['bolt11'])
+    result = src.rpc.pay(inv['bolt11'])
+
+    def settled(a, b):
+        chans = a.rpc.listpeerchannels(b.info['id'])['channels']
+        return bool(chans) and all(c['peer_connected'] and c['htlcs'] == [] for c in chans)
+
+    wait_for(lambda: settled(src, dst) and settled(dst, src))
+    return result
 
 
 pay.n = 0

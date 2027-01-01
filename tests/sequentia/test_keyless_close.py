@@ -253,6 +253,7 @@ def test_keyless_node_closes_and_restarts(node_factory, bitcoind, directory, ope
                         .format(before, sum(seen), len(seen),
                                 "answered" if seen[-1] else "did not", after))
         assert channel(l1, l2)['state'] == 'CLOSINGD_COMPLETE'
+        wait_for(lambda: len(bitcoind.rpc.getrawmempool()) == 1)
         close_txid = only_one(bitcoind.rpc.getrawmempool())
 
         # Restart with the close unconfirmed; the peer reconnects.
