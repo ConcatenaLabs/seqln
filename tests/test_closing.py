@@ -1259,10 +1259,12 @@ def test_penalty_htlc_tx_fulfill(node_factory, bitcoind, chainparams, anchors):
 
     inv = l4.rpc.invoice(10**9 // 2, '1', 'balancer')
     l2.rpc.xpay(inv['bolt11'])
-    wait_for(lambda: only_one(l1.rpc.listpeerchannels()['channels'])['htlcs'] == [])
+    for n in (l2, l3, l4):
+        wait_for(lambda: all(c['htlcs'] == [] for c in n.rpc.listpeerchannels()['channels']))
 
     # now we send one 'sticky' htlc: l4->l1
     amt = 10**8 // 2
+    wait_for(lambda: only_one(l4.rpc.listpeerchannels()['channels'])['spendable_msat'] >= amt)
     sticky_inv = l1.rpc.invoice(amt, '2', 'sticky')
     route = l4.single_route(l1.info['id'], amt)
     l4.rpc.sendpay(route, sticky_inv['payment_hash'], payment_secret=sticky_inv['payment_secret'])
