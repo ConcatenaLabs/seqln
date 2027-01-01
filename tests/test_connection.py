@@ -3884,46 +3884,65 @@ def test_multichan_stress(node_factory, executor, bitcoind):
               # We say this, but l2 will choose.
               'channel': scid23}]
 
-    seen_fail = threading.Event()
     stop = threading.Event()
+    deadline = time.monotonic() + TIMEOUT
+
+    def try_payment(label, expect_deadline):
+        inv = l3.rpc.invoice(100, label, "desc")
+        l1.rpc.sendpay(route, inv['payment_hash'], payment_secret=inv['payment_secret'])
+        time.sleep(0.05)
+        while True:
+            try:
+                l1.rpc.waitsendpay(inv['payment_hash'], timeout=1)
+                return True
+            except RpcError as e:
+                if e.error.get('code') == 200:
+                    if time.monotonic() >= expect_deadline:
+                        raise
+                    continue
+                return False
 
     def send_many_payments():
         passes = 0
         fails = 0
-        # Make sure we try many times, and get at least one pass and fail.
-        while not stop.is_set() and (passes == 0 or fails == 0 or passes + fails < 30):
-            inv = l3.rpc.invoice(100, "label-" + str(passes + fails), "desc")
-            l1.rpc.sendpay(route, inv['payment_hash'], payment_secret=inv['payment_secret'])
-            time.sleep(0.05)
-            try:
-                l1.rpc.waitsendpay(inv['payment_hash'])
+        while not stop.is_set():
+            if try_payment("label-" + str(passes + fails), deadline):
                 passes += 1
-            except RpcError:
+            else:
                 fails += 1
-                seen_fail.set()
+        return passes, fails
 
     # Send a heap of payments, while reconnecting...
     fut = executor.submit(send_many_payments)
 
-    # ...until the payments have seen a pass and a fail: on a loaded
-    # machine thirty reconnections can all fall between two payments, and
-    # with the peers connected from then on none would ever fail.
-    reconnects = 0
-    deadline = time.time() + TIMEOUT
     try:
-        while (reconnects < 30 or not fut.done()) and time.time() < deadline:
+        for _ in range(30):
             l3.rpc.disconnect(l2.info['id'], force=True)
-            if reconnects >= 30 and not seen_fail.is_set():
-                seen_fail.wait(max(0, deadline - time.time()))
-            else:
-                time.sleep(0.1)
+            time.sleep(0.1)
             l3.rpc.connect(l2.info['id'], 'localhost', l2.port)
-            reconnects += 1
-            if reconnects >= 30 and seen_fail.is_set():
+            if time.monotonic() >= deadline:
                 break
-        fut.result(TIMEOUT)
     finally:
         stop.set()
+    passes, fails = fut.result(TIMEOUT)
+
+    # Ensure at least 30 total attempts, one pass while connected, and one
+    # deterministic failure while l2/l3 are disconnected (avoiding a circular
+    # wait if a flap caught an already-committed HTLC).
+    wait_for(lambda: only_one(l3.rpc.listpeers(l2.info['id'])['peers'])['connected'])
+    while passes == 0 or passes + fails < 30:
+        if try_payment("label-" + str(passes + fails), time.monotonic() + TIMEOUT):
+            passes += 1
+        else:
+            fails += 1
+    if fails == 0:
+        l3.rpc.disconnect(l2.info['id'], force=True)
+        wait_for(lambda: not only_one(l3.rpc.listpeers(l2.info['id'])['peers'])['connected'])
+        wait_for(lambda: not only_one(l2.rpc.listpeers(l3.info['id'])['peers'])['connected'])
+        assert not try_payment("label-" + str(passes + fails), time.monotonic() + TIMEOUT)
+        fails += 1
+        l3.rpc.connect(l2.info['id'], 'localhost', l2.port)
+    assert passes > 0 and fails > 0 and passes + fails >= 30
 
     wait_for(lambda: only_one(l3.rpc.listpeers(l2.info['id'])['peers'])['connected'])
     inv = l3.rpc.invoice(50000000, "invoice4", "invoice4")
