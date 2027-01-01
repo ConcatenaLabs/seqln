@@ -3884,6 +3884,7 @@ def test_multichan_stress(node_factory, executor, bitcoind):
               # We say this, but l2 will choose.
               'channel': scid23}]
 
+    started = threading.Event()
     stop = threading.Event()
     deadline = time.monotonic() + TIMEOUT
 
@@ -3903,6 +3904,7 @@ def test_multichan_stress(node_factory, executor, bitcoind):
                 return False
 
     def send_many_payments():
+        started.set()
         passes = 0
         fails = 0
         while not stop.is_set():
@@ -3916,6 +3918,7 @@ def test_multichan_stress(node_factory, executor, bitcoind):
     fut = executor.submit(send_many_payments)
 
     try:
+        assert started.wait(TIMEOUT)
         for _ in range(30):
             l3.rpc.disconnect(l2.info['id'], force=True)
             time.sleep(0.1)
@@ -3930,8 +3933,10 @@ def test_multichan_stress(node_factory, executor, bitcoind):
     # deterministic failure while l2/l3 are disconnected (avoiding a circular
     # wait if a flap caught an already-committed HTLC).
     wait_for(lambda: only_one(l3.rpc.listpeers(l2.info['id'])['peers'])['connected'])
+    connected_deadline = time.monotonic() + TIMEOUT
     while passes == 0 or passes + fails < 30:
-        if try_payment("label-" + str(passes + fails), time.monotonic() + TIMEOUT):
+        assert time.monotonic() < connected_deadline, f"timed out waiting for passes={passes}, fails={fails}"
+        if try_payment("label-" + str(passes + fails), connected_deadline):
             passes += 1
         else:
             fails += 1
