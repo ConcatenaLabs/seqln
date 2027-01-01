@@ -421,7 +421,11 @@ def test_grpc_block_added_notifications(node_factory, bitcoind):
 
     # Test the block_added notification
     # Start listening to block added events over grpc
-    block_added_stream = l1.grpc.SubscribeBlockAdded(clnpb.StreamBlockAddedRequest())
+    block_added_stream = l1.grpc.SubscribeBlockAdded(
+        clnpb.StreamBlockAddedRequest(), timeout=TIMEOUT
+    )
+    # Wait until the server executes self.events.subscribe() and sends headers.
+    block_added_stream.initial_metadata()
     bitcoind.generate_block(10)
     for block_added_event in block_added_stream:
         assert block_added_event.hash is not None
@@ -436,11 +440,11 @@ def test_grpc_connect_notification(node_factory):
     l1, l2 = node_factory.get_nodes(2)
 
     # Test the connect notification
-    connect_stream = l1.grpc.SubscribeConnect(clnpb.StreamConnectRequest())
-
-    # FIXME: The above does not seem to be synchronous, causing a flake.  Wait
-    # until it does something (and this seems to be something!)
-    l1.daemon.wait_for_log('plugin-cln-grpc: received settings ACK')
+    connect_stream = l1.grpc.SubscribeConnect(
+        clnpb.StreamConnectRequest(), timeout=TIMEOUT
+    )
+    # Wait until the server executes self.events.subscribe() and sends headers.
+    connect_stream.initial_metadata()
     l2.connect(l1)
 
     for connect_event in connect_stream:
@@ -452,7 +456,11 @@ def test_grpc_custommsg_notification(node_factory):
     l1, l2 = node_factory.get_nodes(2)
 
     # Test the connect notification
-    custommsg_stream = l1.grpc.SubscribeCustomMsg(clnpb.StreamCustomMsgRequest())
+    custommsg_stream = l1.grpc.SubscribeCustomMsg(
+        clnpb.StreamCustomMsgRequest(), timeout=TIMEOUT
+    )
+    # Wait until the server executes self.events.subscribe() and sends headers.
+    custommsg_stream.initial_metadata()
     l2.connect(l1)
 
     # Send the custom-msg to node l1
