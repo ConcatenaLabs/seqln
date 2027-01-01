@@ -9,7 +9,7 @@ with TEST_NETWORK=sequentia-regtest (README.md, "Testing").
 """
 from decimal import Decimal
 from fixtures import *  # noqa: F401,F403
-from mempool import wait_mempool_spender
+from mempool import spender_of, wait_mempool_spender
 from utils import TEST_NETWORK, only_one, sync_blockheight, wait_for
 
 import pytest
@@ -90,11 +90,21 @@ def test_own_delayed_sweep_waits_for_its_delay(node_factory, bitcoind):
         wait_for(lambda: any(s[0] >= last for s in sweep_feerates(l1, start)))
     l1.daemon.rpcproxy.mock_rpc('sendrawtransaction', None)
 
+    block_before = bitcoind.rpc.getblockcount()
     bitcoind.generate_block(1, advance_parent=False)
-    sweep = wait_mempool_spender(bitcoind, commit_txid)
+    block_txs = bitcoind.rpc.getblock(
+        bitcoind.rpc.getblockhash(block_before + 1))['tx']
+    sweep, _ = spender_of(bitcoind, commit_txid, None, block_txs, confirmed=True)
+    if sweep is None:
+        wait_mempool_spender(bitcoind, commit_txid)
+        block_before = bitcoind.rpc.getblockcount()
+        bitcoind.generate_block(1, advance_parent=False)
+        block_txs = bitcoind.rpc.getblock(
+            bitcoind.rpc.getblockhash(block_before + 1))['tx']
+        sweep, _ = spender_of(bitcoind, commit_txid, None, block_txs, confirmed=True)
+    assert sweep is not None
     fee = only_one([o for o in sweep['vout'] if o['scriptPubKey']['type'] == 'fee'])
     fee_atoms = int(Decimal(fee['value']) * PAR)
-    bitcoind.generate_block(1, wait_for_mempool=sweep['txid'], advance_parent=False)
     assert bitcoind.rpc.getrawtransaction(sweep['txid'], True)['confirmations'] >= 1
 
     seq = sweep_feerates(l1, start)
