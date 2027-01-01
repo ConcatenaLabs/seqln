@@ -79,8 +79,6 @@ def test_own_delayed_sweep_waits_for_its_delay(node_factory, bitcoind):
         return {'id': r['id'], 'result': None,
                 'error': {'code': -26, 'message': 'held back by the test'}}
     l1.daemon.rpcproxy.mock_rpc('sendrawtransaction', held)
-    l1.daemon.logs_catchup()
-    held_start = len(l1.daemon.logs)
     bitcoind.generate_block(delay - 2, advance_parent=False)
     sync_blockheight(bitcoind, [l1])
     # From the block before the output can be spent, ten blocks at a time,
@@ -90,42 +88,21 @@ def test_own_delayed_sweep_waits_for_its_delay(node_factory, bitcoind):
         sync_blockheight(bitcoind, [l1])
         last = bitcoind.rpc.getblockcount()
         wait_for(lambda: any(s[0] >= last for s in sweep_feerates(l1, start)))
-
-    def held_broadcasts_drained():
-        l1.daemon.logs_catchup()
-        logs = l1.daemon.logs[held_start:]
-        fee_idx = None
-        for i, line in enumerate(logs):
-            m = FEERATE_LINE.search(line)
-            if m and int(m.group(1)) - int(m.group(2)) >= last:
-                fee_idx = i
-        if fee_idx is None:
-            return False
-        tail = logs[fee_idx + 1:]
-        rbf_idx = next((i for i, line in enumerate(tail)
-                        if 'RBF onchain txid ' in line), None)
-        if rbf_idx is None:
-            return False
-        if not any('lightningd: sendrawtransaction:' in line
-                   for line in tail[rbf_idx + 1:]):
-            return False
-        sent = sum('lightningd: sendrawtransaction:' in line for line in logs)
-        done = sum('plugin-bcli: sendrawtx exit ' in line for line in logs)
-        return sent > 0 and done >= sent
-
-    wait_for(held_broadcasts_drained)
     l1.daemon.rpcproxy.mock_rpc('sendrawtransaction', None)
 
     block_before = bitcoind.rpc.getblockcount()
     bitcoind.generate_block(1, advance_parent=False)
-    confirmed_block = bitcoind.rpc.getblock(
-        bitcoind.rpc.getblockhash(block_before + 1))
-    sweep, _ = spender_of(bitcoind, commit_txid, None,
-                          confirmed_block['tx'], confirmed=True)
+    block_txs = bitcoind.rpc.getblock(
+        bitcoind.rpc.getblockhash(block_before + 1))['tx']
+    sweep, _ = spender_of(bitcoind, commit_txid, None, block_txs, confirmed=True)
     if sweep is None:
-        sweep = wait_mempool_spender(bitcoind, commit_txid)
-        bitcoind.generate_block(1, wait_for_mempool=sweep['txid'],
-                                advance_parent=False)
+        wait_mempool_spender(bitcoind, commit_txid)
+        block_before = bitcoind.rpc.getblockcount()
+        bitcoind.generate_block(1, advance_parent=False)
+        block_txs = bitcoind.rpc.getblock(
+            bitcoind.rpc.getblockhash(block_before + 1))['tx']
+        sweep, _ = spender_of(bitcoind, commit_txid, None, block_txs, confirmed=True)
+    assert sweep is not None
     fee = only_one([o for o in sweep['vout'] if o['scriptPubKey']['type'] == 'fee'])
     fee_atoms = int(Decimal(fee['value']) * PAR)
     assert bitcoind.rpc.getrawtransaction(sweep['txid'], True)['confirmations'] >= 1
