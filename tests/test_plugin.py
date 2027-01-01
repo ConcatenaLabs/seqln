@@ -1668,7 +1668,12 @@ def test_sendpay_notifications(node_factory, bitcoind):
     assert len(results['sendpay_failure']) == 1
 
     assert results['sendpay_success'][0] == response1
-    assert results['sendpay_failure'][0] == err.value.error
+    # wallet_payment_set_failinfo does not persist raw_message (lightningd/pay.c),
+    # so waitsendpay omits it when reading from SQLite after a fast failure.
+    notif = dict(results['sendpay_failure'][0])
+    if 'raw_message' not in err.value.error['data']:
+        notif['data'] = {k: v for k, v in notif['data'].items() if k != 'raw_message'}
+    assert notif == err.value.error
     fail_data = err.value.error['data']
     assert fail_data['status'] == 'failed'
     assert fail_data['completed_at'] is not None
@@ -4303,6 +4308,7 @@ def test_sql(node_factory, bitcoind):
     scid, _ = l1.fundchannel(l2)
     # Completely forget old channel
     bitcoind.generate_block(99)
+    sync_blockheight(bitcoind, [l1, l2, l3])
     wait_for(lambda: len(l2.rpc.listpeerchannels()['channels']) == 2)
 
     # Make sure l3 sees new channel
