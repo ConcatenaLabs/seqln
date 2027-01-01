@@ -1,5 +1,5 @@
 from fixtures import *  # noqa: F401,F403
-from pyln.testing.utils import RUST, TEST_NETWORK, wait_for, RpcError
+from pyln.testing.utils import RUST, TEST_NETWORK, TIMEOUT, wait_for, RpcError
 from pyln.client import Millisatoshi
 import requests
 from pathlib import Path
@@ -289,7 +289,7 @@ def notifications_received_via_websocket(l1, base_url, http_session, rpc_method=
         connection_error_msg = str(data)
 
     try:
-        sio.connect(base_url)
+        sio.connect(base_url, wait_timeout=TIMEOUT)
     except socketio.exceptions.ConnectionError as e:
         # Use the detailed error message if available
         error_str = connection_error_msg if connection_error_msg else str(e)
@@ -511,7 +511,7 @@ def test_websocket_upgrade_header(node_factory):
         nonlocal connection_error_msg
         connection_error_msg = str(data)
     try:
-        sio.connect(base_url)
+        sio.connect(base_url, wait_timeout=TIMEOUT)
     except socketio.exceptions.ConnectionError as e:
         error_str = connection_error_msg if connection_error_msg else str(e)
         expect_error = "Missing rune"
