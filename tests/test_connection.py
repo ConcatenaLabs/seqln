@@ -21,6 +21,7 @@ import pytest
 import random
 import re
 import statistics
+import threading
 import time
 import unittest
 import websocket
@@ -3883,11 +3884,14 @@ def test_multichan_stress(node_factory, executor, bitcoind):
               # We say this, but l2 will choose.
               'channel': scid23}]
 
+    seen_fail = threading.Event()
+    stop = threading.Event()
+
     def send_many_payments():
         passes = 0
         fails = 0
         # Make sure we try many times, and get at least one pass and fail.
-        while passes == 0 or fails == 0 or passes + fails < 30:
+        while not stop.is_set() and (passes == 0 or fails == 0 or passes + fails < 30):
             inv = l3.rpc.invoice(100, "label-" + str(passes + fails), "desc")
             l1.rpc.sendpay(route, inv['payment_hash'], payment_secret=inv['payment_secret'])
             time.sleep(0.05)
@@ -3896,7 +3900,7 @@ def test_multichan_stress(node_factory, executor, bitcoind):
                 passes += 1
             except RpcError:
                 fails += 1
-                pass
+                seen_fail.set()
 
     # Send a heap of payments, while reconnecting...
     fut = executor.submit(send_many_payments)
@@ -3906,12 +3910,20 @@ def test_multichan_stress(node_factory, executor, bitcoind):
     # with the peers connected from then on none would ever fail.
     reconnects = 0
     deadline = time.time() + TIMEOUT
-    while (reconnects < 30 or not fut.done()) and time.time() < deadline:
-        l3.rpc.disconnect(l2.info['id'], force=True)
-        time.sleep(0.1)
-        l3.rpc.connect(l2.info['id'], 'localhost', l2.port)
-        reconnects += 1
-    fut.result(TIMEOUT)
+    try:
+        while (reconnects < 30 or not fut.done()) and time.time() < deadline:
+            l3.rpc.disconnect(l2.info['id'], force=True)
+            if reconnects >= 30 and not seen_fail.is_set():
+                seen_fail.wait(max(0, deadline - time.time()))
+            else:
+                time.sleep(0.1)
+            l3.rpc.connect(l2.info['id'], 'localhost', l2.port)
+            reconnects += 1
+            if reconnects >= 30 and seen_fail.is_set():
+                break
+        fut.result(TIMEOUT)
+    finally:
+        stop.set()
 
     wait_for(lambda: only_one(l3.rpc.listpeers(l2.info['id'])['peers'])['connected'])
     inv = l3.rpc.invoice(50000000, "invoice4", "invoice4")
