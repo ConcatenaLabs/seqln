@@ -4,7 +4,7 @@ from hashlib import sha256
 from pathlib import Path
 from pyln.client import RpcError, Millisatoshi
 from pyln.proto.onion import TlvPayload
-from pyln.testing.utils import EXPERIMENTAL_DUAL_FUND, FUNDAMOUNT, scid_to_int, SEQUENTIA_NETWORKS
+from pyln.testing.utils import EXPERIMENTAL_DUAL_FUND, FUNDAMOUNT, scid_to_int, SEQUENTIA_NETWORKS, VALGRIND
 from utils import (
     wait_for, only_one, sync_blockheight, TIMEOUT,
     mine_funding_to_announce, first_scid, serialize_payload_tlv, serialize_payload_final_tlv,
@@ -4847,16 +4847,17 @@ def test_recurrence_expired_offer(node_factory, bitcoind):
     """We *can* use an expired offer for successive recurrences"""
     l1, l2 = node_factory.line_graph(2)
 
+    scale = 3 if VALGRIND else 1
     offer = l2.rpc.offer(amount='1msat',
                          description='paywindow test',
-                         recurrence='20seconds',
-                         absolute_expiry=int(time.time()) + 15)
+                         recurrence=f'{20 * scale}seconds',
+                         absolute_expiry=int(time.time()) + 15 * scale)
     ret = l1.rpc.fetchinvoice(offer=offer['bolt12'],
                               recurrence_counter=0,
                               recurrence_label='test_recurrence_expired_offer')
     l1.rpc.pay(ret['invoice'], label='test_recurrence_expired_offer')
 
-    time.sleep(16)
+    time.sleep(15 * scale + 1)
     ret = l1.rpc.fetchinvoice(offer=offer['bolt12'],
                               recurrence_counter=1,
                               recurrence_label='test_recurrence_expired_offer')

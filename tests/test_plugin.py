@@ -2422,8 +2422,7 @@ def test_watchtower(node_factory, bitcoind, directory, chainparams):
     l2.daemon.wait_for_log(r'Peer permanent failure in')
 
     # Now make sure the penalty output ends up in our wallet
-    fund_txids = [o['txid'] for o in l2.rpc.listfunds()['outputs']]
-    assert(penalty_meta['txid'] in fund_txids)
+    wait_for(lambda: penalty_meta['txid'] in [o['txid'] for o in l2.rpc.listfunds()['outputs']])
 
 
 def test_plugin_fail(node_factory):
