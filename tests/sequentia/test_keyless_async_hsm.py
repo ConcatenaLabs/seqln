@@ -149,7 +149,7 @@ class DelayingRelay(object):
 
 def keyless_node_with_relay(node_factory, directory, proxy_bin=kc.PROXY):
     """Start a keyless node whose device connects through `DelayingRelay`."""
-    proxy_port = kc.free_port()
+    proxy_port = node_factory.get_reusable_port()
     relay = DelayingRelay(proxy_port)
     relay.start()
     host_priv, host_pub = kc.genkey()

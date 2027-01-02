@@ -22,6 +22,7 @@ import os
 import random
 import re
 import shutil
+import socket
 import sqlite3
 import string
 import struct
@@ -2059,6 +2060,7 @@ class NodeFactory(object):
         self.next_id = 1
         self.nodes = []
         self.reserved_ports = []
+        self.reserved_sockets = []
         self.executor = executor
         self.bitcoind = bitcoind
         self.directory = directory
@@ -2137,7 +2139,7 @@ class NodeFactory(object):
                  expect_fail=False, cleandir=True, gossip_store_file=None, unused_grpc_port=True, **kwargs):
         node_id = self.get_node_id() if not node_id else node_id
         port = reserve_unused_port()
-        grpc_port = self.get_unused_port() if unused_grpc_port else None
+        grpc_port = self.get_reusable_port() if unused_grpc_port else None
 
         lightning_dir = os.path.join(
             self.directory, "lightning-{}/".format(node_id))
@@ -2258,6 +2260,19 @@ class NodeFactory(object):
         self.reserved_ports.append(port)
         return port
 
+    def get_reusable_port(self):
+        """Reserve a loopback port for a listener that sets SO_REUSEADDR."""
+        port = self.get_unused_port()
+        if sys.platform == 'linux':
+            # TIME_WAIT can expire before a restart. A bound, non-listening
+            # socket keeps the port out of ephemeral allocation across workers
+            # while allowing the listener to bind explicitly with SO_REUSEADDR.
+            sock = socket.socket()
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(('127.0.0.1', port))
+            self.reserved_sockets.append(sock)
+        return port
+
     def killall(self, expected_successes):
         """Returns true if every node we expected to succeed actually succeeded"""
         unexpected_fail = False
@@ -2288,6 +2303,8 @@ class NodeFactory(object):
                     json.dumps(leaks, sort_keys=True, indent=4)
                 ))
 
+        for sock in self.reserved_sockets:
+            sock.close()
         for p in self.reserved_ports:
             drop_unused_port(p)
 

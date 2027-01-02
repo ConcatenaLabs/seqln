@@ -16,7 +16,6 @@ from utils import TEST_NETWORK, only_one, wait_for
 import os
 import pytest
 import signal
-import socket
 import subprocess
 import threading
 import time
@@ -49,14 +48,6 @@ def genkey():
     serves the node)."""
     out = subprocess.check_output([SIGNER, '--genkey']).decode().split()
     return out[1], out[3]
-
-
-def free_port():
-    s = socket.socket()
-    s.bind(('127.0.0.1', 0))
-    port = s.getsockname()[1]
-    s.close()
-    return port
 
 
 class Device(object):
@@ -128,7 +119,7 @@ def keyless_node(node_factory, directory, trace=False, pay_limit=TEST_PAY_LIMIT,
     `dev_fail=False` runs lightningd without the harness's
     dev-fail-on-subdaemon-fail, which exits it on any subdaemon failure, so a
     refusal by the device plays out as it does in production."""
-    port = free_port()
+    port = node_factory.get_reusable_port()
     host_priv, host_pub = genkey()
     dev_priv, dev_pub = genkey()
     device = Device(directory, port, dev_priv, host_pub, trace, pay_limit, pay_limits, close_to, rates)

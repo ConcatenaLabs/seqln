@@ -30,7 +30,7 @@ pytestmark = pytest.mark.skipif(TEST_NETWORK != 'sequentia-regtest',
 def test_keyless_open_survives_its_device_going_away(node_factory, bitcoind, directory):
     asset = bitcoind.issue_asset(1000)
     bitcoind.set_fee_rates({bitcoind.POLICY_ASSET: kc.PAR, asset: kc.PAR})
-    port = kc.free_port()
+    port = node_factory.get_reusable_port()
     host_priv, host_pub = kc.genkey()
     dev_priv, dev_pub = kc.genkey()
 
