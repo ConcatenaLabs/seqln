@@ -5,6 +5,7 @@ from utils import (
     wait_for,
     mine_funding_to_announce,
     sync_blockheight,
+    SEQUENTIA_NETWORKS,
     TEST_NETWORK,
 )
 import pytest
@@ -778,6 +779,11 @@ def test_privatechan(node_factory, bitcoind):
 def test_hardmpp2(node_factory, bitcoind):
     """Credits to @daywalker90 for this test case."""
     opts = {"disable-mpp": None, "fee-base": 0, "fee-per-satoshi": 10, 'allow-deprecated-apis': True}
+    if TEST_NETWORK in SEQUENTIA_NETWORKS:
+        # renepay reads spendable before the first fee update. Keep opening
+        # and commitment estimates at the fixture's low rate to leave room
+        # for the heavier Elements HTLC outputs as parts accumulate.
+        opts['feerates'] = (3750,) * 4
     l1, l2, l3 = node_factory.get_nodes(3, opts=opts)
     start_channels(
         [
