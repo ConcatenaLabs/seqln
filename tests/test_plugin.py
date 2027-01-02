@@ -3105,6 +3105,114 @@ def test_plugin_shutdown(node_factory):
                              'test_libplugin: failed to self-terminate in time, killing.'])
 
 
+def test_plugin_shutdown_pending_requests(node_factory, directory):
+    """Test requests dispatched during shutdown after non-shutdown plugins exit."""
+    plugin_path = os.path.join(directory, 'shutdown_pending.py')
+    with open(plugin_path, 'w') as f:
+        f.write("""#!/usr/bin/env python3
+import json
+import os
+import time
+from pyln.client import Plugin
+from pyln.client.lightning import UnixSocket
+
+plugin = Plugin()
+rpc_sock = None
+
+
+@plugin.init()
+def init(options, configuration, plugin, **kwargs):
+    global rpc_sock
+    rpc_path = os.path.join(configuration['lightning-dir'],
+                            configuration['rpc-file'])
+    rpc_sock = UnixSocket(rpc_path)
+
+
+@plugin.async_method("hang_on_shutdown")
+def hang_on_shutdown(plugin, request, **kwargs):
+    # Exit without replying so pending_requests is non-empty in destroy_plugin.
+    os._exit(0)
+
+
+@plugin.subscribe("shutdown")
+def on_shutdown(plugin, **kwargs):
+    # Wait until bcli (which exits immediately on shutdown) has terminated
+    # and been freed inside shutdown_plugins().
+    try:
+        buf = b""
+        req_id = 100
+        deadline = time.monotonic() + 15
+        bcli_exited = False
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            req = json.dumps({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "plugin",
+                "params": {"subcommand": "list"},
+            }).encode() + b"\\n\\n"
+            req_id += 1
+            rpc_sock.sock.settimeout(remaining)
+            rpc_sock.sendall(req)
+            while b"\\n\\n" not in buf:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Timed out reading plugin list response")
+                rpc_sock.sock.settimeout(remaining)
+                chunk = rpc_sock.recv(65536)
+                if not chunk:
+                    raise RuntimeError("RPC socket closed before bcli exited")
+                buf += chunk
+            raw, _, buf = buf.partition(b"\\n\\n")
+            resp = json.loads(raw.decode())
+            names = [p["name"] for p in resp["result"]["plugins"]]
+            if not any(n.endswith("/bcli") or n == "bcli" for n in names):
+                bcli_exited = True
+                break
+            time.sleep(0.02)
+
+        if not bcli_exited:
+            raise TimeoutError("bcli did not exit before deadline")
+
+        plugin.log("bcli exited, sending shutdown batch")
+        # Send hang_on_shutdown before dev-rescan-outputs in one batch so a
+        # slow rescan under Valgrind cannot delay hang_on_shutdown.
+        remaining = deadline - time.monotonic()
+        rpc_sock.sock.settimeout(max(remaining, 1.0))
+        rpc_sock.sendall(
+            b'{"jsonrpc": "2.0", "id": 1, "method": "hang_on_shutdown", "params": {}}\\n\\n'
+            b'{"jsonrpc": "2.0", "id": 2, "method": "dev-rescan-outputs", "params": {}}\\n\\n'
+        )
+    except Exception as exc:
+        plugin.log(f"shutdown test plugin failed: {exc}", level="error")
+        os._exit(1)
+
+
+plugin.run()
+""")
+    os.chmod(plugin_path, os.stat(plugin_path).st_mode | stat.S_IEXEC)
+
+    l1 = node_factory.get_node(options={'plugin': plugin_path})
+    l1.fundwallet(1000000)
+    l1.stop(timeout=TIMEOUT)
+
+    assert l1.daemon.is_in_log(
+        r"plugin-bcli: Killing plugin: exited during normal operation"
+    )
+    assert l1.daemon.is_in_log(
+        r"plugin-shutdown_pending\.py: bcli exited, sending shutdown batch"
+    )
+    assert l1.daemon.is_in_log(
+        r"Skipping getutxout during shutdown: backend plugin exited"
+    )
+    assert l1.daemon.is_in_log(
+        r"plugin-shutdown_pending\.py: Killing plugin: exited during normal operation"
+    )
+    assert not l1.daemon.is_in_log(r"failed to self-terminate in time")
+
+
 def test_commando(node_factory, executor):
     l1, l2 = node_factory.line_graph(2, fundchannel=False,
                                      opts={'log-level': 'io'})
