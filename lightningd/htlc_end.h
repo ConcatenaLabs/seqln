@@ -2,6 +2,7 @@
 #define LIGHTNING_LIGHTNINGD_HTLC_END_H
 #include "config.h"
 #include <ccan/htable/htable_type.h>
+#include <ccan/list/list.h>
 #include <ccan/time/time.h>
 #include <common/htlc_state.h>
 #include <common/sphinx.h>
@@ -76,6 +77,9 @@ struct htlc_in {
 };
 
 struct htlc_out {
+	/* In channel->pending_offers until channeld replies. */
+	struct list_node pending;
+
 	/* The database primary key for this htlc. Must be 0 until it
 	 * is saved to the database, must be >0 after saving to the
 	 * database. */

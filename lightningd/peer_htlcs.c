@@ -760,6 +760,11 @@ static void destroy_hout_subd_died(struct htlc_out *hout)
 		db_commit_transaction(db);
 }
 
+static void remove_pending_offer(struct htlc_out *hout)
+{
+	list_del_from(&hout->key.channel->pending_offers, &hout->pending);
+}
+
 /* This is where channeld gives us the HTLC id, and also reports if it
  * failed immediately. */
 static void rcvd_htlc_reply(struct subd *subd, const u8 *msg, const int *fds UNUSED,
@@ -846,6 +851,8 @@ static void rcvd_htlc_reply(struct subd *subd, const u8 *msg, const int *fds UNU
 	}
 
 	/* Add it to lookup table now we know id. */
+	tal_del_destructor(hout, remove_pending_offer);
+	remove_pending_offer(hout);
 	connect_htlc_out(subd->ld->htlcs_out, hout);
 
 	/* When channeld includes it in commitment, we'll make it persistent. */
@@ -984,6 +991,11 @@ const u8 *send_htlc_out(const tal_t *ctx,
 	(*houtp)->lane = lane;
 	tal_add_destructor(*houtp, destroy_hout_subd_died);
 
+	/* Count the offer in spendable balance before another forward
+	 * can select this channel, even if channeld defers its reply. */
+	list_add(&out->pending_offers, &(*houtp)->pending);
+	tal_add_destructor(*houtp, remove_pending_offer);
+
 	/* Give channel 30 seconds to commit this htlc. */
 	if (!out->peer->ld->dev_no_htlc_timeout) {
 		(*houtp)->timeout = new_reltimer(out->peer->ld->timers,
@@ -1002,7 +1014,7 @@ const u8 *send_htlc_out(const tal_t *ctx,
 	msg = towire_channeld_offer_htlc(out, amount, cltv, payment_hash,
 					onion_routing_packet, path_key,
 					raw_tlvs, lock_point, lane);
-	subd_req(out->peer->ld, out->owner, take(msg), -1, 0, rcvd_htlc_reply,
+	subd_req(*houtp, out->owner, take(msg), -1, 0, rcvd_htlc_reply,
 		 *houtp);
 
 	return NULL;
@@ -1235,6 +1247,7 @@ struct htlc_accepted_hook_payload {
 	struct pubkey *next_path_key;
 	/* NULL if we couldn't find it */
 	struct channel_id *fwd_channel_id;
+	bool fwd_channel_overridden;
 	u8 *next_onion;
 	u64 failtlvtype;
 	size_t failtlvpos;
@@ -1407,6 +1420,9 @@ static bool htlc_accepted_hook_deserialize(struct htlc_accepted_hook_payload *re
 			      " hook: %.*s",
 			      payloadtok->end - payloadtok->start,
 			      buffer + payloadtok->start);
+		/* A replacement payload keeps the original destination unless
+		 * the plugin also supplies forward_to. */
+		request->fwd_channel_overridden = true;
 		tal_free(request->payload);
 		tal_free(rs->raw_payload);
 
@@ -1424,6 +1440,7 @@ static bool htlc_accepted_hook_deserialize(struct htlc_accepted_hook_payload *re
 
 	fwdtok = json_get_member(buffer, toks, "forward_to");
 	if (fwdtok) {
+		request->fwd_channel_overridden = true;
 		tal_free(request->fwd_channel_id);
 		request->fwd_channel_id = tal(request, struct channel_id);
 		if (!json_to_channel_id(buffer, fwdtok,
@@ -1576,6 +1593,9 @@ static void htlc_accepted_hook_serialize(struct htlc_accepted_hook_payload *p,
 	json_object_end(s);
 }
 
+static struct channel_id *calc_forwarding_channel(struct lightningd *ld,
+						  struct htlc_accepted_hook_payload *hp);
+
 /**
  * Callback when a plugin answers to the htlc_accepted hook
  */
@@ -1603,6 +1623,7 @@ htlc_accepted_hook_final(struct htlc_accepted_hook_payload *request STEALS)
 						NULL, request->failtlvtype,
 						request->failtlvpos)));
 	} else if (rs->nextcase == ONION_FORWARD) {
+		struct lightningd *ld = request->ld;
 		struct tlv_field *extra_tlvs;
 
 		if (request->extra_tlvs_raw) {
@@ -1613,6 +1634,28 @@ htlc_accepted_hook_final(struct htlc_accepted_hook_payload *request STEALS)
 				     &extra_tlvs, NULL, NULL, NULL);
 		} else {
 			extra_tlvs = NULL;
+		}
+
+		/* Other forwards may have used the channel's balance
+		 * while the hook was running. */
+		if (!request->fwd_channel_overridden && !ld->dev_strict_forwarding) {
+			struct channel *next = request->fwd_channel_id
+				? channel_by_cid(ld, request->fwd_channel_id) : NULL;
+			bool active = next && channel_state_can_add_htlc(next->state);
+
+			if (!active
+			    || (channel_lane_of_asset(next, htlc_in_asset(hin)) == 0
+				&& amount_msat_less(channel_amount_spendable(next),
+						    request->payload->amt_to_forward))) {
+				struct channel_id *better
+					= calc_forwarding_channel(ld, request);
+
+				/* Keep an active destination to report a channel failure. */
+				if (better || !active) {
+					tal_free(request->fwd_channel_id);
+					request->fwd_channel_id = better;
+				}
+			}
 		}
 
 		forward_htlc(hin, hin->cltv_expiry,
@@ -1977,6 +2020,7 @@ static bool peer_accepted_htlc(const tal_t *ctx,
 
 	/* We don't store actual channel as it could vanish while
 	 * we're in hook */
+	hook_payload->fwd_channel_overridden = false;
 	hook_payload->fwd_channel_id
 		= calc_forwarding_channel(ld, hook_payload);
 
@@ -3515,6 +3559,15 @@ const struct existing_htlc **peer_htlcs(const tal_t *ctx,
 	return cast_const2(const struct existing_htlc **, htlcs);
 }
 
+static void free_pending_offers(const struct channel *channel)
+{
+	struct htlc_out *hout;
+
+	/* remove_pending_offer unlinks each offer as we free it. */
+	while ((hout = list_top(&channel->pending_offers, struct htlc_out, pending)))
+		tal_free(hout);
+}
+
 /* If channel is NULL, free them all (for shutdown) */
 void free_htlcs(struct lightningd *ld, const struct channel *channel)
 {
@@ -3523,6 +3576,22 @@ void free_htlcs(struct lightningd *ld, const struct channel *channel)
 	struct htlc_in_map_iter ini;
 	struct htlc_in *hin;
 	bool deleted;
+
+	/* Offers awaiting an id aren't in htlcs_out yet. */
+	if (channel)
+		free_pending_offers(channel);
+	else {
+		struct peer_node_id_map_iter it;
+		struct peer *peer;
+		struct channel *c;
+
+		for (peer = peer_node_id_map_first(ld->peers, &it);
+		     peer;
+		     peer = peer_node_id_map_next(ld->peers, &it)) {
+			list_for_each(&peer->channels, c, list)
+				free_pending_offers(c);
+		}
+	}
 
 	/* FIXME: Implement check_htlcs to ensure no dangling hout->in ptrs! */
 

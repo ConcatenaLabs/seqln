@@ -207,6 +207,9 @@ struct channel {
 	u64 next_index[NUM_SIDES];
 	u64 next_htlc_id;
 
+	/* Outgoing HTLCs awaiting an id from channeld. */
+	struct list_head pending_offers;
+
 	/* Funding outpoint and amount */
 	struct bitcoin_outpoint funding;
 	struct amount_sat funding_sats;
