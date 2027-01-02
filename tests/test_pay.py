@@ -482,16 +482,14 @@ def test_payment_duplicate_uncommitted(node_factory, executor):
     assert len(payments) == 1
     assert payments[0]['status'] == 'pending' and payments[0]['payment_hash'] == inv1['payment_hash']
 
-    # Second one will be stopped.
+    # Second one is denied while the first is still uncommitted.
     fut2 = executor.submit(l1.rpc.xpay, inv1['bolt11'])
-
-    # Now, let it commit.
-    l1.rpc.dev_reenable_commit(l2.info['id'])
-
-    # First should succeed, second should be denied.
-    fut.result(TIMEOUT)
     with pytest.raises(RpcError, match="Payment with groupid=[0-9]* still in progress, cannot retry before that completes"):
         fut2.result(TIMEOUT)
+
+    # Now, let it commit: the first should succeed.
+    l1.rpc.dev_reenable_commit(l2.info['id'])
+    fut.result(TIMEOUT)
 
 
 def test_pay_maxfee_shadow(node_factory):
