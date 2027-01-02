@@ -216,8 +216,12 @@ def test_policy_asset_repriced(node_factory, bitcoind, executor):
     # The opener restates its feerate in the token's atoms at the new rate,
     # with the next commitment.
     executor.submit(pay, l1, l2, 'r1')
-    wait_for(lambda: chan(l2, l1)['feerate']['perkw'] > 1000 * 7500, timeout=180)
-    assert chan(l2, l1)['state'] == 'CHANNELD_NORMAL'
+    # Each node reports the feerate of its own commitment.  The fundee's moves
+    # first; the opener's last_tx, signed below, moves with the opener's
+    # feerate, once the fundee's commitment_signed arrives.
+    wait_for(lambda: all(c['feerate']['perkw'] > 1000 * 7500
+                         and c['state'] == 'CHANNELD_NORMAL'
+                         for c in (chan(l1, l2), chan(l2, l1))), timeout=180)
     print("fundee refusals on the way:",
           [line for line in l2.daemon.logs if 'Refused the peer' in line])
     after = l1.rpc.dev_sign_last_tx(l2.info['id'])['tx']
