@@ -2138,7 +2138,7 @@ class NodeFactory(object):
                  start=True, wait_for_bitcoind_sync=True, may_fail=False,
                  expect_fail=False, cleandir=True, gossip_store_file=None, unused_grpc_port=True, **kwargs):
         node_id = self.get_node_id() if not node_id else node_id
-        port = reserve_unused_port()
+        port = self.get_reusable_port()
         grpc_port = self.get_reusable_port() if unused_grpc_port else None
 
         lightning_dir = os.path.join(
@@ -2163,7 +2163,6 @@ class NodeFactory(object):
             node.set_feerates(feerates, False)
 
         self.nodes.append(node)
-        self.reserved_ports.append(port)
         if dbfile:
             with open(os.path.join(node.daemon.lightning_dir, TEST_NETWORK,
                                    'lightningd.sqlite3'), 'xb') as out:
