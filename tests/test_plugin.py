@@ -2923,6 +2923,33 @@ def test_htlc_accepted_hook_fwdto(node_factory):
     assert l2.rpc.listforwards()['forwards'][0]['out_channel'] == only_one(l1.rpc.listpeerchannels()['channels'])['short_channel_id']
 
 
+def test_htlc_accepted_hook_parallel_forwards(node_factory):
+    """Two parts initially pick the larger channel, which can only fit one."""
+    plugin = os.path.join(os.path.dirname(__file__), 'plugins/hold-forward-pair.py')
+    l1, l2, l3 = node_factory.get_nodes(3, opts=[{}, {'plugin': plugin}, {}])
+    incoming, _ = l1.fundchannel(l2, 1_200_000)
+    large, channel = l2.fundchannel(l3, 600_000)
+    small, _ = l2.fundchannel(l3, 500_000)
+
+    # Both parts fit on either channel individually. Use sendpay to rule out retries.
+    part = 350_000_000
+    route = [{'id': l2.info['id'], 'channel': incoming, 'amount_msat': part + 10_000, 'delay': 50},
+             {'id': l3.info['id'], 'channel': large, 'amount_msat': part, 'delay': 15}]
+    inv = l3.rpc.invoice(2 * part, 'parallel', 'parallel forwards')
+    for partid in (1, 2):
+        l1.rpc.sendpay(route, inv['payment_hash'], amount_msat=2 * part,
+                       payment_secret=inv['payment_secret'], partid=partid, groupid=1)
+
+    cid = channel['channel_id']
+    l2.daemon.wait_for_log(f"Releasing forwards to {cid} and {cid}")
+    for partid in (1, 2):
+        l1.rpc.waitsendpay(inv['payment_hash'], partid=partid, groupid=1, timeout=TIMEOUT)
+
+    forwards = l2.rpc.listforwards()['forwards']
+    assert sorted(f['out_channel'] for f in forwards) == sorted([large, small])
+    assert all(f['status'] == 'settled' for f in forwards)
+
+
 def test_dynamic_args(node_factory):
     plugin_path = os.path.join(os.getcwd(), 'contrib/plugins/helloworld.py')
 

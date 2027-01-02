@@ -1044,7 +1044,7 @@ static struct amount_sat commit_txfee(const struct channel *channel,
 	}
 	list_for_each(&channel->pending_offers, hout, pending) {
 		if (hout->lane == 0
-		    && !htlc_is_trimmed(side, hout->msat, feerate, dust_limit,
+		    && !htlc_is_trimmed(LOCAL, hout->msat, feerate, dust_limit,
 					side, option_anchor_outputs, option_anchors_zero_fee_htlc_tx))
 			num_untrimmed_htlcs++;
 	}

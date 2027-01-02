@@ -43,7 +43,7 @@ struct htlc_out *channel_has_htlc_out(const struct channel *channel)
 			return hout;
 	}
 
-	return NULL;
+	return list_top(&channel->pending_offers, struct htlc_out, pending);
 }
 
 struct htlc_in *channel_has_htlc_in(const struct channel *channel)
@@ -64,9 +64,16 @@ struct htlc_in *channel_has_htlc_in(const struct channel *channel)
 
 static void destroy_channel(struct channel *channel)
 {
+	struct htlc_out *hout;
+	struct htlc_in *hin;
+
+	/* Release any offers still owned by channeld before checking HTLCs. */
+	channel_set_owner(channel, NULL);
+	assert(list_empty(&channel->pending_offers));
+
 	/* Must not have any HTLCs! */
-	struct htlc_out *hout = channel_has_htlc_out(channel);
-	struct htlc_in *hin = channel_has_htlc_in(channel);
+	hout = channel_has_htlc_out(channel);
+	hin = channel_has_htlc_in(channel);
 
 	if (hout)
 		fatal("Freeing channel %s has hout %s",
@@ -81,9 +88,6 @@ static void destroy_channel(struct channel *channel)
 	for (size_t i = 0; i < tal_count(channel->forgets); i++)
 		was_pending(command_fail(channel->forgets[i], LIGHTNINGD,
 			    "Channel structure was freed!"));
-
-	/* Free any old owner still hanging around. */
-	channel_set_owner(channel, NULL);
 
 	list_del_from(&channel->peer->channels, &channel->list);
 }
