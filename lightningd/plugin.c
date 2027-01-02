@@ -215,6 +215,8 @@ static bool request_add(const char *reqid, struct jsonrpc_request *req,
 }
 
 /* FIXME: reorder */
+static void destroy_request(struct jsonrpc_request *req,
+			    struct plugin *plugin);
 static void plugin_response_handle(struct plugin *plugin,
 				   const char *buffer,
 				   const jsmntok_t *toks,
@@ -265,6 +267,10 @@ static void destroy_plugin(struct plugin *p)
 	if (p->plugins->ld->state != LD_STATE_SHUTDOWN) {
 		for (size_t i = 0; i < tal_count(reqs); i++)
 			plugin_terminated_fail_req(p, reqs[i]);
+	} else {
+		for (size_t i = 0; i < tal_count(reqs); i++)
+			tal_del_destructor2(reqs[i], destroy_request, p);
+		strmap_clear(&p->pending_requests);
 	}
 	/* Now free all the requests */
 	tal_free(reqs);

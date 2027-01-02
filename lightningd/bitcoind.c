@@ -22,11 +22,15 @@ static const char *methods[] = {"getchaininfo", "getrawblockbyheight",
                                 "sendrawtransaction", "getutxout",
                                 "estimatefees", "getfeeexchangerates"};
 
-static void bitcoin_destructor(struct plugin *p)
+static void bitcoin_destructor(struct plugin *p, struct bitcoind *bitcoind)
 {
-	if (p->plugins->ld->state == LD_STATE_SHUTDOWN)
-		return;
-	fatal("The Bitcoin backend died.");
+	if (p->plugins->ld->state != LD_STATE_SHUTDOWN)
+		fatal("The Bitcoin backend died.");
+
+	for (size_t i = 0; i < ARRAY_SIZE(methods); i++) {
+		if (strmap_get(&bitcoind->pluginsmap, methods[i]) == p)
+			strmap_del(&bitcoind->pluginsmap, methods[i], NULL);
+	}
 }
 
 static void plugin_config_cb(const char *buffer,
@@ -39,7 +43,7 @@ static void plugin_config_cb(const char *buffer,
 	io_break(plugin);
 }
 
-static void config_plugin(struct plugin *plugin)
+static void config_plugin(struct bitcoind *bitcoind, struct plugin *plugin)
 {
 	struct jsonrpc_request *req;
 	void *ret;
@@ -51,7 +55,7 @@ static void config_plugin(struct plugin *plugin)
 	jsonrpc_request_end(req);
 	plugin_request_send(plugin, req);
 
-	tal_add_destructor(plugin, bitcoin_destructor);
+	tal_add_destructor2(plugin, bitcoin_destructor, bitcoind);
 
 	ret = io_loop_with_timers(plugin->plugins->ld);
 	log_debug(plugin->plugins->ld->log, "io_loop_with_timers: %s", __func__);
@@ -69,8 +73,12 @@ static void wait_plugin(struct bitcoind *bitcoind, const char *method,
 	 * before responding to `init`).
 	 * Note that lightningd/plugin will not send `init` to an already
 	 * configured plugin. */
-	if (p->plugin_state == NEEDS_INIT)
-		config_plugin(p);
+	if (p->plugin_state == NEEDS_INIT) {
+		config_plugin(bitcoind, p);
+	} else {
+		tal_del_destructor2(p, bitcoin_destructor, bitcoind);
+		tal_add_destructor2(p, bitcoin_destructor, bitcoind);
+	}
 
 	strmap_add(&bitcoind->pluginsmap, method, p);
 }
@@ -150,14 +158,18 @@ static const jsmntok_t *get_bitcoin_result(struct bitcoind *bitcoind,
 
 /* Send a request to the Bitcoin plugin which registered that method,
  * if it's still alive. */
-static void bitcoin_plugin_send(struct bitcoind *bitcoind,
+static bool bitcoin_plugin_send(struct bitcoind *bitcoind,
 				struct jsonrpc_request *req)
 {
 	struct plugin *plugin = strmap_get(&bitcoind->pluginsmap, req->method);
-	if (!plugin)
+	if (!plugin) {
+		if (bitcoind->ld->state == LD_STATE_SHUTDOWN)
+			return false;
 		fatal("Bitcoin backend plugin for %s died.", req->method);
+	}
 
 	plugin_request_send(plugin, req);
+	return true;
 }
 
 /* `estimatefees`
@@ -317,8 +329,8 @@ void bitcoind_estimate_fees_(const tal_t *ctx,
 				    bitcoind->log,
 				    NULL, estimatefees_callback, call);
 	jsonrpc_request_end(req);
-	plugin_request_send(strmap_get(&bitcoind->pluginsmap,
-				       "estimatefees"), req);
+	if (!bitcoin_plugin_send(bitcoind, req))
+		tal_free(call);
 }
 
 /* `getfeeexchangerates`
@@ -405,8 +417,8 @@ void bitcoind_get_feeexchangerates_(const tal_t *ctx,
 				    bitcoind->log,
 				    NULL, feeexchangerates_callback, call);
 	jsonrpc_request_end(req);
-	plugin_request_send(strmap_get(&bitcoind->pluginsmap,
-				       "getfeeexchangerates"), req);
+	if (!bitcoin_plugin_send(bitcoind, req))
+		tal_free(call);
 }
 
 /* `sendrawtransaction`
@@ -488,7 +500,8 @@ void bitcoind_sendrawtx_(const tal_t *ctx,
 	json_add_string(req->stream, "tx", hextx);
 	json_add_bool(req->stream, "allowhighfees", allowhighfees);
 	jsonrpc_request_end(req);
-	bitcoin_plugin_send(bitcoind, req);
+	if (!bitcoin_plugin_send(bitcoind, req))
+		tal_free(call);
 }
 
 /* `getrawblockbyheight`
@@ -589,7 +602,11 @@ void bitcoind_getrawblockbyheight_(const tal_t *ctx,
 				    call);
 	json_add_num(req->stream, "height", height);
 	jsonrpc_request_end(req);
-	bitcoin_plugin_send(bitcoind, req);
+	if (!bitcoin_plugin_send(bitcoind, req)) {
+		trace_span_resume(call);
+		trace_span_end(call);
+		tal_free(call);
+	}
 }
 
 /* `getchaininfo`
@@ -666,7 +683,8 @@ void bitcoind_getchaininfo_(const tal_t *ctx,
 				    NULL, getchaininfo_callback, call);
 	json_add_u32(req->stream, "last_height", height);
 	jsonrpc_request_end(req);
-	bitcoin_plugin_send(bitcoind, req);
+	if (!bitcoin_plugin_send(bitcoind, req))
+		tal_free(call);
 }
 
 /* `getutxout`
@@ -741,7 +759,8 @@ void bitcoind_getutxout_(const tal_t *ctx,
 	json_add_txid(req->stream, "txid", &outpoint->txid);
 	json_add_num(req->stream, "vout", outpoint->n);
 	jsonrpc_request_end(req);
-	bitcoin_plugin_send(bitcoind, req);
+	if (!bitcoin_plugin_send(bitcoind, req))
+		tal_free(call);
 }
 
 /* Context for the getfilteredblock call. Wraps the actual arguments while we
@@ -919,8 +938,18 @@ void bitcoind_getfilteredblock_(const tal_t *ctx,
 					     process_getfilteredblock_step1, call);
 }
 
+static bool detach_bitcoin_destructor(const char *method,
+				      struct plugin *p,
+				      struct bitcoind *bitcoind)
+{
+	tal_del_destructor2(p, bitcoin_destructor, bitcoind);
+	return true;
+}
+
 static void destroy_bitcoind(struct bitcoind *bitcoind)
 {
+	strmap_iterate(&bitcoind->pluginsmap,
+		       detach_bitcoin_destructor, bitcoind);
 	strmap_clear(&bitcoind->pluginsmap);
 }
 
