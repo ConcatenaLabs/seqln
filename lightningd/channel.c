@@ -491,6 +491,7 @@ struct channel *new_unsaved_channel(struct peer *peer,
 	tal_add_destructor(channel, destroy_channel);
 
 	list_head_init(&channel->inflights);
+	list_head_init(&channel->pending_offers);
 	return channel;
 }
 
@@ -761,6 +762,7 @@ struct channel *new_channel(struct peer *peer, u64 dbid,
 
 	add_channel_to_dbid_map(peer->ld, channel);
 	list_head_init(&channel->inflights);
+	list_head_init(&channel->pending_offers);
 
 	channel->closer = closer;
 	channel->close_attempt_height = close_attempt_height;

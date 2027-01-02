@@ -1042,6 +1042,12 @@ static struct amount_sat commit_txfee(const struct channel *channel,
 				     side, option_anchor_outputs, option_anchors_zero_fee_htlc_tx))
 			num_untrimmed_htlcs++;
 	}
+	list_for_each(&channel->pending_offers, hout, pending) {
+		if (hout->lane == 0
+		    && !htlc_is_trimmed(side, hout->msat, feerate, dust_limit,
+					side, option_anchor_outputs, option_anchors_zero_fee_htlc_tx))
+			num_untrimmed_htlcs++;
+	}
 
 	/*
 	 * BOLT #2:
@@ -1085,6 +1091,10 @@ static void subtract_offered_htlcs(const struct channel *channel,
 		if (hout->key.channel != channel)
 			continue;
 		if (!amount_msat_deduct(amount, hout->msat))
+			*amount = AMOUNT_MSAT(0);
+	}
+	list_for_each(&channel->pending_offers, hout, pending) {
+		if (hout->lane == 0 && !amount_msat_deduct(amount, hout->msat))
 			*amount = AMOUNT_MSAT(0);
 	}
 }

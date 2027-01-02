@@ -760,6 +760,11 @@ static void destroy_hout_subd_died(struct htlc_out *hout)
 		db_commit_transaction(db);
 }
 
+static void remove_pending_offer(struct htlc_out *hout)
+{
+	list_del_from(&hout->key.channel->pending_offers, &hout->pending);
+}
+
 /* This is where channeld gives us the HTLC id, and also reports if it
  * failed immediately. */
 static void rcvd_htlc_reply(struct subd *subd, const u8 *msg, const int *fds UNUSED,
@@ -846,6 +851,8 @@ static void rcvd_htlc_reply(struct subd *subd, const u8 *msg, const int *fds UNU
 	}
 
 	/* Add it to lookup table now we know id. */
+	tal_del_destructor(hout, remove_pending_offer);
+	remove_pending_offer(hout);
 	connect_htlc_out(subd->ld->htlcs_out, hout);
 
 	/* When channeld includes it in commitment, we'll make it persistent. */
@@ -983,6 +990,11 @@ const u8 *send_htlc_out(const tal_t *ctx,
 			      partid, groupid, in, lock_point);
 	(*houtp)->lane = lane;
 	tal_add_destructor(*houtp, destroy_hout_subd_died);
+
+	/* Count the offer in spendable balance before another forward
+	 * can select this channel, even if channeld defers its reply. */
+	list_add(&out->pending_offers, &(*houtp)->pending);
+	tal_add_destructor(*houtp, remove_pending_offer);
 
 	/* Give channel 30 seconds to commit this htlc. */
 	if (!out->peer->ld->dev_no_htlc_timeout) {
