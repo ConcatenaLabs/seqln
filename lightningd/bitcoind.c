@@ -22,6 +22,8 @@ static const char *methods[] = {"getchaininfo", "getrawblockbyheight",
                                 "sendrawtransaction", "getutxout",
                                 "estimatefees", "getfeeexchangerates"};
 
+static void drain_pending_getfilteredblock(struct bitcoind *bitcoind);
+
 static void bitcoin_destructor(struct plugin *p, struct bitcoind *bitcoind)
 {
 	if (p->plugins->ld->state != LD_STATE_SHUTDOWN)
@@ -31,6 +33,9 @@ static void bitcoin_destructor(struct plugin *p, struct bitcoind *bitcoind)
 		if (strmap_get(&bitcoind->pluginsmap, methods[i]) == p)
 			strmap_del(&bitcoind->pluginsmap, methods[i], NULL);
 	}
+	if (!strmap_get(&bitcoind->pluginsmap, "getrawblockbyheight")
+	    || !strmap_get(&bitcoind->pluginsmap, "getutxout"))
+		drain_pending_getfilteredblock(bitcoind);
 }
 
 static void plugin_config_cb(const char *buffer,
@@ -163,8 +168,12 @@ static bool bitcoin_plugin_send(struct bitcoind *bitcoind,
 {
 	struct plugin *plugin = strmap_get(&bitcoind->pluginsmap, req->method);
 	if (!plugin) {
-		if (bitcoind->ld->state == LD_STATE_SHUTDOWN)
+		if (bitcoind->ld->state == LD_STATE_SHUTDOWN) {
+			log_debug(bitcoind->log,
+				  "Skipping %s during shutdown: backend plugin exited",
+				  req->method);
 			return false;
+		}
 		fatal("Bitcoin backend plugin for %s died.", req->method);
 	}
 
@@ -574,15 +583,16 @@ clean:
 	tal_free(ctx);
 }
 
-void bitcoind_getrawblockbyheight_(const tal_t *ctx,
-				   struct bitcoind *bitcoind,
-				   u32 height,
-				   void (*cb)(struct bitcoind *bitcoind,
-					      u32 blockheight,
-					      struct bitcoin_blkid *blkid,
-					      struct bitcoin_block *blk,
-					      void *arg),
-				   void *cb_arg)
+static bool
+bitcoind_getrawblockbyheight_send(const tal_t *ctx,
+				  struct bitcoind *bitcoind,
+				  u32 height,
+				  void (*cb)(struct bitcoind *bitcoind,
+					     u32 blockheight,
+					     struct bitcoin_blkid *blkid,
+					     struct bitcoin_block *blk,
+					     void *arg),
+				  void *cb_arg)
 {
 	struct jsonrpc_request *req;
 	struct getrawblockbyheight_call *call = tal(ctx,
@@ -595,7 +605,7 @@ void bitcoind_getrawblockbyheight_(const tal_t *ctx,
 
 	trace_span_start("plugin/bitcoind", call);
 	trace_span_tag(call, "method", "getrawblockbyheight");
-	trace_span_suspend(call);
+	trace_span_suspend_may_free(call);
 	req = jsonrpc_request_start(call, "getrawblockbyheight", NULL,
 				    bitcoind->log,
 				    NULL,  getrawblockbyheight_callback,
@@ -603,10 +613,23 @@ void bitcoind_getrawblockbyheight_(const tal_t *ctx,
 	json_add_num(req->stream, "height", height);
 	jsonrpc_request_end(req);
 	if (!bitcoin_plugin_send(bitcoind, req)) {
-		trace_span_resume(call);
-		trace_span_end(call);
 		tal_free(call);
+		return false;
 	}
+	return true;
+}
+
+void bitcoind_getrawblockbyheight_(const tal_t *ctx,
+				   struct bitcoind *bitcoind,
+				   u32 height,
+				   void (*cb)(struct bitcoind *bitcoind,
+					      u32 blockheight,
+					      struct bitcoin_blkid *blkid,
+					      struct bitcoin_block *blk,
+					      void *arg),
+				   void *cb_arg)
+{
+	bitcoind_getrawblockbyheight_send(ctx, bitcoind, height, cb, cb_arg);
 }
 
 /* `getchaininfo`
@@ -738,13 +761,13 @@ static void getutxout_callback(const char *buf, const jsmntok_t *toks,
 	call->cb(call->bitcoind, &txout, call->cb_arg);
 }
 
-void bitcoind_getutxout_(const tal_t *ctx,
-			 struct bitcoind *bitcoind,
-			 const struct bitcoin_outpoint *outpoint,
-			 void (*cb)(struct bitcoind *,
-				    const struct bitcoin_tx_output *,
-				    void *),
-			 void *cb_arg)
+static bool bitcoind_getutxout_send(const tal_t *ctx,
+				    struct bitcoind *bitcoind,
+				    const struct bitcoin_outpoint *outpoint,
+				    void (*cb)(struct bitcoind *,
+					       const struct bitcoin_tx_output *,
+					       void *),
+				    void *cb_arg)
 {
 	struct jsonrpc_request *req;
 	struct getutxout_call *call = tal(ctx, struct getutxout_call);
@@ -759,8 +782,22 @@ void bitcoind_getutxout_(const tal_t *ctx,
 	json_add_txid(req->stream, "txid", &outpoint->txid);
 	json_add_num(req->stream, "vout", outpoint->n);
 	jsonrpc_request_end(req);
-	if (!bitcoin_plugin_send(bitcoind, req))
+	if (!bitcoin_plugin_send(bitcoind, req)) {
 		tal_free(call);
+		return false;
+	}
+	return true;
+}
+
+void bitcoind_getutxout_(const tal_t *ctx,
+			 struct bitcoind *bitcoind,
+			 const struct bitcoin_outpoint *outpoint,
+			 void (*cb)(struct bitcoind *,
+				    const struct bitcoin_tx_output *,
+				    void *),
+			 void *cb_arg)
+{
+	bitcoind_getutxout_send(ctx, bitcoind, outpoint, cb, cb_arg);
 }
 
 /* Context for the getfilteredblock call. Wraps the actual arguments while we
@@ -797,8 +834,10 @@ process_getfilteredblock_step2(struct bitcoind *bitcoind,
 	call->current_outpoint++;
 	if (call->current_outpoint < tal_count(call->outpoints)) {
 		o = call->outpoints[call->current_outpoint];
-		bitcoind_getutxout(call, bitcoind, &o->outpoint,
-				   process_getfilteredblock_step2, call);
+		if (!bitcoind_getutxout_send(call, bitcoind, &o->outpoint,
+					     process_getfilteredblock_step2,
+					     call))
+			drain_pending_getfilteredblock(bitcoind);
 	} else {
 		/* If there were no more outpoints to check, we call the callback. */
 		process_getfiltered_block_final(bitcoind, call);
@@ -809,8 +848,9 @@ static void process_getfilteredblock_step1(struct bitcoind *bitcoind,
 					   u32 height,
 					   struct bitcoin_blkid *blkid,
 					   struct bitcoin_block *block,
-					   struct filteredblock_call *call)
+					   void *arg)
 {
+	struct filteredblock_call *call = arg;
 	struct filteredblock_outpoint *o;
 	struct bitcoin_tx *tx;
 
@@ -869,8 +909,10 @@ static void process_getfilteredblock_step1(struct bitcoind *bitcoind,
 		 * store the one's that are unspent in
 		 * call->result->outpoints. */
 		o = call->outpoints[call->current_outpoint];
-		bitcoind_getutxout(call, bitcoind, &o->outpoint,
-				   process_getfilteredblock_step2, call);
+		if (!bitcoind_getutxout_send(call, bitcoind, &o->outpoint,
+					     process_getfilteredblock_step2,
+					     call))
+			drain_pending_getfilteredblock(bitcoind);
 	}
 }
 
@@ -902,14 +944,27 @@ next:
 	 * pop here. */
 	if (!list_empty(&bitcoind->pending_getfilteredblock)) {
 		c = list_top(&bitcoind->pending_getfilteredblock, struct filteredblock_call, list);
-		bitcoind_getrawblockbyheight(bitcoind, bitcoind, c->height,
-					     process_getfilteredblock_step1, c);
+		if (!bitcoind_getrawblockbyheight_send(c, bitcoind, c->height,
+						       process_getfilteredblock_step1,
+						       c))
+			drain_pending_getfilteredblock(bitcoind);
 	}
 }
 
 static void destroy_filteredblock_call(struct filteredblock_call *call)
 {
 	list_del(&call->list);
+}
+
+static void drain_pending_getfilteredblock(struct bitcoind *bitcoind)
+{
+	struct filteredblock_call *c;
+
+	while ((c = list_pop(&bitcoind->pending_getfilteredblock,
+			     struct filteredblock_call, list)) != NULL) {
+		tal_del_destructor(c, destroy_filteredblock_call);
+		tal_free(c);
+	}
 }
 
 void bitcoind_getfilteredblock_(const tal_t *ctx,
@@ -933,9 +988,10 @@ void bitcoind_getfilteredblock_(const tal_t *ctx,
 
 	list_add_tail(&bitcoind->pending_getfilteredblock, &call->list);
 	tal_add_destructor(call, destroy_filteredblock_call);
-	if (start)
-		bitcoind_getrawblockbyheight(call, bitcoind, height,
-					     process_getfilteredblock_step1, call);
+	if (start && !bitcoind_getrawblockbyheight_send(call, bitcoind, height,
+							process_getfilteredblock_step1,
+							call))
+		drain_pending_getfilteredblock(bitcoind);
 }
 
 static bool detach_bitcoin_destructor(const char *method,
@@ -948,6 +1004,7 @@ static bool detach_bitcoin_destructor(const char *method,
 
 static void destroy_bitcoind(struct bitcoind *bitcoind)
 {
+	drain_pending_getfilteredblock(bitcoind);
 	strmap_iterate(&bitcoind->pluginsmap,
 		       detach_bitcoin_destructor, bitcoind);
 	strmap_clear(&bitcoind->pluginsmap);
