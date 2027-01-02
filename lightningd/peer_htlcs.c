@@ -1235,6 +1235,7 @@ struct htlc_accepted_hook_payload {
 	struct pubkey *next_path_key;
 	/* NULL if we couldn't find it */
 	struct channel_id *fwd_channel_id;
+	bool fwd_channel_overridden;
 	u8 *next_onion;
 	u64 failtlvtype;
 	size_t failtlvpos;
@@ -1424,6 +1425,7 @@ static bool htlc_accepted_hook_deserialize(struct htlc_accepted_hook_payload *re
 
 	fwdtok = json_get_member(buffer, toks, "forward_to");
 	if (fwdtok) {
+		request->fwd_channel_overridden = true;
 		tal_free(request->fwd_channel_id);
 		request->fwd_channel_id = tal(request, struct channel_id);
 		if (!json_to_channel_id(buffer, fwdtok,
@@ -1576,6 +1578,9 @@ static void htlc_accepted_hook_serialize(struct htlc_accepted_hook_payload *p,
 	json_object_end(s);
 }
 
+static struct channel_id *calc_forwarding_channel(struct lightningd *ld,
+						  struct htlc_accepted_hook_payload *hp);
+
 /**
  * Callback when a plugin answers to the htlc_accepted hook
  */
@@ -1603,6 +1608,7 @@ htlc_accepted_hook_final(struct htlc_accepted_hook_payload *request STEALS)
 						NULL, request->failtlvtype,
 						request->failtlvpos)));
 	} else if (rs->nextcase == ONION_FORWARD) {
+		struct lightningd *ld = request->ld;
 		struct tlv_field *extra_tlvs;
 
 		if (request->extra_tlvs_raw) {
@@ -1613,6 +1619,21 @@ htlc_accepted_hook_final(struct htlc_accepted_hook_payload *request STEALS)
 				     &extra_tlvs, NULL, NULL, NULL);
 		} else {
 			extra_tlvs = NULL;
+		}
+
+		/* Other forwards may have used the channel's balance
+		 * while the hook was running. */
+		if (!request->fwd_channel_overridden && !ld->dev_strict_forwarding) {
+			struct channel *next = request->fwd_channel_id
+				? channel_by_cid(ld, request->fwd_channel_id) : NULL;
+
+			if (!next || !channel_state_can_add_htlc(next->state)
+			    || amount_msat_less(channel_amount_spendable(next),
+						request->payload->amt_to_forward)) {
+				tal_free(request->fwd_channel_id);
+				request->fwd_channel_id
+					= calc_forwarding_channel(ld, request);
+			}
 		}
 
 		forward_htlc(hin, hin->cltv_expiry,
@@ -1977,6 +1998,7 @@ static bool peer_accepted_htlc(const tal_t *ctx,
 
 	/* We don't store actual channel as it could vanish while
 	 * we're in hook */
+	hook_payload->fwd_channel_overridden = false;
 	hook_payload->fwd_channel_id
 		= calc_forwarding_channel(ld, hook_payload);
 
